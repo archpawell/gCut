@@ -775,6 +775,7 @@ app.get('/api/fs/browse', (req, res) => {
     const requested = typeof req.query.dir === 'string' && req.query.dir.trim()
       ? req.query.dir.trim()
       : (fs.existsSync(DOWNLOADS_DIR) ? DOWNLOADS_DIR : os.homedir());
+    const browseFilter = req.query.filter === 'png' ? 'png' : 'media';
 
     const resolvedDir = path.resolve(requested);
     if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
@@ -793,6 +794,8 @@ app.get('/api/fs/browse', (req, res) => {
       try {
         const stat = fs.statSync(fullPath);
         const changeMs = Math.max(Number(stat.mtimeMs) || 0, Number(stat.ctimeMs) || 0);
+        const ext = path.extname(entry.name).toLowerCase();
+        const matchesFilter = browseFilter === 'png' ? ext === '.png' : hasAllowedExtension(entry.name);
         if (stat.isDirectory()) {
           directories.push({
             name: entry.name,
@@ -800,12 +803,12 @@ app.get('/api/fs/browse', (req, res) => {
             isDirectory: true,
             changeMs,
           });
-        } else if (stat.isFile() && hasAllowedExtension(entry.name)) {
+        } else if (stat.isFile() && matchesFilter) {
           files.push({
             name: entry.name,
             path: fullPath,
             isDirectory: false,
-            ext: path.extname(entry.name).toLowerCase(),
+            ext,
             size: stat.size,
             changeMs,
             mtime: stat.mtime.toISOString(),
@@ -844,6 +847,220 @@ app.get('/api/fs/browse', (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+// ---------------------------------------------------------------------------
+// API: 4K PNG -> 1920x1080 PNG Converter
+// ---------------------------------------------------------------------------
+
+const MAX_PNG_CONVERT_BATCH = 50;
+const PNG_TMP_UPLOAD_DIR = path.join(os.tmpdir(), 'gcut_png_uploads');
+const convertedPngRegistry = new Map();
+
+function registerConvertedPng(filePath) {
+  const token = crypto.randomBytes(8).toString('hex');
+  convertedPngRegistry.set(token, {
+    filePath,
+    filename: path.basename(filePath),
+  });
+  if (convertedPngRegistry.size > 200) {
+    const oldestKey = convertedPngRegistry.keys().next().value;
+    if (oldestKey) convertedPngRegistry.delete(oldestKey);
+  }
+  return token;
+}
+
+async function probeImageDimensions(filePath) {
+  try {
+    const info = await runFfprobe(filePath);
+    const stream = (info.streams || []).find((s) => Number(s.width) > 0 && Number(s.height) > 0);
+    return {
+      width: Number(stream?.width) || 0,
+      height: Number(stream?.height) || 0,
+    };
+  } catch {
+    return { width: 0, height: 0 };
+  }
+}
+
+function runFfmpegExec(args, timeoutMs = 60000) {
+  return new Promise((resolve, reject) => {
+    if (!ffmpegPath) {
+      return reject(new Error('FFmpeg not found. Install via: brew install ffmpeg'));
+    }
+    execFile(ffmpegPath, args, { timeout: timeoutMs }, (err, _stdout, stderr) => {
+      if (err) {
+        const msg = String(stderr || err.message || 'FFmpeg conversion failed').trim();
+        return reject(new Error(msg));
+      }
+      resolve();
+    });
+  });
+}
+
+async function convertPngTo1080p(inputPath, outDir, originalName) {
+  if (!ffmpegPath) {
+    throw new Error('FFmpeg not found. Install via: brew install ffmpeg');
+  }
+  fs.mkdirSync(outDir, { recursive: true });
+  const dims = await probeImageDimensions(inputPath);
+  const rawName = originalName || path.basename(inputPath);
+  const ext = path.extname(rawName);
+  const base = path.basename(rawName, ext) || 'image';
+  const outPath = getUniqueDestPath(outDir, `${base}_1080p.png`);
+
+  const args = [
+    '-y',
+    '-hide_banner',
+    '-loglevel', 'error',
+    '-i', inputPath,
+    '-vf', 'scale=1920:1080:flags=lanczos:force_original_aspect_ratio=increase,crop=1920:1080',
+    '-frames:v', '1',
+    '-c:v', 'png',
+    '-compression_level', '6',
+    outPath,
+  ];
+  await runFfmpegExec(args, 60000);
+
+  if (!fs.existsSync(outPath)) {
+    throw new Error(`Failed to write converted PNG for ${rawName}`);
+  }
+  const outStat = fs.statSync(outPath);
+  const token = registerConvertedPng(outPath);
+
+  return {
+    id: token,
+    originalName: rawName,
+    outputName: path.basename(outPath),
+    outputPath: outPath,
+    outputDir: outDir,
+    origWidth: dims.width,
+    origHeight: dims.height,
+    width: 1920,
+    height: 1080,
+    size: outStat.size,
+    downloadUrl: `/api/tools/png1080/download/${token}`,
+  };
+}
+
+const pngUploadStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    fs.mkdirSync(PNG_TMP_UPLOAD_DIR, { recursive: true });
+    cb(null, PNG_TMP_UPLOAD_DIR);
+  },
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase() === '.png' ? '.png' : '.img';
+    cb(null, `${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`);
+  },
+});
+
+const pngUploadMiddleware = multer({ storage: pngUploadStorage });
+
+app.post('/api/tools/png1080/upload', pngUploadMiddleware.array('files'), async (req, res) => {
+  const uploadedFiles = req.files || [];
+  const cleanupTemp = () => {
+    for (const f of uploadedFiles) {
+      try {
+        if (f.path && fs.existsSync(f.path)) fs.unlinkSync(f.path);
+      } catch {
+        // Ignore temp file cleanup errors
+      }
+    }
+  };
+
+  if (!ffmpegPath) {
+    cleanupTemp();
+    return res.status(400).json({ error: 'FFmpeg not found. Install via: brew install ffmpeg' });
+  }
+  if (uploadedFiles.length === 0) {
+    return res.status(400).json({ error: 'No PNG files uploaded' });
+  }
+  if (uploadedFiles.length > MAX_PNG_CONVERT_BATCH) {
+    cleanupTemp();
+    return res.status(400).json({
+      error: `Batch limit exceeded: maximum ${MAX_PNG_CONVERT_BATCH} PNG files can be converted at once.`,
+    });
+  }
+
+  try {
+    const targetDir = fs.existsSync(DOWNLOADS_DIR) ? DOWNLOADS_DIR : os.homedir();
+    fs.mkdirSync(targetDir, { recursive: true });
+
+    const converted = [];
+    const errors = [];
+
+    for (const file of uploadedFiles) {
+      const ext = path.extname(file.originalname || '').toLowerCase();
+      if (ext !== '.png') {
+        errors.push(`Skipped non-PNG file: ${file.originalname}`);
+        continue;
+      }
+      try {
+        const result = await convertPngTo1080p(file.path, targetDir, file.originalname);
+        converted.push(result);
+      } catch (err) {
+        errors.push(`${file.originalname}: ${err.message}`);
+      }
+    }
+
+    res.json({ converted, errors, outputDir: targetDir });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  } finally {
+    cleanupTemp();
+  }
+});
+
+app.post('/api/tools/png1080/paths', async (req, res) => {
+  if (!ffmpegPath) {
+    return res.status(400).json({ error: 'FFmpeg not found. Install via: brew install ffmpeg' });
+  }
+  const inputPaths = Array.isArray(req.body?.paths) ? req.body.paths : [];
+  if (inputPaths.length === 0) {
+    return res.status(400).json({ error: 'No PNG file paths provided' });
+  }
+  if (inputPaths.length > MAX_PNG_CONVERT_BATCH) {
+    return res.status(400).json({
+      error: `Batch limit exceeded: maximum ${MAX_PNG_CONVERT_BATCH} PNG files can be converted at once.`,
+    });
+  }
+
+  try {
+    const converted = [];
+    const errors = [];
+
+    for (const rawPath of inputPaths) {
+      const resolved = path.resolve(String(rawPath || ''));
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+        errors.push(`File not found: ${resolved}`);
+        continue;
+      }
+      if (path.extname(resolved).toLowerCase() !== '.png') {
+        errors.push(`Skipped non-PNG file: ${path.basename(resolved)}`);
+        continue;
+      }
+      try {
+        const outDir = path.dirname(resolved);
+        const result = await convertPngTo1080p(resolved, outDir, path.basename(resolved));
+        converted.push(result);
+      } catch (err) {
+        errors.push(`${path.basename(resolved)}: ${err.message}`);
+      }
+    }
+
+    res.json({ converted, errors });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/tools/png1080/download/:token', (req, res) => {
+  const token = String(req.params.token || '');
+  const entry = convertedPngRegistry.get(token);
+  if (!entry || !entry.filePath || !fs.existsSync(entry.filePath)) {
+    return res.status(404).send('Converted PNG file not found');
+  }
+  res.download(entry.filePath, entry.filename);
 });
 
 // ---------------------------------------------------------------------------

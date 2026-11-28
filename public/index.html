@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261124" />
+  <link rel="stylesheet" href="/styles.css?v=20261129" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -57,6 +57,10 @@
     </div>
 
     <div class="toolbar-right">
+      <button id="pngConvertBtn" class="btn btn-outlined btn-sm png-convert-btn" title="Convert 4K PNGs to 1920×1080 PNG">
+        <span class="material-symbols-rounded">photo_size_select_large</span>
+        <span>PNG 1080p</span>
+      </button>
       <button id="updateAppBtn" class="btn btn-outlined btn-sm update-app-btn" title="Pull latest gCut update from GitHub and restart">
         <span class="material-symbols-rounded">system_update_alt</span>
         <span>Update</span>
@@ -710,6 +714,63 @@
     </div>
   </div>
 
+  <!-- Modal 5: 4K PNG -> 1920x1080 PNG Converter -->
+  <div id="pngConvertModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pngConvertTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div class="modal-title-row">
+          <span class="material-symbols-rounded">photo_size_select_large</span>
+          <h3 id="pngConvertTitle">4K PNG → 1920×1080 PNG Converter</h3>
+        </div>
+        <button id="closePngConvertBtn" type="button" class="icon-btn icon-btn-sm" title="Close">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="png-drop-row">
+          <div id="pngDropZone" class="png-dropzone">
+            <span class="material-symbols-rounded drop-icon">drive_folder_upload</span>
+            <div class="drop-copy">
+              <strong>Drop 4K PNGs from Finder or Click to Choose</strong>
+              <span>Single or batch up to 50 .png files • Crisp Lanczos downscale to 1920×1080 PNG</span>
+            </div>
+            <input
+              id="pngFileInput"
+              type="file"
+              multiple
+              accept=".png,image/png"
+              class="hidden"
+            />
+          </div>
+          <button id="pngBrowseDiskBtn" type="button" class="btn btn-tonal png-browse-btn" title="Pick PNGs directly from macOS folders">
+            <span class="material-symbols-rounded">folder_open</span>
+            <span>Browse Mac Disk</span>
+          </button>
+        </div>
+
+        <div class="png-info-note">
+          <span class="material-symbols-rounded">info</span>
+          <span>Outputs exact <strong>1920×1080 PNG</strong> (16:9 downscales cleanly; non-16:9 images center-crop to fill without bars; alpha transparency preserved). Finder drops save to <code>~/Downloads</code> as <code>&lt;name&gt;_1080p.png</code>; disk picks save in the same folder as the source file.</span>
+        </div>
+
+        <div id="pngConvertStatus" class="png-status-bar hidden">
+          <div class="png-status-spinner"></div>
+          <span id="pngConvertStatusText">Converting PNG files...</span>
+        </div>
+
+        <div id="pngResultsList" class="png-results-list">
+          <div class="empty-hint">No PNGs converted yet. Drop PNG files above or click "Browse Mac Disk".</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="pngClearResultsBtn" type="button" class="btn btn-outlined btn-sm" disabled>Clear List</button>
+        <div class="modal-footer-actions">
+          <button id="pngCloseFooterBtn" type="button" class="btn btn-primary">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Track 1 Junction Transition Popover -->
   <div id="transitionPopover" class="transition-popover hidden" role="dialog" aria-label="Junction Transition">
     <div class="transition-popover-header">
@@ -790,6 +851,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261124"></script>
+  <script src="/app.js?v=20261129"></script>
 </body>
 </html>

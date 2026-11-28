@@ -3,6 +3,7 @@
 
   const FPS = 24;
   const MAX_IMPORT_BATCH = 10;
+  const MAX_PNG_BATCH = 50;
   const SNAP_PX_THRESHOLD = 8;
   const ALLOWED_EXTENSIONS = ['.mp4', '.mov', '.mkv', '.wav', '.mp3', '.m4a'];
 
@@ -72,6 +73,8 @@
     sourcePreviewPlaying: false,
     sourcePreviewRafId: null,
     pendingDropAction: null, // { sourceId, targetClipId }
+    pngResults: [],
+    pngConverting: false,
   };
 
   // -------------------------------------------------------------------------
@@ -261,6 +264,18 @@
     dropInsertBeforeBtn: document.getElementById('dropInsertBeforeBtn'),
     dropInsertAfterBtn: document.getElementById('dropInsertAfterBtn'),
     dropCancelBtn: document.getElementById('dropCancelBtn'),
+
+    pngConvertBtn: document.getElementById('pngConvertBtn'),
+    pngConvertModal: document.getElementById('pngConvertModal'),
+    closePngConvertBtn: document.getElementById('closePngConvertBtn'),
+    pngDropZone: document.getElementById('pngDropZone'),
+    pngFileInput: document.getElementById('pngFileInput'),
+    pngBrowseDiskBtn: document.getElementById('pngBrowseDiskBtn'),
+    pngConvertStatus: document.getElementById('pngConvertStatus'),
+    pngConvertStatusText: document.getElementById('pngConvertStatusText'),
+    pngResultsList: document.getElementById('pngResultsList'),
+    pngClearResultsBtn: document.getElementById('pngClearResultsBtn'),
+    pngCloseFooterBtn: document.getElementById('pngCloseFooterBtn'),
   };
 
   // -------------------------------------------------------------------------
@@ -1600,12 +1615,15 @@
         const row = document.createElement('div');
         row.className = `fs-entry${isSelected ? ' selected' : ''}`;
         row.dataset.path = item.path;
+        const isPng = item.ext === '.png';
         const isVideo = ['.mp4', '.mov', '.mkv'].includes(item.ext);
+        const iconName = isPng ? 'image' : isVideo ? 'movie' : 'audiotrack';
+        const iconColor = isPng || isVideo ? 'var(--accent-blue)' : 'var(--accent-green)';
         row.innerHTML = `
           <div class="fs-entry-left">
             <input type="checkbox" class="fs-entry-checkbox" ${isSelected ? 'checked' : ''} aria-label="Select ${escapeHtml(item.name)}" />
-            <span class="material-symbols-rounded" style="color:${isVideo ? 'var(--accent-blue)' : 'var(--accent-green)'}">
-              ${isVideo ? 'movie' : 'audiotrack'}
+            <span class="material-symbols-rounded" style="color:${iconColor}">
+              ${iconName}
             </span>
             <span class="fs-entry-name">${escapeHtml(item.name)}</span>
           </div>
@@ -1633,9 +1651,13 @@
               row.classList.remove('selected');
               if (checkbox) checkbox.checked = false;
             } else {
-              if (state.fsSelectedPaths.length >= MAX_IMPORT_BATCH) {
+              const batchLimit = state.fsMode === 'png' ? MAX_PNG_BATCH : MAX_IMPORT_BATCH;
+              if (state.fsSelectedPaths.length >= batchLimit) {
                 if (checkbox) checkbox.checked = false;
-                showToast(`Maximum ${MAX_IMPORT_BATCH} clips can be imported at once.`, 'warn');
+                showToast(
+                  `Maximum ${batchLimit} ${state.fsMode === 'png' ? 'PNG files' : 'clips'} can be processed at once.`,
+                  'warn'
+                );
                 return;
               }
               state.fsSelectedPaths.push(item.path);
@@ -1662,8 +1684,11 @@
   }
 
   async function loadFsDirectory(dirPath = '') {
-    const query = dirPath ? `?dir=${encodeURIComponent(dirPath)}` : '';
-    const data = await apiJson(`/api/fs/browse${query}`);
+    const params = new URLSearchParams();
+    if (dirPath) params.set('dir', dirPath);
+    if (state.fsMode === 'png') params.set('filter', 'png');
+    const qs = params.toString();
+    const data = await apiJson(`/api/fs/browse${qs ? `?${qs}` : ''}`);
     state.fsCurrentDir = data.currentDir;
     state.fsParentDir = data.parentDir;
     state.fsSelectedPaths = [];
@@ -1691,6 +1716,10 @@
       el.fsSelectionInfo.textContent = count ? '1 replacement file selected' : 'Select replacement media file';
       el.fsConfirmBtn.textContent = 'Relocate File';
       el.fsConfirmBtn.disabled = count !== 1;
+    } else if (state.fsMode === 'png') {
+      el.fsSelectionInfo.textContent = `${count} PNG(s) selected (max ${MAX_PNG_BATCH})`;
+      el.fsConfirmBtn.textContent = 'Convert Selected';
+      el.fsConfirmBtn.disabled = count === 0;
     } else {
       el.fsSelectionInfo.textContent = `${count} selected (max ${MAX_IMPORT_BATCH} clips)`;
       el.fsConfirmBtn.textContent = 'Link Selected';
@@ -1703,13 +1732,159 @@
     state.relinkSourceId = relinkSourceId;
     state.fsSortMode = 'date';
     syncFsSortButtons();
-    el.fsBrowserTitle.textContent = mode === 'relink' ? 'Relocate Missing Media File' : 'Add Media from macOS Disk';
+    if (mode === 'relink') {
+      el.fsBrowserTitle.textContent = 'Relocate Missing Media File';
+    } else if (mode === 'png') {
+      el.fsBrowserTitle.textContent = 'Select 4K PNG Files from macOS Disk';
+    } else {
+      el.fsBrowserTitle.textContent = 'Add Media from macOS Disk';
+    }
     el.fsBrowserModal.classList.remove('hidden');
     loadFsDirectory(state.systemStatus.downloadsDir || '').catch((err) => showToast(err.message, 'error'));
   }
 
   function closeFsBrowser() {
     el.fsBrowserModal.classList.add('hidden');
+  }
+
+  // -------------------------------------------------------------------------
+  // 4K PNG -> 1920x1080 PNG Converter Modal
+  // -------------------------------------------------------------------------
+  function setPngConvertBusy(busy, message = 'Converting PNG files...') {
+    state.pngConverting = busy;
+    if (el.pngConvertStatus) {
+      el.pngConvertStatus.classList.toggle('hidden', !busy);
+    }
+    if (el.pngConvertStatusText && busy) {
+      el.pngConvertStatusText.textContent = message;
+    }
+    if (el.pngBrowseDiskBtn) el.pngBrowseDiskBtn.disabled = busy;
+  }
+
+  function renderPngResultsList() {
+    if (!el.pngResultsList) return;
+    const list = state.pngResults || [];
+    if (el.pngClearResultsBtn) {
+      el.pngClearResultsBtn.disabled = list.length === 0;
+    }
+    el.pngResultsList.innerHTML = '';
+    if (list.length === 0) {
+      el.pngResultsList.innerHTML =
+        '<div class="empty-hint">No PNGs converted yet. Drop PNG files above or click "Browse Mac Disk".</div>';
+      return;
+    }
+
+    for (const item of list) {
+      const row = document.createElement('div');
+      row.className = 'png-result-row';
+      const origDimLabel =
+        item.origWidth > 0 && item.origHeight > 0
+          ? `${item.origWidth}×${item.origHeight} → 1920×1080`
+          : '1920×1080 PNG';
+
+      row.innerHTML = `
+        <div class="png-result-left">
+          <img class="png-result-thumb" src="${escapeHtml(item.downloadUrl)}" alt="" loading="lazy" />
+          <div class="png-result-info">
+            <div class="png-result-name" title="${escapeHtml(item.outputPath)}">${escapeHtml(item.outputName)}</div>
+            <div class="png-result-badges">
+              <span class="meta-badge video">${origDimLabel}</span>
+              <span class="meta-badge">${formatBytes(item.size)}</span>
+            </div>
+            <div class="png-result-path" title="${escapeHtml(item.outputPath)}">Saved: ${escapeHtml(item.outputPath)}</div>
+          </div>
+        </div>
+        <a href="${escapeHtml(item.downloadUrl)}" download="${escapeHtml(item.outputName)}" class="btn btn-tonal btn-sm">
+          <span class="material-symbols-rounded">download</span>
+          <span>Download</span>
+        </a>
+      `;
+      el.pngResultsList.appendChild(row);
+    }
+  }
+
+  function openPngConvertModal() {
+    if (!el.pngConvertModal) return;
+    renderPngResultsList();
+    el.pngConvertModal.classList.remove('hidden');
+  }
+
+  function closePngConvertModal() {
+    if (!el.pngConvertModal) return;
+    el.pngConvertModal.classList.add('hidden');
+  }
+
+  async function convertUploadedPngFiles(fileList) {
+    const rawFiles = Array.from(fileList || []);
+    if (rawFiles.length === 0) return;
+
+    const pngFiles = rawFiles.filter((f) => String(f.name || '').toLowerCase().endsWith('.png'));
+    const skippedCount = rawFiles.length - pngFiles.length;
+    if (skippedCount > 0) {
+      showToast(`Skipped ${skippedCount} non-PNG file(s).`, 'warn');
+    }
+    if (pngFiles.length === 0) return;
+
+    if (pngFiles.length > MAX_PNG_BATCH) {
+      showToast(`Maximum ${MAX_PNG_BATCH} PNG files can be converted at once.`, 'error');
+      return;
+    }
+
+    const formData = new FormData();
+    for (const f of pngFiles) {
+      formData.append('files', f);
+    }
+
+    setPngConvertBusy(true, `Converting ${pngFiles.length} PNG file(s) to 1920×1080...`);
+    try {
+      const data = await apiJson('/api/tools/png1080/upload', {
+        method: 'POST',
+        body: formData,
+      });
+      const converted = Array.isArray(data.converted) ? data.converted : [];
+      if (converted.length > 0) {
+        state.pngResults = [...converted.reverse(), ...state.pngResults];
+        renderPngResultsList();
+        showToast(
+          `Converted ${converted.length} PNG(s) to 1920×1080 in ${data.outputDir || '~/Downloads'}`,
+          'success'
+        );
+      }
+      if (data.errors?.length) {
+        showToast(data.errors.join(' | '), 'warn');
+      }
+    } catch (err) {
+      showToast(err.message || 'PNG conversion failed', 'error');
+    } finally {
+      setPngConvertBusy(false);
+    }
+  }
+
+  async function convertDiskPngPaths(paths) {
+    const list = Array.isArray(paths) ? paths : [];
+    if (list.length === 0) return;
+
+    setPngConvertBusy(true, `Converting ${list.length} PNG file(s) to 1920×1080...`);
+    try {
+      const data = await apiJson('/api/tools/png1080/paths', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: list }),
+      });
+      const converted = Array.isArray(data.converted) ? data.converted : [];
+      if (converted.length > 0) {
+        state.pngResults = [...converted.reverse(), ...state.pngResults];
+        renderPngResultsList();
+        showToast(`Converted ${converted.length} PNG(s) next to their source files.`, 'success');
+      }
+      if (data.errors?.length) {
+        showToast(data.errors.join(' | '), 'warn');
+      }
+    } catch (err) {
+      showToast(err.message || 'PNG conversion failed', 'error');
+    } finally {
+      setPngConvertBusy(false);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -4599,9 +4774,17 @@
       };
     }
     el.fsConfirmBtn.onclick = async () => {
-      if (!state.project || state.fsSelectedPaths.length === 0) return;
+      if (state.fsSelectedPaths.length === 0) return;
+      if (state.fsMode !== 'png' && !state.project) return;
       el.fsConfirmBtn.disabled = true;
       try {
+        if (state.fsMode === 'png') {
+          const selectedPngs = [...state.fsSelectedPaths];
+          closeFsBrowser();
+          openPngConvertModal();
+          await convertDiskPngPaths(selectedPngs);
+          return;
+        }
         if (state.fsMode === 'relink') {
           const data = await apiJson(
             `/api/projects/${state.project.id}/sources/${state.relinkSourceId}/relink`,
@@ -5067,6 +5250,55 @@
       el.updateAppBtn.onclick = triggerAppUpdate;
     }
 
+    // 4K PNG -> 1920x1080 PNG Converter Modal
+    if (el.pngConvertBtn) {
+      el.pngConvertBtn.onclick = openPngConvertModal;
+    }
+    if (el.closePngConvertBtn) {
+      el.closePngConvertBtn.onclick = closePngConvertModal;
+    }
+    if (el.pngCloseFooterBtn) {
+      el.pngCloseFooterBtn.onclick = closePngConvertModal;
+    }
+    if (el.pngConvertModal) {
+      el.pngConvertModal.addEventListener('mousedown', (e) => {
+        if (e.target === el.pngConvertModal) closePngConvertModal();
+      });
+    }
+    if (el.pngDropZone && el.pngFileInput) {
+      el.pngDropZone.onclick = () => el.pngFileInput.click();
+      el.pngFileInput.onchange = async (e) => {
+        try {
+          await convertUploadedPngFiles(e.target.files);
+        } finally {
+          el.pngFileInput.value = '';
+        }
+      };
+      el.pngDropZone.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        el.pngDropZone.classList.add('drag-over');
+      });
+      el.pngDropZone.addEventListener('dragleave', () => {
+        el.pngDropZone.classList.remove('drag-over');
+      });
+      el.pngDropZone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        el.pngDropZone.classList.remove('drag-over');
+        if (e.dataTransfer?.files?.length) {
+          convertUploadedPngFiles(e.dataTransfer.files);
+        }
+      });
+    }
+    if (el.pngBrowseDiskBtn) {
+      el.pngBrowseDiskBtn.onclick = () => openFsBrowser('png');
+    }
+    if (el.pngClearResultsBtn) {
+      el.pngClearResultsBtn.onclick = () => {
+        state.pngResults = [];
+        renderPngResultsList();
+      };
+    }
+
     // 16:9 Full-Screen Preview & Floating HUD
     if (el.fullscreenBtn) {
       el.fullscreenBtn.onclick = () => {
@@ -5117,6 +5349,14 @@
         return; // Ignore timeline editing hotkeys while in full screen
       }
 
+      if (e.key === 'Escape' && el.fsBrowserModal && !el.fsBrowserModal.classList.contains('hidden')) {
+        closeFsBrowser();
+        return;
+      }
+      if (e.key === 'Escape' && el.pngConvertModal && !el.pngConvertModal.classList.contains('hidden')) {
+        closePngConvertModal();
+        return;
+      }
       if (e.key === 'Escape' && state.pendingDropAction) {
         closeDropActionModal();
         return;
