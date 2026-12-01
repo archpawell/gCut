@@ -28,28 +28,44 @@ if [ -n "${EXISTING_PIDS}" ]; then
   fi
 fi
 
-if ! command -v node >/dev/null 2>&1; then
-  echo "Error: Node.js is not installed. Install with: brew install node"
+if command -v python3 >/dev/null 2>&1 && [ -f "server.py" ]; then
+  (
+    for _ in $(seq 1 40); do
+      if curl -s "${URL}/api/system/status" >/dev/null 2>&1; then
+        if [ "${GCUT_NO_OPEN:-0}" != "1" ]; then
+          open "${URL}"
+        fi
+        break
+      fi
+      sleep 0.25
+    done
+  ) &
+
+  echo "Starting gCut (Python 3 backend) on ${URL}..."
+  exec python3 server.py
+elif command -v node >/dev/null 2>&1 && [ -f "server.js" ]; then
+  if [ ! -d "node_modules" ]; then
+    echo "Installing dependencies..."
+    npm install
+  fi
+
+  (
+    for _ in $(seq 1 40); do
+      if curl -s "${URL}/api/system/status" >/dev/null 2>&1; then
+        if [ "${GCUT_NO_OPEN:-0}" != "1" ]; then
+          open "${URL}"
+        fi
+        break
+      fi
+      sleep 0.25
+    done
+  ) &
+
+  echo "Starting gCut (Node.js fallback) on ${URL}..."
+  exec node server.js
+else
+  echo "Error: Neither python3 (server.py) nor node (server.js) is available."
+  echo "On macOS, install Apple Command Line Tools via: xcode-select --install"
   read -r -p "Press Enter to exit..."
   exit 1
 fi
-
-if [ ! -d "node_modules" ]; then
-  echo "Installing dependencies..."
-  npm install
-fi
-
-(
-  for _ in $(seq 1 40); do
-    if curl -s "${URL}/api/system/status" >/dev/null 2>&1; then
-      if [ "${GCUT_NO_OPEN:-0}" != "1" ]; then
-        open "${URL}"
-      fi
-      break
-    fi
-    sleep 0.25
-  done
-) &
-
-echo "Starting gCut on ${URL}..."
-exec node server.js

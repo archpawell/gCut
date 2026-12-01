@@ -1,0 +1,3025 @@
+#!/usr/bin/env python3
+"""
+gCut — Zero-dependency Python 3 Backend (Standard Library Only)
+
+Compatible with macOS built-in Python 3.9–3.13+ (no pip, no third-party packages).
+Drop-in API & FFmpeg export parity with server.js.
+"""
+
+import array
+import copy
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+
+# ---------------------------------------------------------------------------
+# Configuration & Paths
+# ---------------------------------------------------------------------------
+
+PORT = int(os.environ.get('PORT', '3456') or '3456')
+FPS = 24
+SAMPLE_RATE = 48000
+MAX_IMPORT_BATCH = 10
+MAX_PNG_CONVERT_BATCH = 50
+MAX_JSON_BODY_BYTES = 25 * 1024 * 1024
+ALLOWED_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.wav', '.mp3', '.m4a'}
+VIDEO_EXTENSIONS = {'.mp4', '.mov', '.mkv'}
+ALLOWED_TRACK_TRANSITIONS = {'transform', 'fade_black', 'fade_white'}
+ALLOWED_EXPORT_RESOLUTIONS = {'1920x1080', '1280x720', '3840x2160'}
+ALLOWED_AUDIO_BITRATES = {'128k', '192k', '256k', '320k'}
+GITHUB_REPO_URL = 'https://github.com/archpawell/gCut.git'
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+PUBLIC_DIR = os.path.join(APP_DIR, 'public')
+
+
+def get_home_dir():
+    return os.environ.get('HOME') or os.path.expanduser('~')
+
+
+HOME_DIR = get_home_dir()
+MONTAGE_ROOT = os.path.join(HOME_DIR, 'Documents', 'MontageStudio')
+PROJECTS_ROOT = os.path.join(MONTAGE_ROOT, 'projects')
+DOWNLOADS_DIR = os.path.join(HOME_DIR, 'Downloads')
+PNG_TMP_UPLOAD_DIR = os.path.join(tempfile.gettempdir(), 'gcut_png_uploads')
+
+STATIC_MIME_MAP = {
+    '.html': 'text/html; charset=utf-8',
+    '.htm': 'text/html; charset=utf-8',
+    '.js': 'application/javascript; charset=utf-8',
+    '.mjs': 'application/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.ico': 'image/x-icon',
+    '.woff': 'font/woff',
+    '.woff2': 'font/woff2',
+    '.txt': 'text/plain; charset=utf-8',
+}
+
+MEDIA_MIME_MAP = {
+    '.mp4': 'video/mp4',
+    '.mov': 'video/quicktime',
+    '.mkv': 'video/x-matroska',
+    '.wav': 'audio/wav',
+    '.mp3': 'audio/mpeg',
+    '.m4a': 'audio/mp4',
+}
+
+
+def sync_asset_to_public(filename):
+    try:
+        root_file = os.path.join(APP_DIR, filename)
+        pub_file = os.path.join(PUBLIC_DIR, filename)
+        if os.path.exists(root_file) and not os.path.exists(pub_file):
+            os.makedirs(PUBLIC_DIR, exist_ok=True)
+            shutil.copy2(root_file, pub_file)
+        elif os.path.exists(pub_file) and not os.path.exists(root_file):
+            shutil.copy2(pub_file, root_file)
+    except Exception:
+        # Ignore asset sync errors on read-only paths
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Binary Discovery & Hardware Acceleration Probe
+# ---------------------------------------------------------------------------
+
+def find_binary(name):
+    candidates = [
+        '/opt/homebrew/bin/' + name,
+        '/usr/local/bin/' + name,
+    ]
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    found = shutil.which(name)
+    return found if found else None
+
+
+ffmpeg_path = find_binary('ffmpeg')
+ffprobe_path = find_binary('ffprobe')
+
+hw_lock = threading.Lock()
+hw_support = {
+    'h264_videotoolbox': False,
+    'hevc_videotoolbox': False,
+    'probed': False,
+}
+
+
+def test_videotoolbox_encoder(encoder):
+    if not ffmpeg_path:
+        return False
+    args = [
+        ffmpeg_path,
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-f', 'lavfi',
+        '-i', 'color=c=black:s=64x64:r=24:d=0.1',
+        '-c:v', encoder,
+        '-allow_sw', '1',
+        '-f', 'null',
+        '-',
+    ]
+    try:
+        res = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def probe_hardware_encoders():
+    if not ffmpeg_path:
+        with hw_lock:
+            hw_support['probed'] = True
+        return
+
+    results = {'h264_videotoolbox': False, 'hevc_videotoolbox': False}
+
+    def run_probe(enc):
+        results[enc] = test_videotoolbox_encoder(enc)
+
+    t1 = threading.Thread(target=run_probe, args=('h264_videotoolbox',), daemon=True)
+    t2 = threading.Thread(target=run_probe, args=('hevc_videotoolbox',), daemon=True)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    with hw_lock:
+        hw_support['h264_videotoolbox'] = results['h264_videotoolbox']
+        hw_support['hevc_videotoolbox'] = results['hevc_videotoolbox']
+        hw_support['probed'] = True
+
+
+def get_hw_support_snapshot():
+    with hw_lock:
+        return dict(hw_support)
+
+
+# ---------------------------------------------------------------------------
+# Helpers & Project Persistence
+# ---------------------------------------------------------------------------
+
+def js_round(val):
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(num):
+        return 0
+    return int(math.floor(num + 0.5))
+
+
+def to_number(val, default=0.0):
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+        return num if math.isfinite(num) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def fmt_num_trim(val, decimals=2):
+    text = ('{:.' + str(decimals) + 'f}').format(val)
+    if '.' in text:
+        text = text.rstrip('0').rstrip('.')
+    return '0' if text == '-0' else text
+
+
+def iso_now():
+    return datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+
+
+def iso_from_ts(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+
+
+def to_base36(num):
+    chars = '0123456789abcdefghijklmnopqrstuvwxyz'
+    n = max(0, int(num))
+    if n == 0:
+        return '0'
+    out = []
+    while n > 0:
+        n, rem = divmod(n, 36)
+        out.append(chars[rem])
+    out.reverse()
+    return ''.join(out)
+
+
+def generate_id(prefix, n_bytes):
+    return prefix + '_' + secrets.token_hex(n_bytes)
+
+
+def generate_project_id():
+    ms = int(time.time() * 1000)
+    return 'proj_' + to_base36(ms) + '_' + secrets.token_hex(3)
+
+
+def sanitize_filename_component(name):
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name or '')
+
+
+def sanitize_project_id(project_id):
+    if not project_id or not isinstance(project_id, str):
+        return None
+    if not re.match(r'^[a-zA-Z0-9_-]{3,64}$', project_id):
+        return None
+    return project_id
+
+
+def get_project_paths(project_id):
+    safe_id = sanitize_project_id(project_id)
+    if not safe_id:
+        return None
+    root = os.path.join(PROJECTS_ROOT, safe_id)
+    return {
+        'id': safe_id,
+        'root': root,
+        'jsonFile': os.path.join(root, 'project.json'),
+        'sourcesDir': os.path.join(root, 'sources'),
+        'cacheDir': os.path.join(root, 'cache'),
+        'exportsDir': os.path.join(root, 'exports'),
+    }
+
+
+def ensure_project_dirs(paths_obj):
+    os.makedirs(paths_obj['root'], exist_ok=True)
+    os.makedirs(paths_obj['sourcesDir'], exist_ok=True)
+    os.makedirs(paths_obj['cacheDir'], exist_ok=True)
+    os.makedirs(paths_obj['exportsDir'], exist_ok=True)
+
+
+def read_project_json(paths_obj):
+    json_file = paths_obj['jsonFile']
+    if not os.path.isfile(json_file):
+        return None
+    with open(json_file, 'r', encoding='utf-8') as f:
+        return json.load(f)
+
+
+def write_project_json_atomic(paths_obj, project):
+    tmp_file = '{}.tmp.{}.{}'.format(paths_obj['jsonFile'], os.getpid(), threading.get_ident())
+    with open(tmp_file, 'w', encoding='utf-8', newline='\n') as f:
+        json.dump(project, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_file, paths_obj['jsonFile'])
+
+
+def verify_project_sources(project):
+    if not isinstance(project.get('sources'), list):
+        project['sources'] = []
+    for src in project['sources']:
+        if isinstance(src, dict):
+            src_path = src.get('path')
+            src['missing'] = not bool(src_path) or not os.path.exists(str(src_path))
+    return project
+
+
+def get_post_speed_duration_frames(in_frame, out_frame, speed):
+    spd = to_number(speed, 1.0)
+    safe_speed = spd if spd > 0 else 1.0
+    safe_in = max(0, js_round(to_number(in_frame, 0)))
+    raw_out = to_number(out_frame, safe_in + 1)
+    if raw_out <= 0:
+        raw_out = safe_in + 1
+    safe_out = max(safe_in + 1, js_round(raw_out))
+    span = max(1, safe_out - safe_in)
+    return max(1, int(math.floor(span / safe_speed)))
+
+
+def clamp_color_grade(val):
+    n = js_round(to_number(val, 0))
+    return max(-100, min(100, n))
+
+
+def clamp_hue_grade(val):
+    n = js_round(to_number(val, 0))
+    return max(-180, min(180, n))
+
+
+def get_transition_net_delta(trans_type):
+    if trans_type == 'transform':
+        return -1
+    if trans_type in ('fade_black', 'fade_white'):
+        return 1
+    return 0
+
+
+def resolve_track1_layout_and_transitions(track1, raw_transitions):
+    t1_list = track1 if isinstance(track1, list) else []
+    trans_list = raw_transitions if isinstance(raw_transitions, list) else []
+
+    clips = []
+    for raw_clip in t1_list:
+        clip = dict(raw_clip) if isinstance(raw_clip, dict) else {}
+        spd = to_number(clip.get('speed'), 1.0)
+        speed = spd if spd > 0 else 1.0
+        in_frame = max(0, js_round(to_number(clip.get('inFrame'), 0)))
+        raw_out = to_number(clip.get('outFrame'), 0)
+        out_frame = max(in_frame + 1, js_round(raw_out if raw_out > 0 else in_frame + 1))
+        duration_frames = get_post_speed_duration_frames(in_frame, out_frame, speed)
+        clip.update({
+            'speed': speed,
+            'inFrame': in_frame,
+            'outFrame': out_frame,
+            'reversed': bool(clip.get('reversed')),
+            'mirrored': bool(clip.get('mirrored')),
+            'exposure': clamp_color_grade(clip.get('exposure')),
+            'saturation': clamp_color_grade(clip.get('saturation')),
+            'contrast': clamp_color_grade(clip.get('contrast')),
+            'hue': clamp_hue_grade(clip.get('hue')),
+            'red': clamp_color_grade(clip.get('red')),
+            'green': clamp_color_grade(clip.get('green')),
+            'blue': clamp_color_grade(clip.get('blue')),
+            'durationFrames': duration_frames,
+            'leftTransitionFrames': 0,
+            'rightTransitionFrames': 0,
+            'timelineStartFrame': 0,
+        })
+        clips.append(clip)
+
+    trans_map = {}
+    for t in trans_list:
+        if not isinstance(t, dict):
+            continue
+        from_id = t.get('fromClipId')
+        to_id = t.get('toClipId')
+        if isinstance(from_id, str) and isinstance(to_id, str):
+            trans_map[from_id + '::' + to_id] = t
+
+    # First pass: fixed 1-frame footprint for eligible transforms so ramp caps see them
+    junction_raw = []
+    for i in range(max(0, len(clips) - 1)):
+        a = clips[i]
+        b = clips[i + 1]
+        a_id = a.get('id')
+        b_id = b.get('id')
+        candidate = trans_map.get(a_id + '::' + b_id) if (isinstance(a_id, str) and a_id and isinstance(b_id, str) and b_id) else None
+        if not candidate:
+            junction_raw.append(None)
+            continue
+        c_type = candidate.get('type')
+        if c_type == 'transform' and a['durationFrames'] >= 3 and b['durationFrames'] >= 3:
+            junction_raw.append({
+                'fromClipId': a_id,
+                'toClipId': b_id,
+                'type': 'transform',
+                'rampFrames': 1,
+            })
+            a['rightTransitionFrames'] = 1
+            b['leftTransitionFrames'] = 1
+        elif c_type in ('fade_black', 'fade_white') and a['durationFrames'] >= 7 and b['durationFrames'] >= 7:
+            rf = js_round(to_number(candidate.get('rampFrames'), 1))
+            junction_raw.append({
+                'fromClipId': a_id,
+                'toClipId': b_id,
+                'type': c_type,
+                'rampFrames': max(1, rf if rf > 0 else 1),
+            })
+        else:
+            junction_raw.append(None)
+
+    # Second pass: clamp fade rampFrames leaving >= 1 body frame per clip
+    resolved_transitions = []
+    for i, t in enumerate(junction_raw):
+        if not t:
+            resolved_transitions.append(None)
+            continue
+        if t['type'] == 'transform':
+            resolved_transitions.append(t)
+            continue
+        a = clips[i]
+        b = clips[i + 1]
+        b_next = junction_raw[i + 1] if (i + 1) < len(junction_raw) else None
+        if b_next and b_next['type'] in ('fade_black', 'fade_white'):
+            b_reserved_right = 1
+        else:
+            b_reserved_right = b['rightTransitionFrames']
+        max_ramp = min(
+            a['durationFrames'] - 1 - a['leftTransitionFrames'],
+            b['durationFrames'] - 1 - b_reserved_right,
+        )
+        if max_ramp < 1:
+            resolved_transitions.append(None)
+            continue
+        ramp = max(1, min(t['rampFrames'], max_ramp))
+        a['rightTransitionFrames'] = ramp
+        b['leftTransitionFrames'] = ramp
+        resolved_t = dict(t)
+        resolved_t['rampFrames'] = ramp
+        resolved_transitions.append(resolved_t)
+
+    cursor_frames = 0
+    for i, clip in enumerate(clips):
+        clip['timelineStartFrame'] = cursor_frames
+        cursor_frames += clip['durationFrames']
+        if i < len(resolved_transitions) and resolved_transitions[i]:
+            cursor_frames += get_transition_net_delta(resolved_transitions[i]['type'])
+
+    return {
+        'clips': clips,
+        'junctionTransitions': resolved_transitions,
+        'totalFrames': max(0, cursor_frames),
+    }
+
+
+def normalize_project_data(project):
+    if not isinstance(project, dict):
+        return project
+    if not isinstance(project.get('tracks'), dict):
+        project['tracks'] = {'track1': [], 'track2': [], 'track3': []}
+    tracks = project['tracks']
+    raw_t1 = tracks.get('track1')
+    norm_t1 = []
+    if isinstance(raw_t1, list):
+        for c in raw_t1:
+            clip = dict(c) if isinstance(c, dict) else {}
+            clip.update({
+                'mirrored': bool(clip.get('mirrored')),
+                'exposure': clamp_color_grade(clip.get('exposure')),
+                'saturation': clamp_color_grade(clip.get('saturation')),
+                'contrast': clamp_color_grade(clip.get('contrast')),
+                'hue': clamp_hue_grade(clip.get('hue')),
+                'red': clamp_color_grade(clip.get('red')),
+                'green': clamp_color_grade(clip.get('green')),
+                'blue': clamp_color_grade(clip.get('blue')),
+            })
+            norm_t1.append(clip)
+    tracks['track1'] = norm_t1
+    tracks['track2'] = tracks.get('track2') if isinstance(tracks.get('track2'), list) else []
+    tracks['track3'] = tracks.get('track3') if isinstance(tracks.get('track3'), list) else []
+
+    raw_trans = project.get('transitions')
+    norm_trans = []
+    if isinstance(raw_trans, list):
+        for t in raw_trans:
+            if (
+                isinstance(t, dict)
+                and isinstance(t.get('fromClipId'), str)
+                and isinstance(t.get('toClipId'), str)
+                and t.get('type') in ALLOWED_TRACK_TRANSITIONS
+            ):
+                norm_trans.append(t)
+    project['transitions'] = norm_trans
+    return project
+
+
+def compute_track1_duration_frames(track1, transitions=None):
+    return resolve_track1_layout_and_transitions(track1, transitions or [])['totalFrames']
+
+
+def make_default_project(project_id, name):
+    now = iso_now()
+    return {
+        'id': project_id,
+        'name': name or 'Untitled Project',
+        'createdAt': now,
+        'updatedAt': now,
+        'fps': FPS,
+        'width': 1920,
+        'height': 1080,
+        'snapEnabled': True,
+        'rippleSyncAudio': False,
+        'sources': [],
+        'tracks': {
+            'track1': [],
+            'track2': [],
+            'track3': [],
+        },
+        'transitions': [],
+    }
+
+
+def has_allowed_extension(filename):
+    _, ext = os.path.splitext(filename or '')
+    return ext.lower() in ALLOWED_EXTENSIONS
+
+
+def get_unique_dest_path(directory, desired_name):
+    leaf = os.path.basename(desired_name or '')
+    stem, ext = os.path.splitext(leaf)
+    base = sanitize_filename_component(stem) or 'media'
+    candidate = os.path.join(directory, base + ext)
+    counter = 1
+    while os.path.exists(candidate):
+        candidate = os.path.join(directory, '{}_{}{}'.format(base, counter, ext))
+        counter += 1
+    return candidate
+
+
+def get_mime_type_for_ext(ext):
+    return MEDIA_MIME_MAP.get((ext or '').lower(), 'application/octet-stream')
+
+
+def copy_dir_recursive(src_dir, dest_dir):
+    os.makedirs(dest_dir, exist_ok=True)
+    if not os.path.isdir(src_dir):
+        return
+    for entry in os.scandir(src_dir):
+        src_path = entry.path
+        dest_path = os.path.join(dest_dir, entry.name)
+        if entry.is_dir(follow_symlinks=False):
+            copy_dir_recursive(src_path, dest_path)
+        elif entry.is_file(follow_symlinks=False):
+            shutil.copy2(src_path, dest_path)
+
+
+def hardlink_dir_files(src_dir, dest_dir):
+    os.makedirs(dest_dir, exist_ok=True)
+    if not os.path.isdir(src_dir):
+        return
+    for entry in os.scandir(src_dir):
+        src_path = entry.path
+        dest_path = os.path.join(dest_dir, entry.name)
+        if entry.is_dir(follow_symlinks=False):
+            hardlink_dir_files(src_path, dest_path)
+        elif entry.is_file(follow_symlinks=False):
+            try:
+                os.link(src_path, dest_path)
+            except OSError:
+                shutil.copy2(src_path, dest_path)
+
+
+def project_sort_key_ms(updated_at_str):
+    if not updated_at_str or not isinstance(updated_at_str, str):
+        return 0.0
+    try:
+        s = updated_at_str
+        if s.endswith('Z'):
+            s = s[:-1] + '+00:00'
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return 0.0
+
+
+# ---------------------------------------------------------------------------
+# Streaming Multipart/Form-Data Parser (No `cgi`, Low Memory)
+# ---------------------------------------------------------------------------
+
+def _parse_content_disposition(header_block):
+    name = ''
+    filename = None
+    for line in header_block.decode('utf-8', errors='replace').split('\r\n'):
+        if line.lower().startswith('content-disposition:'):
+            m_name = re.search(r';\s*name="([^"]*)"', line)
+            if not m_name:
+                m_name = re.search(r';\s*name=([^;\s]+)', line)
+            if m_name:
+                name = m_name.group(1)
+
+            m_ext = re.search(r";\s*filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)", line)
+            if m_ext:
+                filename = urllib.parse.unquote(m_ext.group(1))
+            else:
+                m_file = re.search(r';\s*filename="([^"]*)"', line)
+                if not m_file:
+                    m_file = re.search(r';\s*filename=([^;\s]+)', line)
+                if m_file:
+                    filename = m_file.group(1)
+
+            if filename is not None:
+                # Normalize basename regardless of sender OS path separators
+                filename = filename.replace('\\', '/').split('/')[-1]
+            break
+    return name, filename
+
+
+def parse_multipart_stream(rfile, content_type, content_length, file_factory, expected_field='files'):
+    """
+    Stream multipart/form-data request bodies straight to disk files with constant
+    memory usage. Cleans up partial files on error.
+    """
+    m = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', content_type or '', re.IGNORECASE)
+    if not m:
+        raise ValueError('Missing multipart boundary in Content-Type')
+    boundary_str = (m.group(1) or m.group(2)).strip()
+    if not boundary_str:
+        raise ValueError('Empty multipart boundary')
+    boundary = boundary_str.encode('latin-1')
+
+    remaining = max(0, int(content_length or 0))
+    if remaining == 0:
+        return []
+
+    chunk_size = 65536
+    buf = bytearray()
+    uploaded = []
+    created_paths = []
+    open_fh = None
+
+    def read_more():
+        nonlocal remaining
+        if remaining <= 0:
+            return False
+        to_read = min(chunk_size, remaining)
+        data = rfile.read(to_read)
+        if not data:
+            remaining = 0
+            return False
+        remaining -= len(data)
+        buf.extend(data)
+        return True
+
+    def ensure_bytes(n):
+        while len(buf) < n:
+            if not read_more():
+                return False
+        return True
+
+    first_boundary = b'--' + boundary
+    part_delim = b'\r\n--' + boundary
+    keep_tail = len(part_delim) - 1
+
+    try:
+        # Locate initial --<boundary>
+        while True:
+            idx = buf.find(first_boundary)
+            if idx != -1:
+                del buf[:idx + len(first_boundary)]
+                break
+            if len(buf) > 4096:
+                raise ValueError('Invalid multipart preamble')
+            if not read_more():
+                return []
+
+        # Skip optional transport padding spaces before CRLF or '--'
+        while ensure_bytes(1) and buf[0:1] in (b' ', b'\t'):
+            del buf[:1]
+
+        if not ensure_bytes(2):
+            return []
+
+        if buf[:2] == b'--':
+            del buf[:2]
+            return []
+        if buf[:2] == b'\r\n':
+            del buf[:2]
+        elif buf[:1] == b'\n':
+            del buf[:1]
+        else:
+            raise ValueError('Malformed multipart boundary terminator')
+
+        while True:
+            # Read part headers up to \r\n\r\n
+            while True:
+                hdr_end = buf.find(b'\r\n\r\n')
+                if hdr_end != -1:
+                    hdr_block = bytes(buf[:hdr_end])
+                    del buf[:hdr_end + 4]
+                    break
+                if len(buf) > 65536:
+                    raise ValueError('Multipart part headers too large')
+                if not read_more():
+                    raise ValueError('Unexpected EOF reading multipart headers')
+
+            field_name, original_name = _parse_content_disposition(hdr_block)
+            accept_file = (
+                original_name is not None
+                and original_name != ''
+                and field_name == expected_field
+            )
+
+            dest_path = None
+            open_fh = None
+            part_size = 0
+            if accept_file:
+                dest_path, open_fh = file_factory(original_name)
+                if dest_path:
+                    created_paths.append(dest_path)
+
+            # Stream part body until \r\n--<boundary>
+            while True:
+                idx = buf.find(part_delim)
+                if idx != -1:
+                    if idx > 0 and open_fh is not None:
+                        open_fh.write(memoryview(buf)[:idx])
+                        part_size += idx
+                    del buf[:idx + len(part_delim)]
+                    break
+                if len(buf) > keep_tail:
+                    flush_len = len(buf) - keep_tail
+                    if open_fh is not None:
+                        open_fh.write(memoryview(buf)[:flush_len])
+                        part_size += flush_len
+                    del buf[:flush_len]
+                if not read_more():
+                    raise ValueError('Unexpected EOF inside multipart body')
+
+            if open_fh is not None:
+                open_fh.close()
+                open_fh = None
+                uploaded.append({
+                    'fieldname': field_name,
+                    'originalname': original_name,
+                    'path': dest_path,
+                    'size': part_size,
+                })
+
+            while ensure_bytes(1) and buf[0:1] in (b' ', b'\t'):
+                del buf[:1]
+
+            if not ensure_bytes(2):
+                break
+
+            if buf[:2] == b'--':
+                del buf[:2]
+                break
+            if buf[:2] == b'\r\n':
+                del buf[:2]
+            elif buf[:1] == b'\n':
+                del buf[:1]
+            else:
+                raise ValueError('Malformed multipart delimiter after part')
+
+        # Drain any trailing epilogue bytes so HTTP keep-alive stays synchronized
+        while remaining > 0:
+            chunk = rfile.read(min(chunk_size, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
+        return uploaded
+    except Exception:
+        if open_fh is not None:
+            try:
+                open_fh.close()
+            except Exception:
+                pass
+        for p in created_paths:
+            try:
+                if os.path.exists(p):
+                    os.unlink(p)
+            except Exception:
+                pass
+        raise
+
+
+# ---------------------------------------------------------------------------
+# FFprobe Media Inspection, Thumbnail & Waveform Peak Generation
+# ---------------------------------------------------------------------------
+
+def run_ffprobe(file_path):
+    if not ffprobe_path:
+        raise RuntimeError('ffprobe binary not found. Install via: brew install ffmpeg')
+    args = [
+        ffprobe_path,
+        '-v', 'quiet',
+        '-print_format', 'json',
+        '-show_format',
+        '-show_streams',
+        file_path,
+    ]
+    res = subprocess.run(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+        check=False,
+    )
+    if res.returncode != 0:
+        err_msg = res.stderr.decode('utf-8', errors='replace').strip() or 'ffprobe failed'
+        raise RuntimeError(err_msg)
+    return json.loads(res.stdout.decode('utf-8', errors='replace'))
+
+
+def parse_frame_rate(rate_str):
+    if not rate_str or not isinstance(rate_str, str):
+        return FPS
+    if '/' in rate_str:
+        parts = rate_str.split('/', 1)
+        num = to_number(parts[0], 0.0)
+        den = to_number(parts[1], 0.0)
+        if den > 0 and num > 0:
+            return round(num / den, 3)
+    parsed = to_number(rate_str, 0.0)
+    return round(parsed, 3) if parsed > 0 else FPS
+
+
+def generate_thumbnail(file_path, out_path):
+    if not ffmpeg_path:
+        return False
+    args = [
+        ffmpeg_path,
+        '-y',
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-ss', '0',
+        '-i', file_path,
+        '-frames:v', '1',
+        '-vf', 'scale=320:-1',
+        '-q:v', '4',
+        out_path,
+    ]
+    try:
+        res = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+            check=False,
+        )
+        return res.returncode == 0 and os.path.exists(out_path)
+    except Exception:
+        return False
+
+
+def generate_waveform_peaks(file_path, out_json_path, target_bins=800):
+    if not ffmpeg_path:
+        return False
+    args = [
+        ffmpeg_path,
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-i', file_path,
+        '-vn',
+        '-ac', '1',
+        '-ar', '8000',
+        '-f', 's16le',
+        'pipe:1',
+    ]
+    try:
+        res = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+            check=False,
+        )
+        raw = res.stdout or b''
+        if res.returncode != 0 or len(raw) == 0:
+            return False
+
+        usable_len = (len(raw) // 2) * 2
+        if usable_len == 0:
+            with open(out_json_path, 'w', encoding='utf-8') as f:
+                json.dump({'peaks': [0] * target_bins}, f)
+            return True
+
+        samples = array.array('h')
+        samples.frombytes(raw[:usable_len])
+        if sys.byteorder != 'little':
+            samples.byteswap()
+
+        total_samples = len(samples)
+        bin_count = min(target_bins, max(1, total_samples))
+        samples_per_bin = total_samples / bin_count
+        raw_peaks = [0.0] * bin_count
+        global_max = 0.0
+
+        for i in range(bin_count):
+            start_idx = int(math.floor(i * samples_per_bin))
+            end_idx = min(total_samples, max(start_idx + 1, int(math.floor((i + 1) * samples_per_bin))))
+            chunk = samples[start_idx:end_idx]
+            lo = min(chunk)
+            hi = max(chunk)
+            max_abs = max(abs(lo), abs(hi)) / 32768.0
+            raw_peaks[i] = max_abs
+            if max_abs > global_max:
+                global_max = max_abs
+
+        norm_factor = (1.0 / global_max) if global_max > 0.0001 else 1.0
+        peaks = [round(v * norm_factor, 4) for v in raw_peaks]
+        with open(out_json_path, 'w', encoding='utf-8') as f:
+            json.dump({'peaks': peaks}, f)
+        return True
+    except Exception:
+        return False
+
+
+def inspect_and_cache_source(paths_obj, project_id, file_path, original_name, storage_type, existing_source_id=None):
+    probe = run_ffprobe(file_path)
+    streams = probe.get('streams') if isinstance(probe.get('streams'), list) else []
+    fmt = probe.get('format') if isinstance(probe.get('format'), dict) else {}
+
+    video_stream = None
+    audio_stream = None
+    for s in streams:
+        if not isinstance(s, dict):
+            continue
+        disp = s.get('disposition') if isinstance(s.get('disposition'), dict) else {}
+        if video_stream is None and s.get('codec_type') == 'video' and disp.get('attached_pic') != 1:
+            video_stream = s
+        if audio_stream is None and s.get('codec_type') == 'audio':
+            audio_stream = s
+
+    _, ext = os.path.splitext(original_name or file_path)
+    ext = ext.lower()
+    is_video = bool(video_stream) and (ext in VIDEO_EXTENSIONS or to_number(video_stream.get('width'), 0) > 0)
+    media_type = 'video' if is_video else 'audio'
+
+    duration_sec = to_number(fmt.get('duration'), 0.0)
+    if duration_sec <= 0:
+        v_dur = to_number(video_stream.get('duration'), 0.0) if video_stream else 0.0
+        a_dur = to_number(audio_stream.get('duration'), 0.0) if audio_stream else 0.0
+        duration_sec = v_dur or a_dur or 0.0
+    if duration_sec <= 0:
+        duration_sec = 1.0
+
+    width = int(to_number(video_stream.get('width'), 1920)) or 1920 if video_stream else 0
+    height = int(to_number(video_stream.get('height'), 1080)) or 1080 if video_stream else 0
+    if video_stream:
+        rate_str = video_stream.get('r_frame_rate') or video_stream.get('avg_frame_rate')
+        source_fps = parse_frame_rate(rate_str)
+    else:
+        source_fps = FPS
+
+    total_frames = max(1, js_round(duration_sec * FPS))
+    has_audio = audio_stream is not None
+    sample_rate = (int(to_number(audio_stream.get('sample_rate'), 48000)) or 48000) if audio_stream else 0
+    channels = (int(to_number(audio_stream.get('channels'), 2)) or 2) if audio_stream else 0
+
+    source_id = existing_source_id or generate_id('src', 6)
+    thumbnail_url = None
+    peaks_url = None
+
+    if media_type == 'video':
+        thumb_file = source_id + '.jpg'
+        if generate_thumbnail(file_path, os.path.join(paths_obj['cacheDir'], thumb_file)):
+            thumbnail_url = '/api/projects/{}/cache/{}'.format(project_id, thumb_file)
+
+    if has_audio:
+        peaks_file = source_id + '_peaks.json'
+        if generate_waveform_peaks(file_path, os.path.join(paths_obj['cacheDir'], peaks_file), 800):
+            peaks_url = '/api/projects/{}/cache/{}'.format(project_id, peaks_file)
+
+    return {
+        'id': source_id,
+        'name': original_name or os.path.basename(file_path),
+        'path': file_path,
+        'storageType': storage_type,
+        'mediaType': media_type,
+        'width': width,
+        'height': height,
+        'sourceFps': source_fps,
+        'durationSec': round(duration_sec, 4),
+        'totalFrames': total_frames,
+        'hasAudio': has_audio,
+        'sampleRate': sample_rate,
+        'channels': channels,
+        'missing': False,
+        'thumbnailUrl': thumbnail_url,
+        'peaksUrl': peaks_url,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4K PNG -> 1920x1080 PNG Converter
+# ---------------------------------------------------------------------------
+
+png_registry_lock = threading.Lock()
+converted_png_registry = {}
+
+
+def register_converted_png(file_path):
+    token = secrets.token_hex(8)
+    with png_registry_lock:
+        converted_png_registry[token] = {
+            'filePath': file_path,
+            'filename': os.path.basename(file_path),
+        }
+        while len(converted_png_registry) > 200:
+            oldest_key = next(iter(converted_png_registry))
+            converted_png_registry.pop(oldest_key, None)
+    return token
+
+
+def probe_image_dimensions(file_path):
+    try:
+        info = run_ffprobe(file_path)
+        for s in (info.get('streams') or []):
+            if to_number(s.get('width'), 0) > 0 and to_number(s.get('height'), 0) > 0:
+                return {
+                    'width': int(to_number(s.get('width'), 0)),
+                    'height': int(to_number(s.get('height'), 0)),
+                }
+        return {'width': 0, 'height': 0}
+    except Exception:
+        return {'width': 0, 'height': 0}
+
+
+def run_ffmpeg_exec(args, timeout_sec=60):
+    if not ffmpeg_path:
+        raise RuntimeError('FFmpeg not found. Install via: brew install ffmpeg')
+    res = subprocess.run(
+        [ffmpeg_path] + list(args),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout_sec,
+        check=False,
+    )
+    if res.returncode != 0:
+        msg = res.stderr.decode('utf-8', errors='replace').strip() or 'FFmpeg conversion failed'
+        raise RuntimeError(msg)
+
+
+def convert_png_to_1080p(input_path, out_dir, original_name):
+    if not ffmpeg_path:
+        raise RuntimeError('FFmpeg not found. Install via: brew install ffmpeg')
+    os.makedirs(out_dir, exist_ok=True)
+    dims = probe_image_dimensions(input_path)
+    raw_name = original_name or os.path.basename(input_path)
+    base, _ = os.path.splitext(raw_name)
+    base = base or 'image'
+    out_path = get_unique_dest_path(out_dir, base + '_1080p.png')
+
+    args = [
+        '-y',
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-i', input_path,
+        '-vf', 'scale=1920:1080:flags=lanczos:force_original_aspect_ratio=increase,crop=1920:1080',
+        '-frames:v', '1',
+        '-c:v', 'png',
+        '-compression_level', '6',
+        out_path,
+    ]
+    run_ffmpeg_exec(args, timeout_sec=60)
+
+    if not os.path.isfile(out_path):
+        raise RuntimeError('Failed to write converted PNG for {}'.format(raw_name))
+    out_stat = os.stat(out_path)
+    token = register_converted_png(out_path)
+
+    return {
+        'id': token,
+        'originalName': raw_name,
+        'outputName': os.path.basename(out_path),
+        'outputPath': out_path,
+        'outputDir': out_dir,
+        'origWidth': dims['width'],
+        'origHeight': dims['height'],
+        'width': 1920,
+        'height': 1080,
+        'size': out_stat.st_size,
+        'downloadUrl': '/api/tools/png1080/download/' + token,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Single-Pass Deduplicated FFmpeg Export Engine
+# ---------------------------------------------------------------------------
+
+export_jobs_lock = threading.Lock()
+export_jobs = {}
+
+
+def build_atempo_chain(speed):
+    filters = []
+    remaining = float(speed)
+    while remaining > 2.0 + 1e-6:
+        filters.append('atempo=2.0')
+        remaining /= 2.0
+    while remaining < 0.5 - 1e-6:
+        filters.append('atempo=0.5')
+        remaining /= 0.5
+    if abs(remaining - 1.0) > 1e-4:
+        filters.append('atempo={:.6f}'.format(remaining))
+    return ','.join(filters)
+
+
+def parse_ffmpeg_time_to_seconds(line):
+    m = re.search(r'time=(\d{2}):(\d{2}):(\d{2}\.\d+)', line or '')
+    if not m:
+        return None
+    hours = int(m.group(1))
+    mins = int(m.group(2))
+    secs = float(m.group(3))
+    return hours * 3600.0 + mins * 60.0 + secs
+
+
+def build_export_pipeline(project, paths_obj, options):
+    options = options if isinstance(options, dict) else {}
+    res_map = {
+        '1920x1080': {'w': 1920, 'h': 1080, 'tag': '1080p'},
+        '1280x720': {'w': 1280, 'h': 720, 'tag': '720p'},
+        '3840x2160': {'w': 3840, 'h': 2160, 'tag': '4k'},
+    }
+    res_spec = res_map.get(str(options.get('resolution') or '1920x1080'), res_map['1920x1080'])
+    out_w = res_spec['w']
+    out_h = res_spec['h']
+
+    tracks = project.get('tracks') if isinstance(project.get('tracks'), dict) else {}
+    track1 = tracks.get('track1') if isinstance(tracks.get('track1'), list) else []
+    track2 = tracks.get('track2') if isinstance(tracks.get('track2'), list) else []
+    track3 = tracks.get('track3') if isinstance(tracks.get('track3'), list) else []
+
+    if len(track1) == 0:
+        raise ValueError('Track 1 must contain at least one video clip to export.')
+
+    sources_list = project.get('sources') if isinstance(project.get('sources'), list) else []
+    source_map = {s.get('id'): s for s in sources_list if isinstance(s, dict) and s.get('id')}
+
+    layout = resolve_track1_layout_and_transitions(track1, project.get('transitions') or [])
+    layout_clips = layout['clips']
+    junction_transitions = layout['junctionTransitions']
+    total_track1_frames = layout['totalFrames']
+
+    t1_resolved = []
+    for clip in layout_clips:
+        src_id = clip.get('sourceId')
+        source = source_map.get(src_id)
+        if not source:
+            raise ValueError('Missing source metadata for Track 1 clip ({})'.format(src_id))
+        src_path = source.get('path')
+        if not src_path or not os.path.exists(str(src_path)):
+            raise ValueError('Missing source file on disk: {}'.format(source.get('name')))
+        item = dict(clip)
+        item['source'] = source
+        t1_resolved.append(item)
+
+    total_video_seconds = total_track1_frames / float(FPS)
+
+    # Collect active audio segments from Track 1 and Tracks 2 & 3
+    audio_jobs = []
+    for clip in t1_resolved:
+        vol = to_number(clip.get('volume'), 1.0) if clip.get('volume') is not None else 1.0
+        if clip['source'].get('hasAudio') and vol > 0.0001:
+            audio_jobs.append({
+                'clip': clip,
+                'source': clip['source'],
+                'speed': clip['speed'],
+                'reversed': bool(clip.get('reversed')),
+                'inFrame': clip['inFrame'],
+                'outFrame': clip['outFrame'],
+                'timelineStartFrame': clip['timelineStartFrame'],
+                'volume': vol,
+                'fadeInSec': max(0.0, to_number(clip.get('fadeInSec'), 0.0)),
+                'fadeOutSec': max(0.0, to_number(clip.get('fadeOutSec'), 0.0)),
+            })
+
+    for track_list in (track2, track3):
+        for clip in track_list:
+            if not isinstance(clip, dict):
+                continue
+            start_frame = max(0, js_round(to_number(clip.get('timelineStartFrame'), 0)))
+            if start_frame >= total_track1_frames:
+                continue
+            src_id = clip.get('sourceId')
+            source = source_map.get(src_id)
+            if not source:
+                raise ValueError('Missing source metadata for audio clip ({})'.format(src_id))
+            src_path = source.get('path')
+            if not src_path or not os.path.exists(str(src_path)):
+                raise ValueError('Missing audio source file on disk: {}'.format(source.get('name')))
+            if not source.get('hasAudio'):
+                continue
+            vol = to_number(clip.get('volume'), 1.0) if clip.get('volume') is not None else 1.0
+            if vol <= 0.0001:
+                continue
+            in_frame = max(0, js_round(to_number(clip.get('inFrame'), 0)))
+            raw_out = to_number(clip.get('outFrame'), 0)
+            out_frame = max(in_frame + 1, js_round(raw_out if raw_out > 0 else in_frame + 1))
+            audio_jobs.append({
+                'clip': clip,
+                'source': source,
+                'speed': 1.0,
+                'reversed': False,
+                'inFrame': in_frame,
+                'outFrame': out_frame,
+                'timelineStartFrame': start_frame,
+                'volume': vol,
+                'fadeInSec': max(0.0, to_number(clip.get('fadeInSec'), 0.0)),
+                'fadeOutSec': max(0.0, to_number(clip.get('fadeOutSec'), 0.0)),
+            })
+
+    # Deduplicate -i inputs across all used sources
+    unique_sources = []
+    input_index_by_source_id = {}
+
+    def ensure_input(source):
+        sid = source['id']
+        if sid not in input_index_by_source_id:
+            input_index_by_source_id[sid] = len(unique_sources)
+            unique_sources.append(source)
+        return input_index_by_source_id[sid]
+
+    video_use_count = {}
+    audio_use_count = {}
+
+    for item in t1_resolved:
+        idx = ensure_input(item['source'])
+        video_use_count[idx] = video_use_count.get(idx, 0) + 1
+    for aj in audio_jobs:
+        idx = ensure_input(aj['source'])
+        audio_use_count[idx] = audio_use_count.get(idx, 0) + 1
+
+    filter_lines = []
+    video_pad_cursor = {}
+    audio_pad_cursor = {}
+
+    for idx, count in video_use_count.items():
+        if count > 1:
+            outs = ''.join('[vin_{}_{}]'.format(idx, k) for k in range(count))
+            filter_lines.append('[{}:v]split={}{}'.format(idx, count, outs))
+            video_pad_cursor[idx] = 0
+
+    for idx, count in audio_use_count.items():
+        if count > 1:
+            outs = ''.join('[ain_{}_{}]'.format(idx, k) for k in range(count))
+            filter_lines.append('[{}:a]asplit={}{}'.format(idx, count, outs))
+            audio_pad_cursor[idx] = 0
+
+    def next_video_pad(idx):
+        if video_use_count.get(idx, 0) > 1:
+            k = video_pad_cursor[idx]
+            video_pad_cursor[idx] = k + 1
+            return '[vin_{}_{}]'.format(idx, k)
+        return '[{}:v]'.format(idx)
+
+    def next_audio_pad(idx):
+        if audio_use_count.get(idx, 0) > 1:
+            k = audio_pad_cursor[idx]
+            audio_pad_cursor[idx] = k + 1
+            return '[ain_{}_{}]'.format(idx, k)
+        return '[{}:a]'.format(idx)
+
+    # Track 1 canonical video normalization & junction transitions graph
+    for i, clip in enumerate(t1_resolved):
+        idx = input_index_by_source_id[clip['source']['id']]
+        in_pad = next_video_pad(idx)
+        parts = [
+            'fps={}'.format(FPS),
+            'trim=start_frame={}:end_frame={}'.format(clip['inFrame'], clip['outFrame']),
+            'setpts=PTS-STARTPTS',
+        ]
+        if clip['reversed']:
+            parts.extend(['reverse', 'setpts=PTS-STARTPTS'])
+        if abs(clip['speed'] - 1.0) > 1e-4:
+            parts.append('setpts={:.6f}*PTS'.format(1.0 / clip['speed']))
+        if clip['mirrored']:
+            parts.append('hflip')
+
+        exposure = clamp_color_grade(clip.get('exposure'))
+        saturation = clamp_color_grade(clip.get('saturation'))
+        contrast = clamp_color_grade(clip.get('contrast'))
+        hue = clamp_hue_grade(clip.get('hue'))
+        red = clamp_color_grade(clip.get('red'))
+        green = clamp_color_grade(clip.get('green'))
+        blue = clamp_color_grade(clip.get('blue'))
+
+        if exposure != 0:
+            exp_factor = '{:.3f}'.format(1.0 + exposure / 100.0)
+            parts.extend([
+                'format=yuv420p',
+                "lutyuv=y='clip(16+(val-16)*{},16,235)'".format(exp_factor),
+            ])
+        if contrast != 0 or saturation != 0:
+            con_factor = '{:.3f}'.format(1.0 + contrast / 100.0)
+            sat_factor = '{:.3f}'.format(1.0 + saturation / 100.0)
+            parts.append('eq=contrast={}:saturation={}'.format(con_factor, sat_factor))
+        if hue != 0:
+            parts.append('hue=h={}'.format(hue))
+        if red != 0 or green != 0 or blue != 0:
+            r_gain = max(0.0, 1.0 + red / 100.0)
+            g_gain = max(0.0, 1.0 + green / 100.0)
+            b_gain = max(0.0, 1.0 + blue / 100.0)
+            parts.extend([
+                'colorchannelmixer=rr={:.3f}:gg={:.3f}:bb={:.3f}'.format(r_gain, g_gain, b_gain),
+                'format=yuv420p',
+            ])
+
+        tail_pad = (int(math.ceil(1.0 / clip['speed'])) + 1) if clip['speed'] < 1.0 else 1
+        parts.extend([
+            'fps={}'.format(FPS),
+            'scale={}:{}:flags=lanczos:force_original_aspect_ratio=decrease'.format(out_w, out_h),
+            'pad={}:{}:(ow-iw)/2:(oh-ih)/2:black'.format(out_w, out_h),
+            'setsar=1',
+            'format=yuv420p',
+            'tpad=stop_mode=clone:stop={}'.format(tail_pad),
+            'trim=start_frame=0:end_frame={}'.format(clip['durationFrames']),
+            'setpts=PTS-STARTPTS',
+        ])
+
+        has_left = clip['leftTransitionFrames'] > 0
+        has_right = clip['rightTransitionFrames'] > 0
+        slice_count = (1 if has_left else 0) + 1 + (1 if has_right else 0)
+
+        if slice_count == 1:
+            filter_lines.append('{}{}[v_body_{}]'.format(in_pad, ','.join(parts), i))
+            continue
+
+        norm_pad = '[v_norm_{}]'.format(i)
+        filter_lines.append('{}{}{}'.format(in_pad, ','.join(parts), norm_pad))
+
+        split_pads = []
+        if has_left:
+            split_pads.append('[vsp_l_{}]'.format(i))
+        split_pads.append('[vsp_b_{}]'.format(i))
+        if has_right:
+            split_pads.append('[vsp_r_{}]'.format(i))
+        filter_lines.append('{}split={}{}'.format(norm_pad, slice_count, ''.join(split_pads)))
+
+        left_end = clip['leftTransitionFrames']
+        right_start = clip['durationFrames'] - clip['rightTransitionFrames']
+
+        if has_left:
+            in_trans = junction_transitions[i - 1]
+            if in_trans and in_trans['type'] in ('fade_black', 'fade_white'):
+                fade_color = 'white' if in_trans['type'] == 'fade_white' else 'black'
+                ramp = left_end
+                filter_lines.append(
+                    '[vsp_l_{i}]trim=start_frame=0:end_frame={ramp},setpts=PTS-STARTPTS,'
+                    'tpad=start=1:start_mode=clone,fade=t=in:start_frame=0:nb_frames={nb}:color={color},'
+                    'trim=start_frame=1:end_frame={nb},setpts=PTS-STARTPTS[v_left_{i}]'.format(
+                        i=i, ramp=ramp, nb=ramp + 1, color=fade_color
+                    )
+                )
+            else:
+                filter_lines.append(
+                    '[vsp_l_{}]trim=start_frame=0:end_frame={},setpts=PTS-STARTPTS[v_left_{}]'.format(
+                        i, left_end, i
+                    )
+                )
+
+        filter_lines.append(
+            '[vsp_b_{}]trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS[v_body_{}]'.format(
+                i, left_end, right_start, i
+            )
+        )
+
+        if has_right:
+            out_trans = junction_transitions[i]
+            if out_trans and out_trans['type'] in ('fade_black', 'fade_white'):
+                fade_color = 'white' if out_trans['type'] == 'fade_white' else 'black'
+                ramp = clip['rightTransitionFrames']
+                filter_lines.append(
+                    '[vsp_r_{i}]trim=start_frame={rs}:end_frame={dur},setpts=PTS-STARTPTS,'
+                    'tpad=start=1:start_mode=clone,fade=t=out:start_frame=0:nb_frames={nb}:color={color},'
+                    'trim=start_frame=1:end_frame={nb},setpts=PTS-STARTPTS[v_right_{i}]'.format(
+                        i=i, rs=right_start, dur=clip['durationFrames'], nb=ramp + 1, color=fade_color
+                    )
+                )
+            else:
+                filter_lines.append(
+                    '[vsp_r_{}]trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS[v_right_{}]'.format(
+                        i, right_start, clip['durationFrames'], i
+                    )
+                )
+
+    # Assemble ordered video segments across clips and junctions
+    v_concat_pads = []
+    for i in range(len(t1_resolved)):
+        if i > 0:
+            prev_trans = junction_transitions[i - 1]
+            if prev_trans and prev_trans['type'] in ('fade_black', 'fade_white'):
+                v_concat_pads.append('[v_left_{}]'.format(i))
+        v_concat_pads.append('[v_body_{}]'.format(i))
+        if i < len(t1_resolved) - 1:
+            next_trans = junction_transitions[i]
+            if next_trans and next_trans['type'] == 'transform':
+                filter_lines.append(
+                    "[v_right_{i}][v_left_{n}]blend=all_expr='(A+B)/2',setpts=PTS-STARTPTS[vtrans_{i}]".format(
+                        i=i, n=i + 1
+                    )
+                )
+                v_concat_pads.append('[vtrans_{}]'.format(i))
+            elif next_trans and next_trans['type'] in ('fade_black', 'fade_white'):
+                fade_color = 'white' if next_trans['type'] == 'fade_white' else 'black'
+                filter_lines.append(
+                    'color=c={}:s={}x{}:r={}:d=0.1,trim=start_frame=0:end_frame=1,'
+                    'setpts=PTS-STARTPTS,setsar=1,format=yuv420p[vcenter_{}]'.format(
+                        fade_color, out_w, out_h, FPS, i
+                    )
+                )
+                v_concat_pads.extend(['[v_right_{}]'.format(i), '[vcenter_{}]'.format(i)])
+
+    if len(v_concat_pads) == 1:
+        filter_lines.append('{}null[vout]'.format(v_concat_pads[0]))
+    else:
+        filter_lines.append('{}concat=n={}:v=1:a=0[vout]'.format(''.join(v_concat_pads), len(v_concat_pads)))
+
+    # Audio filter chains (48kHz stereo, exact sample trim, fades, adelay, amix + alimiter)
+    a_seg_pads = []
+    for j, aj in enumerate(audio_jobs):
+        idx = input_index_by_source_id[aj['source']['id']]
+        in_pad = next_audio_pad(idx)
+        out_pad = '[aseg_{}]'.format(j)
+
+        start_sample = js_round((aj['inFrame'] / float(FPS)) * SAMPLE_RATE)
+        end_sample = max(start_sample + 1, js_round((aj['outFrame'] / float(FPS)) * SAMPLE_RATE))
+        clip_dur_sec = (aj['outFrame'] - aj['inFrame']) / float(FPS * aj['speed'])
+
+        fade_in = min(aj['fadeInSec'], clip_dur_sec)
+        fade_out = min(aj['fadeOutSec'], max(0.0, clip_dur_sec - fade_in))
+        delay_ms = max(0, js_round((aj['timelineStartFrame'] / float(FPS)) * 1000.0))
+
+        parts = [
+            'aresample={}'.format(SAMPLE_RATE),
+            'aformat=sample_fmts=fltp:channel_layouts=stereo',
+            'atrim=start_sample={}:end_sample={}'.format(start_sample, end_sample),
+            'asetpts=PTS-STARTPTS',
+        ]
+        if aj['reversed']:
+            parts.extend(['areverse', 'asetpts=PTS-STARTPTS'])
+        if abs(aj['speed'] - 1.0) > 1e-4:
+            atempo_chain = build_atempo_chain(aj['speed'])
+            if atempo_chain:
+                parts.append(atempo_chain)
+        if abs(aj['volume'] - 1.0) > 1e-4:
+            parts.append('volume={:.3f}'.format(aj['volume']))
+        if fade_in > 0.001:
+            parts.append('afade=t=in:st=0:d={:.3f}'.format(fade_in))
+        if fade_out > 0.001:
+            fade_out_start = max(0.0, clip_dur_sec - fade_out)
+            parts.append('afade=t=out:st={:.3f}:d={:.3f}'.format(fade_out_start, fade_out))
+        if delay_ms > 0:
+            parts.append('adelay={}|{}'.format(delay_ms, delay_ms))
+
+        filter_lines.append('{}{}{}'.format(in_pad, ','.join(parts), out_pad))
+        a_seg_pads.append(out_pad)
+
+    if len(a_seg_pads) > 1:
+        filter_lines.append(
+            '{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,'
+            'alimiter=limit=0.98:level=disabled,atrim=0:{:.6f},asetpts=PTS-STARTPTS[aout]'.format(
+                ''.join(a_seg_pads), len(a_seg_pads), total_video_seconds
+            )
+        )
+    elif len(a_seg_pads) == 1:
+        filter_lines.append(
+            '{}alimiter=limit=0.98:level=disabled,atrim=0:{:.6f},asetpts=PTS-STARTPTS[aout]'.format(
+                a_seg_pads[0], total_video_seconds
+            )
+        )
+
+    codec = 'h265' if options.get('codec') == 'h265' else 'h264'
+    encoder_mode = 'software' if options.get('encoderMode') == 'software' else 'hardware'
+    hw_snap = get_hw_support_snapshot()
+    use_vt = (
+        encoder_mode == 'hardware'
+        and (hw_snap['hevc_videotoolbox'] if codec == 'h265' else hw_snap['h264_videotoolbox'])
+    )
+
+    rate_control_mode = options.get('rateControlMode')
+    if rate_control_mode == 'bitrate':
+        raw_mbps = to_number(options.get('bitrateMbps'), 15.0)
+        if raw_mbps <= 0:
+            raw_mbps = 15.0
+        mbps = max(2.0, min(80.0, raw_mbps))
+        rate_args = [
+            '-b:v', fmt_num_trim(mbps, 2) + 'M',
+            '-maxrate', fmt_num_trim(mbps * 1.5, 2) + 'M',
+            '-bufsize', fmt_num_trim(mbps * 2.0, 2) + 'M',
+        ]
+    elif rate_control_mode == 'crf':
+        raw_crf = to_number(options.get('crf'), 18.0)
+        if raw_crf <= 0:
+            raw_crf = 18.0
+        crf_val = max(14, min(32, js_round(raw_crf)))
+        vt_q = max(1, min(100, js_round(100.0 - crf_val * 1.8)))
+        rate_args = ['-q:v', str(vt_q)] if use_vt else ['-crf', str(crf_val)]
+    else:
+        raw_quality = options.get('quality')
+        quality = raw_quality if raw_quality in ('super', 'high', 'medium', 'low') else 'high'
+        vt_quality_map = {'super': '90', 'high': '85', 'medium': '75', 'low': '65'}
+        sw_crf_map = {'super': '11', 'high': '14', 'medium': '18', 'low': '23'}
+        rate_args = ['-q:v', vt_quality_map[quality]] if use_vt else ['-crf', sw_crf_map[quality]]
+
+    if codec == 'h265':
+        if use_vt:
+            video_codec_args = ['-c:v', 'hevc_videotoolbox', '-allow_sw', '1'] + rate_args + ['-tag:v', 'hvc1']
+        else:
+            video_codec_args = ['-c:v', 'libx265', '-preset', 'medium'] + rate_args + ['-tag:v', 'hvc1']
+    elif use_vt:
+        video_codec_args = ['-c:v', 'h264_videotoolbox', '-allow_sw', '1'] + rate_args
+    else:
+        video_codec_args = [
+            '-c:v', 'libx264',
+            '-preset', 'medium',
+        ] + rate_args + [
+            '-profile:v', 'high',
+            '-level', '5.1' if out_w > 1920 else '4.1',
+        ]
+
+    raw_abr = re.sub(r'\s*kbps$', 'k', str(options.get('audioBitrate') or '192k').lower())
+    audio_bitrate = raw_abr if raw_abr in ALLOWED_AUDIO_BITRATES else '192k'
+
+    raw_base = str(options.get('filename') or project.get('name') or 'export')
+    raw_base = re.sub(r'\.mp4$', '', raw_base, flags=re.IGNORECASE)
+    safe_base = sanitize_filename_component(raw_base).strip() or 'export'
+    timestamp = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H-%M-%S')
+    out_filename = '{}_{}.mp4'.format(safe_base, timestamp)
+    out_path = os.path.join(paths_obj['exportsDir'], out_filename)
+
+    filter_complex = ';'.join(filter_lines)
+    ffmpeg_args = ['-y', '-hide_banner']
+    for src in unique_sources:
+        ffmpeg_args.extend(['-i', src['path']])
+
+    filter_script_path = None
+    if len(filter_complex) > 24000:
+        filter_script_path = os.path.join(paths_obj['exportsDir'], '.filter_{}.txt'.format(int(time.time() * 1000)))
+        with open(filter_script_path, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(filter_complex)
+        ffmpeg_args.extend(['-filter_complex_script', filter_script_path])
+    else:
+        ffmpeg_args.extend(['-filter_complex', filter_complex])
+
+    ffmpeg_args.extend(['-map', '[vout]'])
+    if len(a_seg_pads) > 0:
+        ffmpeg_args.extend(['-map', '[aout]', '-c:a', 'aac', '-ar', str(SAMPLE_RATE), '-ac', '2', '-b:a', audio_bitrate])
+    else:
+        ffmpeg_args.append('-an')
+
+    ffmpeg_args.extend(video_codec_args)
+    ffmpeg_args.extend([
+        '-pix_fmt', 'yuv420p',
+        '-r', str(FPS),
+        '-t', '{:.6f}'.format(total_video_seconds),
+        '-movflags', '+faststart',
+        out_path,
+    ])
+
+    return {
+        'ffmpegArgs': ffmpeg_args,
+        'outFilename': out_filename,
+        'outPath': out_path,
+        'totalVideoSeconds': total_video_seconds,
+        'filterScriptPath': filter_script_path,
+        'encoderUsed': video_codec_args[1],
+    }
+
+
+def _run_export_worker(job_id, plan):
+    stderr_tail = ''
+    try:
+        proc = subprocess.Popen(
+            [ffmpeg_path] + plan['ffmpegArgs'],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        carry = ''
+        while True:
+            chunk = proc.stderr.read(4096)
+            if not chunk:
+                break
+            text = chunk.decode('utf-8', errors='replace')
+            stderr_tail = (stderr_tail + text)[-6000:]
+            combined = carry + text
+            lines = re.split(r'\r\n|\r|\n', combined)
+            carry = lines.pop() if lines else ''
+            for line in lines:
+                t = parse_ffmpeg_time_to_seconds(line)
+                if t is not None and plan['totalVideoSeconds'] > 0:
+                    pct = min(99, js_round((t / plan['totalVideoSeconds']) * 100.0))
+                    with export_jobs_lock:
+                        job = export_jobs.get(job_id)
+                        if job is not None:
+                            job['percent'] = max(job['percent'], pct)
+        if carry:
+            t = parse_ffmpeg_time_to_seconds(carry)
+            if t is not None and plan['totalVideoSeconds'] > 0:
+                pct = min(99, js_round((t / plan['totalVideoSeconds']) * 100.0))
+                with export_jobs_lock:
+                    job = export_jobs.get(job_id)
+                    if job is not None:
+                        job['percent'] = max(job['percent'], pct)
+
+        code = proc.wait()
+        with export_jobs_lock:
+            job = export_jobs.get(job_id)
+            if job is not None:
+                if code == 0 and os.path.exists(plan['outPath']):
+                    job['status'] = 'completed'
+                    job['percent'] = 100
+                    job['completedAt'] = iso_now()
+                else:
+                    job['status'] = 'failed'
+                    tail_lines = re.split(r'\r?\n', stderr_tail.strip())
+                    job['error'] = '\n'.join(tail_lines[-6:]).strip() or 'FFmpeg exited with code {}'.format(code)
+    except Exception as exc:
+        with export_jobs_lock:
+            job = export_jobs.get(job_id)
+            if job is not None:
+                job['status'] = 'failed'
+                job['error'] = str(exc)
+    finally:
+        fsp = plan.get('filterScriptPath')
+        if fsp and os.path.exists(fsp):
+            try:
+                os.unlink(fsp)
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# HTTP Request Handler & Server
+# ---------------------------------------------------------------------------
+
+RE_PROJECT_ROOT = re.compile(r'^/api/projects/([^/]+)$')
+RE_PROJECT_DUPLICATE = re.compile(r'^/api/projects/([^/]+)/duplicate$')
+RE_PROJECT_SOURCES_UPLOAD = re.compile(r'^/api/projects/([^/]+)/sources/upload$')
+RE_PROJECT_SOURCES_LINK = re.compile(r'^/api/projects/([^/]+)/sources/link$')
+RE_PROJECT_VERIFY_SOURCES = re.compile(r'^/api/projects/([^/]+)/verify-sources$')
+RE_PROJECT_RELINK = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/relink$')
+RE_PROJECT_MEDIA_DELETE = re.compile(r'^/api/projects/([^/]+)/media/([^/]+)$')
+RE_PROJECT_STREAM = re.compile(r'^/api/projects/([^/]+)/stream/([^/]+)$')
+RE_PROJECT_CACHE = re.compile(r'^/api/projects/([^/]+)/cache/([^/]+)$')
+RE_PROJECT_EXPORT = re.compile(r'^/api/projects/([^/]+)/export$')
+RE_PROJECT_EXPORT_FILE = re.compile(r'^/api/projects/([^/]+)/exports/file/([^/]+)$')
+RE_PROJECT_EXPORT_JOB = re.compile(r'^/api/projects/([^/]+)/exports/([^/]+)$')
+RE_PNG_DOWNLOAD = re.compile(r'^/api/tools/png1080/download/([^/]+)$')
+
+
+def _is_disconnect_error(exc):
+    return isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError))
+
+
+class GCutRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, format, *args):
+        # Suppress per-request access logs; startup and error logs remain clean
+        pass
+
+    def _active_port(self):
+        env_port = os.environ.get('PORT')
+        if env_port and env_port.isdigit():
+            return int(env_port)
+        try:
+            return self.server.server_address[1]
+        except Exception:
+            return PORT
+
+    def _add_no_store_headers(self):
+        self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate')
+        self.send_header('Pragma', 'no-cache')
+        self.send_header('Expires', '0')
+
+    def send_json(self, status_code, payload, head_only=False):
+        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        try:
+            self.send_response(status_code)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+        except OSError as exc:
+            if not _is_disconnect_error(exc):
+                raise
+
+    def send_text(self, status_code, text, content_type='text/plain; charset=utf-8', head_only=False):
+        body = text.encode('utf-8') if isinstance(text, str) else bytes(text)
+        try:
+            self.send_response(status_code)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+        except OSError as exc:
+            if not _is_disconnect_error(exc):
+                raise
+
+    def send_file_response(self, file_path, content_type=None, no_store=False, download_name=None, head_only=False):
+        if not os.path.isfile(file_path):
+            return self.send_text(404, 'Not found', head_only=head_only)
+        headers_sent = False
+        try:
+            size = os.path.getsize(file_path)
+            if not content_type:
+                _, ext = os.path.splitext(file_path)
+                ext_lower = ext.lower()
+                content_type = STATIC_MIME_MAP.get(ext_lower)
+                if not content_type:
+                    guessed, _ = mimetypes.guess_type(file_path)
+                    content_type = guessed or 'application/octet-stream'
+
+            self.send_response(200)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(size))
+            if no_store:
+                self._add_no_store_headers()
+            if download_name:
+                safe_ascii = sanitize_filename_component(download_name).replace('"', '_')
+                quoted = urllib.parse.quote(download_name)
+                self.send_header(
+                    'Content-Disposition',
+                    'attachment; filename="{}"; filename*=UTF-8\'\'{}'.format(safe_ascii, quoted),
+                )
+            self.end_headers()
+            headers_sent = True
+            if head_only:
+                return
+            with open(file_path, 'rb') as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except OSError as exc:
+            if not _is_disconnect_error(exc) and not headers_sent:
+                self.send_text(500, str(exc), head_only=head_only)
+
+    def read_json_body(self):
+        raw_len = self.headers.get('Content-Length', '0')
+        try:
+            length = int(raw_len)
+        except ValueError:
+            length = 0
+        if length > MAX_JSON_BODY_BYTES:
+            # Drain or close cleanly so client receives 413
+            self.close_connection = True
+            raise ValueError('Request body too large')
+        if length <= 0:
+            return {}
+        data = self.rfile.read(length)
+        if not data or not data.strip():
+            return {}
+        return json.loads(data.decode('utf-8'))
+
+    def _drain_request_body(self):
+        raw_len = self.headers.get('Content-Length')
+        if not raw_len:
+            return
+        try:
+            remaining = int(raw_len)
+        except ValueError:
+            return
+        while remaining > 0:
+            chunk = self.rfile.read(min(65536, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
+    def _parse_url(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        raw_path = parsed.path or '/'
+        # Normalize trailing slash (except '/') to match Express default non-strict routing
+        norm_path = raw_path if raw_path == '/' else raw_path.rstrip('/')
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        return norm_path, query
+
+    def do_HEAD(self):
+        return self._handle_get_or_head(head_only=True)
+
+    def do_GET(self):
+        return self._handle_get_or_head(head_only=False)
+
+    def _handle_get_or_head(self, head_only=False):
+        req_path, query = self._parse_url()
+
+        if req_path == '/api/system/status':
+            return self.send_json(200, {
+                'ffmpegFound': bool(ffmpeg_path),
+                'ffprobeFound': bool(ffprobe_path),
+                'ffmpegPath': ffmpeg_path,
+                'ffprobePath': ffprobe_path,
+                'hwSupport': get_hw_support_snapshot(),
+                'downloadsDir': DOWNLOADS_DIR if os.path.exists(DOWNLOADS_DIR) else get_home_dir(),
+                'projectsRoot': PROJECTS_ROOT,
+                'installHint': 'brew install ffmpeg',
+            }, head_only=head_only)
+
+        if req_path == '/api/health':
+            return self.send_json(200, {
+                'ok': True,
+                'app': 'gCut',
+                'port': self._active_port(),
+                'ts': int(time.time() * 1000),
+            }, head_only=head_only)
+
+        if req_path == '/api/fs/browse':
+            return self._handle_fs_browse(query, head_only=head_only)
+
+        m = RE_PNG_DOWNLOAD.match(req_path)
+        if m:
+            token = urllib.parse.unquote(m.group(1))
+            with png_registry_lock:
+                entry = converted_png_registry.get(token)
+            if not entry or not entry.get('filePath') or not os.path.isfile(entry['filePath']):
+                return self.send_text(404, 'Converted PNG file not found', head_only=head_only)
+            return self.send_file_response(
+                entry['filePath'],
+                content_type='image/png',
+                download_name=entry['filename'],
+                head_only=head_only,
+            )
+
+        if req_path == '/api/projects':
+            return self._handle_list_projects(head_only=head_only)
+
+        m = RE_PROJECT_STREAM.match(req_path)
+        if m:
+            proj_id = urllib.parse.unquote(m.group(1))
+            source_id = urllib.parse.unquote(m.group(2))
+            return self._handle_stream_source(proj_id, source_id, head_only=head_only)
+
+        m = RE_PROJECT_CACHE.match(req_path)
+        if m:
+            proj_id = urllib.parse.unquote(m.group(1))
+            filename = urllib.parse.unquote(m.group(2))
+            return self._handle_get_cache(proj_id, filename, head_only=head_only)
+
+        m = RE_PROJECT_EXPORT_FILE.match(req_path)
+        if m:
+            proj_id = urllib.parse.unquote(m.group(1))
+            filename = urllib.parse.unquote(m.group(2))
+            return self._handle_download_export(proj_id, filename, head_only=head_only)
+
+        m = RE_PROJECT_EXPORT_JOB.match(req_path)
+        if m:
+            proj_id = urllib.parse.unquote(m.group(1))
+            job_id = urllib.parse.unquote(m.group(2))
+            with export_jobs_lock:
+                job = copy.deepcopy(export_jobs.get(job_id))
+            if not job or job.get('projectId') != proj_id:
+                return self.send_json(404, {'error': 'Export job not found'}, head_only=head_only)
+            return self.send_json(200, {'job': job}, head_only=head_only)
+
+        m = RE_PROJECT_ROOT.match(req_path)
+        if m:
+            proj_id = urllib.parse.unquote(m.group(1))
+            return self._handle_get_project(proj_id, head_only=head_only)
+
+        if req_path == '/magnet.png':
+            pub_magnet = os.path.join(PUBLIC_DIR, 'magnet.png')
+            if os.path.isfile(pub_magnet):
+                return self.send_file_response(pub_magnet, content_type='image/png', no_store=True, head_only=head_only)
+            root_magnet = os.path.join(APP_DIR, 'magnet.png')
+            if os.path.isfile(root_magnet):
+                return self.send_file_response(root_magnet, content_type='image/png', no_store=True, head_only=head_only)
+            return self.send_text(404, 'Not found', head_only=head_only)
+
+        # Static file serving from PUBLIC_DIR
+        return self._handle_static(req_path, head_only=head_only)
+
+    def do_POST(self):
+        req_path, _ = self._parse_url()
+
+        if req_path == '/api/system/update':
+            return self._handle_system_update()
+
+        if req_path == '/api/tools/png1080/upload':
+            return self._handle_png1080_upload()
+
+        if req_path == '/api/tools/png1080/paths':
+            return self._handle_png1080_paths()
+
+        if req_path == '/api/projects':
+            return self._handle_create_project()
+
+        m = RE_PROJECT_DUPLICATE.match(req_path)
+        if m:
+            return self._handle_duplicate_project(urllib.parse.unquote(m.group(1)))
+
+        m = RE_PROJECT_SOURCES_UPLOAD.match(req_path)
+        if m:
+            return self._handle_sources_upload(urllib.parse.unquote(m.group(1)))
+
+        m = RE_PROJECT_SOURCES_LINK.match(req_path)
+        if m:
+            return self._handle_sources_link(urllib.parse.unquote(m.group(1)))
+
+        m = RE_PROJECT_VERIFY_SOURCES.match(req_path)
+        if m:
+            return self._handle_verify_sources(urllib.parse.unquote(m.group(1)))
+
+        m = RE_PROJECT_RELINK.match(req_path)
+        if m:
+            return self._handle_relink_source(
+                urllib.parse.unquote(m.group(1)),
+                urllib.parse.unquote(m.group(2)),
+            )
+
+        m = RE_PROJECT_EXPORT.match(req_path)
+        if m:
+            return self._handle_start_export(urllib.parse.unquote(m.group(1)))
+
+        self._drain_request_body()
+        return self.send_json(404, {'error': 'Not found'})
+
+    def do_PUT(self):
+        req_path, _ = self._parse_url()
+        m = RE_PROJECT_ROOT.match(req_path)
+        if m:
+            return self._handle_put_project(urllib.parse.unquote(m.group(1)))
+        self._drain_request_body()
+        return self.send_json(404, {'error': 'Not found'})
+
+    def do_PATCH(self):
+        req_path, _ = self._parse_url()
+        m = RE_PROJECT_ROOT.match(req_path)
+        if m:
+            return self._handle_patch_project(urllib.parse.unquote(m.group(1)))
+        self._drain_request_body()
+        return self.send_json(404, {'error': 'Not found'})
+
+    def do_DELETE(self):
+        req_path, query = self._parse_url()
+        m = RE_PROJECT_MEDIA_DELETE.match(req_path)
+        if m:
+            return self._handle_delete_media(
+                urllib.parse.unquote(m.group(1)),
+                urllib.parse.unquote(m.group(2)),
+                query,
+            )
+        m = RE_PROJECT_ROOT.match(req_path)
+        if m:
+            return self._handle_delete_project(urllib.parse.unquote(m.group(1)))
+        return self.send_json(404, {'error': 'Not found'})
+
+    # -----------------------------------------------------------------------
+    # Endpoint Implementations
+    # -----------------------------------------------------------------------
+
+    def _handle_static(self, req_path, head_only=False):
+        rel = 'index.html' if req_path == '/' else urllib.parse.unquote(req_path.lstrip('/'))
+        pub_real = os.path.realpath(PUBLIC_DIR)
+        candidate = os.path.realpath(os.path.join(pub_real, rel))
+        if candidate != pub_real and not candidate.startswith(pub_real + os.sep):
+            return self.send_text(403, 'Forbidden', head_only=head_only)
+        if os.path.isdir(candidate):
+            candidate = os.path.join(candidate, 'index.html')
+        if not os.path.isfile(candidate):
+            return self.send_text(404, 'Not found', head_only=head_only)
+        return self.send_file_response(candidate, no_store=True, head_only=head_only)
+
+    def _handle_fs_browse(self, query, head_only=False):
+        try:
+            home = get_home_dir()
+            raw_dir = (query.get('dir') or [''])[0].strip()
+            if not raw_dir:
+                requested = DOWNLOADS_DIR if os.path.exists(DOWNLOADS_DIR) else home
+            else:
+                requested = raw_dir
+            browse_filter = 'png' if (query.get('filter') or [''])[0] == 'png' else 'media'
+            resolved_dir = os.path.abspath(requested)
+            if not os.path.isdir(resolved_dir):
+                return self.send_json(400, {'error': 'Directory not found: {}'.format(resolved_dir)}, head_only=head_only)
+
+            directories = []
+            files = []
+            with os.scandir(resolved_dir) as it:
+                for entry in it:
+                    if entry.name.startswith('.'):
+                        continue
+                    full_path = entry.path
+                    try:
+                        st = os.stat(full_path)
+                        mtime_ms = (st.st_mtime * 1000.0) if st.st_mtime else 0.0
+                        ctime_ms = (st.st_ctime * 1000.0) if st.st_ctime else 0.0
+                        change_ms = max(mtime_ms, ctime_ms)
+                        _, ext = os.path.splitext(entry.name)
+                        ext_lower = ext.lower()
+                        matches = (ext_lower == '.png') if browse_filter == 'png' else has_allowed_extension(entry.name)
+                        if os.path.isdir(full_path):
+                            directories.append({
+                                'name': entry.name,
+                                'path': full_path,
+                                'isDirectory': True,
+                                'changeMs': change_ms,
+                            })
+                        elif os.path.isfile(full_path) and matches:
+                            files.append({
+                                'name': entry.name,
+                                'path': full_path,
+                                'isDirectory': False,
+                                'ext': ext_lower,
+                                'size': st.st_size,
+                                'changeMs': change_ms,
+                                'mtime': iso_from_ts(st.st_mtime),
+                            })
+                    except Exception:
+                        # Ignore unreadable permission-locked items or broken symlinks
+                        pass
+
+            directories.sort(key=lambda x: x['name'].lower())
+            files.sort(key=lambda x: x['name'].lower())
+            combined_entries = sorted(
+                directories + files,
+                key=lambda x: (-x['changeMs'], x['name'].lower()),
+            )
+
+            parent_dir = os.path.dirname(resolved_dir)
+            shortcuts = [
+                s for s in [
+                    {'label': 'Downloads', 'path': os.path.join(home, 'Downloads')},
+                    {'label': 'Desktop', 'path': os.path.join(home, 'Desktop')},
+                    {'label': 'Documents', 'path': os.path.join(home, 'Documents')},
+                    {'label': 'Movies', 'path': os.path.join(home, 'Movies')},
+                    {'label': 'Home', 'path': home},
+                ]
+                if os.path.exists(s['path'])
+            ]
+
+            return self.send_json(200, {
+                'currentDir': resolved_dir,
+                'parentDir': parent_dir if parent_dir != resolved_dir else None,
+                'shortcuts': shortcuts,
+                'entries': combined_entries,
+                'directories': directories,
+                'files': files,
+            }, head_only=head_only)
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)}, head_only=head_only)
+
+    def _handle_system_update(self):
+        backup_dir = '/tmp/gcut_assets_backup'
+        essential_assets = ['LOGO_W.jpg', 'LOGO_B.jpg', 'magnet.png']
+        try:
+            os.makedirs(backup_dir, exist_ok=True)
+            for asset_name in essential_assets:
+                for cand in (
+                    os.path.join(APP_DIR, 'public', asset_name),
+                    os.path.join(APP_DIR, asset_name),
+                ):
+                    if os.path.exists(cand):
+                        shutil.copy2(cand, os.path.join(backup_dir, asset_name))
+                        break
+
+            has_git = os.path.exists(os.path.join(APP_DIR, '.git'))
+            if has_git:
+                update_script = (
+                    'set -e\n'
+                    'cd "$1"\n'
+                    'if git remote get-url origin >/dev/null 2>&1; then\n'
+                    '  git remote set-url origin "$2"\n'
+                    'else\n'
+                    '  git remote add origin "$2"\n'
+                    'fi\n'
+                    'git fetch origin\n'
+                    'git reset --hard origin/main\n'
+                )
+                res = subprocess.run(
+                    ['/bin/bash', '-c', update_script, 'gcut-git-update', APP_DIR, GITHUB_REPO_URL],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=90,
+                    check=False,
+                )
+            else:
+                clone_script = (
+                    'set -e\n'
+                    'TMP_CLONE="/tmp/gcut_repo_clone_$$"\n'
+                    'rm -rf "$TMP_CLONE"\n'
+                    'git clone --branch main "$2" "$TMP_CLONE"\n'
+                    'cp -a "$TMP_CLONE"/. "$1"/\n'
+                    'rm -rf "$TMP_CLONE"\n'
+                )
+                res = subprocess.run(
+                    ['/bin/bash', '-c', clone_script, 'gcut-git-clone', APP_DIR, GITHUB_REPO_URL],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=120,
+                    check=False,
+                )
+
+            if res.returncode != 0:
+                msg = (
+                    res.stderr.decode('utf-8', errors='replace')
+                    or res.stdout.decode('utf-8', errors='replace')
+                    or 'Git update command failed'
+                ).strip()
+                return self.send_json(500, {'error': msg})
+
+            os.makedirs(PUBLIC_DIR, exist_ok=True)
+            for asset_name in essential_assets:
+                pub_asset = os.path.join(PUBLIC_DIR, asset_name)
+                root_asset = os.path.join(APP_DIR, asset_name)
+                bak_asset = os.path.join(backup_dir, asset_name)
+                if not os.path.exists(pub_asset):
+                    if os.path.exists(root_asset):
+                        shutil.copy2(root_asset, pub_asset)
+                    elif os.path.exists(bak_asset):
+                        shutil.copy2(bak_asset, pub_asset)
+                if not os.path.exists(root_asset) and os.path.exists(pub_asset):
+                    shutil.copy2(pub_asset, root_asset)
+
+            for exe_name in ('start.command', 'server.py'):
+                exe_path = os.path.join(APP_DIR, exe_name)
+                if os.path.exists(exe_path):
+                    os.chmod(exe_path, 0o755)
+
+            active_port = self._active_port()
+            self.send_json(200, {'ok': True, 'status': 'restarting', 'port': active_port})
+
+            restart_script = (
+                'sleep 0.35\n'
+                'PIDS=$(lsof -ti:"$1" 2>/dev/null || true)\n'
+                'if [ -n "$PIDS" ]; then\n'
+                '  echo "$PIDS" | xargs kill -9 2>/dev/null || true\n'
+                'fi\n'
+                'for _ in $(seq 1 25); do\n'
+                '  if ! lsof -iTCP:"$1" -sTCP:LISTEN -t >/dev/null 2>&1; then\n'
+                '    break\n'
+                '  fi\n'
+                '  sleep 0.15\n'
+                'done\n'
+                'cd "$2"\n'
+                'chmod +x ./start.command\n'
+                'nohup env GCUT_NO_OPEN=1 PORT="$1" ./start.command >/tmp/gcut_update.log 2>&1 &\n'
+            )
+
+            def launch_restart():
+                time.sleep(0.1)
+                subprocess.Popen(
+                    ['/bin/bash', '-c', restart_script, 'gcut-restart', str(active_port), APP_DIR],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+
+            threading.Thread(target=launch_restart, daemon=True).start()
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc) or 'Failed to update from GitHub'})
+
+    def _handle_png1080_upload(self):
+        uploaded_files = []
+
+        def cleanup_temp():
+            for f in uploaded_files:
+                try:
+                    if f.get('path') and os.path.exists(f['path']):
+                        os.unlink(f['path'])
+                except Exception:
+                    pass
+
+        try:
+            content_type = self.headers.get('Content-Type', '')
+            content_length = int(self.headers.get('Content-Length', '0') or '0')
+            os.makedirs(PNG_TMP_UPLOAD_DIR, exist_ok=True)
+
+            def file_factory(original_name):
+                _, ext = os.path.splitext(original_name or '')
+                safe_ext = '.png' if ext.lower() == '.png' else '.img'
+                tmp_name = '{}_{}{}'.format(int(time.time() * 1000), secrets.token_hex(4), safe_ext)
+                dest = os.path.join(PNG_TMP_UPLOAD_DIR, tmp_name)
+                return dest, open(dest, 'wb')
+
+            uploaded_files = parse_multipart_stream(
+                self.rfile, content_type, content_length, file_factory, expected_field='files'
+            )
+
+            if not ffmpeg_path:
+                cleanup_temp()
+                return self.send_json(400, {'error': 'FFmpeg not found. Install via: brew install ffmpeg'})
+            if len(uploaded_files) == 0:
+                return self.send_json(400, {'error': 'No PNG files uploaded'})
+            if len(uploaded_files) > MAX_PNG_CONVERT_BATCH:
+                cleanup_temp()
+                return self.send_json(400, {
+                    'error': 'Batch limit exceeded: maximum {} PNG files can be converted at once.'.format(
+                        MAX_PNG_CONVERT_BATCH
+                    ),
+                })
+
+            target_dir = DOWNLOADS_DIR if os.path.exists(DOWNLOADS_DIR) else get_home_dir()
+            os.makedirs(target_dir, exist_ok=True)
+            converted = []
+            errors = []
+
+            for f in uploaded_files:
+                _, ext = os.path.splitext(f['originalname'] or '')
+                if ext.lower() != '.png':
+                    errors.append('Skipped non-PNG file: {}'.format(f['originalname']))
+                    continue
+                try:
+                    result = convert_png_to_1080p(f['path'], target_dir, f['originalname'])
+                    converted.append(result)
+                except Exception as exc:
+                    errors.append('{}: {}'.format(f['originalname'], exc))
+
+            return self.send_json(200, {'converted': converted, 'errors': errors, 'outputDir': target_dir})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+        finally:
+            cleanup_temp()
+
+    def _handle_png1080_paths(self):
+        if not ffmpeg_path:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'FFmpeg not found. Install via: brew install ffmpeg'})
+        try:
+            body = self.read_json_body()
+        except Exception as exc:
+            return self.send_json(400, {'error': str(exc)})
+
+        input_paths = body.get('paths') if isinstance(body.get('paths'), list) else []
+        if len(input_paths) == 0:
+            return self.send_json(400, {'error': 'No PNG file paths provided'})
+        if len(input_paths) > MAX_PNG_CONVERT_BATCH:
+            return self.send_json(400, {
+                'error': 'Batch limit exceeded: maximum {} PNG files can be converted at once.'.format(
+                    MAX_PNG_CONVERT_BATCH
+                ),
+            })
+
+        try:
+            converted = []
+            errors = []
+            for raw_path in input_paths:
+                resolved = os.path.abspath(str(raw_path or ''))
+                if not os.path.isfile(resolved):
+                    errors.append('File not found: {}'.format(resolved))
+                    continue
+                _, ext = os.path.splitext(resolved)
+                if ext.lower() != '.png':
+                    errors.append('Skipped non-PNG file: {}'.format(os.path.basename(resolved)))
+                    continue
+                try:
+                    out_dir = os.path.dirname(resolved)
+                    result = convert_png_to_1080p(resolved, out_dir, os.path.basename(resolved))
+                    converted.append(result)
+                except Exception as exc:
+                    errors.append('{}: {}'.format(os.path.basename(resolved), exc))
+            return self.send_json(200, {'converted': converted, 'errors': errors})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_list_projects(self, head_only=False):
+        try:
+            os.makedirs(PROJECTS_ROOT, exist_ok=True)
+            proj_list = []
+            with os.scandir(PROJECTS_ROOT) as it:
+                for entry in it:
+                    if not entry.is_dir(follow_symlinks=False) or entry.name.startswith('.'):
+                        continue
+                    paths_obj = get_project_paths(entry.name)
+                    if not paths_obj:
+                        continue
+                    try:
+                        project = read_project_json(paths_obj)
+                        if not project:
+                            continue
+                        tracks = project.get('tracks') if isinstance(project.get('tracks'), dict) else {}
+                        t1 = tracks.get('track1') if isinstance(tracks.get('track1'), list) else []
+                        t2 = tracks.get('track2') if isinstance(tracks.get('track2'), list) else []
+                        t3 = tracks.get('track3') if isinstance(tracks.get('track3'), list) else []
+                        clip_count = len(t1) + len(t2) + len(t3)
+                        total_frames = compute_track1_duration_frames(t1, project.get('transitions') or [])
+                        sources = project.get('sources') if isinstance(project.get('sources'), list) else []
+                        proj_list.append({
+                            'id': project.get('id') or entry.name,
+                            'name': project.get('name') or 'Untitled Project',
+                            'createdAt': project.get('createdAt'),
+                            'updatedAt': project.get('updatedAt'),
+                            'clipCount': clip_count,
+                            'sourceCount': len(sources),
+                            'durationSec': round(total_frames / float(FPS), 2),
+                        })
+                    except Exception:
+                        # Skip malformed directory
+                        pass
+
+            proj_list.sort(key=lambda p: project_sort_key_ms(p.get('updatedAt')), reverse=True)
+            return self.send_json(200, {'projects': proj_list}, head_only=head_only)
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)}, head_only=head_only)
+
+    def _handle_create_project(self):
+        try:
+            body = self.read_json_body()
+            name = str(body.get('name') or '').strip() or 'Untitled Montage'
+            project_id = generate_project_id()
+            paths_obj = get_project_paths(project_id)
+            ensure_project_dirs(paths_obj)
+            project = make_default_project(project_id, name)
+            write_project_json_atomic(paths_obj, project)
+            return self.send_json(201, {'project': project})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_get_project(self, proj_id, head_only=False):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            return self.send_json(400, {'error': 'Invalid project id'}, head_only=head_only)
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'}, head_only=head_only)
+            normalize_project_data(project)
+            verify_project_sources(project)
+            return self.send_json(200, {'project': project}, head_only=head_only)
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)}, head_only=head_only)
+
+    def _handle_put_project(self, proj_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+        try:
+            existing = read_project_json(paths_obj)
+            if not existing:
+                self._drain_request_body()
+                return self.send_json(404, {'error': 'Project not found'})
+            payload = self.read_json_body()
+            if not isinstance(payload, dict):
+                payload = {}
+
+            p_name = payload.get('name')
+            merged = dict(existing)
+            merged['name'] = p_name.strip() if isinstance(p_name, str) and p_name.strip() else existing.get('name')
+            merged['snapEnabled'] = (
+                payload['snapEnabled']
+                if isinstance(payload.get('snapEnabled'), bool)
+                else existing.get('snapEnabled')
+            )
+            merged['rippleSyncAudio'] = (
+                payload['rippleSyncAudio']
+                if isinstance(payload.get('rippleSyncAudio'), bool)
+                else existing.get('rippleSyncAudio')
+            )
+            merged['sources'] = payload['sources'] if isinstance(payload.get('sources'), list) else existing.get('sources')
+
+            p_tracks = payload.get('tracks')
+            if isinstance(p_tracks, dict):
+                merged['tracks'] = {
+                    'track1': p_tracks['track1'] if isinstance(p_tracks.get('track1'), list) else [],
+                    'track2': p_tracks['track2'] if isinstance(p_tracks.get('track2'), list) else [],
+                    'track3': p_tracks['track3'] if isinstance(p_tracks.get('track3'), list) else [],
+                }
+            else:
+                merged['tracks'] = existing.get('tracks')
+
+            merged['transitions'] = (
+                payload['transitions']
+                if isinstance(payload.get('transitions'), list)
+                else (existing.get('transitions') or [])
+            )
+            merged['updatedAt'] = iso_now()
+
+            updated = normalize_project_data(merged)
+            verify_project_sources(updated)
+            write_project_json_atomic(paths_obj, updated)
+            return self.send_json(200, {'project': updated})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_patch_project(self, proj_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                self._drain_request_body()
+                return self.send_json(404, {'error': 'Project not found'})
+            body = self.read_json_body()
+            new_name = str(body.get('name') or '').strip()
+            if not new_name:
+                return self.send_json(400, {'error': 'Project name is required'})
+            project['name'] = new_name
+            project['updatedAt'] = iso_now()
+            write_project_json_atomic(paths_obj, project)
+            return self.send_json(200, {'project': project})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_delete_project(self, proj_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            return self.send_json(400, {'error': 'Invalid project id'})
+        try:
+            if not os.path.exists(paths_obj['root']):
+                return self.send_json(404, {'error': 'Project not found'})
+            shutil.rmtree(paths_obj['root'])
+            return self.send_json(200, {'deleted': True, 'id': paths_obj['id']})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_duplicate_project(self, proj_id):
+        src_paths = get_project_paths(proj_id)
+        if not src_paths:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+        try:
+            orig_project = read_project_json(src_paths)
+            if not orig_project:
+                self._drain_request_body()
+                return self.send_json(404, {'error': 'Project not found'})
+            self._drain_request_body()
+
+            new_id = generate_project_id()
+            dest_paths = get_project_paths(new_id)
+            ensure_project_dirs(dest_paths)
+
+            if os.path.exists(src_paths['cacheDir']):
+                copy_dir_recursive(src_paths['cacheDir'], dest_paths['cacheDir'])
+            if os.path.exists(src_paths['sourcesDir']):
+                hardlink_dir_files(src_paths['sourcesDir'], dest_paths['sourcesDir'])
+
+            now = iso_now()
+            cloned = copy.deepcopy(orig_project)
+            cloned['id'] = new_id
+            cloned['name'] = '{} (Copy)'.format(orig_project.get('name') or 'Untitled')
+            cloned['createdAt'] = now
+            cloned['updatedAt'] = now
+
+            old_sources_prefix = os.path.abspath(src_paths['sourcesDir']) + os.sep
+            old_cache_url = '/api/projects/{}/cache/'.format(src_paths['id'])
+            new_cache_url = '/api/projects/{}/cache/'.format(new_id)
+
+            new_sources = []
+            for src in (cloned.get('sources') or []):
+                updated_src = dict(src)
+                if updated_src.get('path'):
+                    resolved_src = os.path.abspath(str(updated_src['path']))
+                    if resolved_src.startswith(old_sources_prefix):
+                        rel = resolved_src[len(old_sources_prefix):]
+                        updated_src['path'] = os.path.join(dest_paths['sourcesDir'], rel)
+                if updated_src.get('thumbnailUrl'):
+                    updated_src['thumbnailUrl'] = updated_src['thumbnailUrl'].replace(old_cache_url, new_cache_url)
+                if updated_src.get('peaksUrl'):
+                    updated_src['peaksUrl'] = updated_src['peaksUrl'].replace(old_cache_url, new_cache_url)
+                new_sources.append(updated_src)
+            cloned['sources'] = new_sources
+
+            verify_project_sources(cloned)
+            write_project_json_atomic(dest_paths, cloned)
+            return self.send_json(201, {'project': cloned})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_sources_upload(self, proj_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+
+        project = read_project_json(paths_obj)
+        if not project:
+            self._drain_request_body()
+            return self.send_json(404, {'error': 'Project not found'})
+
+        ensure_project_dirs(paths_obj)
+        uploaded_files = []
+
+        def cleanup_uploaded():
+            for f in uploaded_files:
+                try:
+                    if f.get('path') and os.path.exists(f['path']):
+                        os.unlink(f['path'])
+                except Exception:
+                    pass
+
+        try:
+            content_type = self.headers.get('Content-Type', '')
+            content_length = int(self.headers.get('Content-Length', '0') or '0')
+
+            def file_factory(original_name):
+                dest = get_unique_dest_path(paths_obj['sourcesDir'], original_name)
+                return dest, open(dest, 'wb')
+
+            uploaded_files = parse_multipart_stream(
+                self.rfile, content_type, content_length, file_factory, expected_field='files'
+            )
+
+            if len(uploaded_files) == 0:
+                return self.send_json(400, {'error': 'No files uploaded'})
+            if len(uploaded_files) > MAX_IMPORT_BATCH:
+                cleanup_uploaded()
+                return self.send_json(400, {
+                    'error': 'Import limit exceeded: maximum {} clips can be imported at once.'.format(
+                        MAX_IMPORT_BATCH
+                    ),
+                })
+
+            if not isinstance(project.get('sources'), list):
+                project['sources'] = []
+            added = []
+            skipped = []
+            errors = []
+            existing_names = {str(s.get('name') or '').lower() for s in project['sources']}
+            active_source_paths = {
+                os.path.abspath(str(s['path']))
+                for s in project['sources']
+                if s.get('path')
+            }
+
+            for f in uploaded_files:
+                original_lower = str(f['originalname'] or '').lower()
+                if original_lower in existing_names:
+                    if (
+                        f.get('path')
+                        and os.path.exists(f['path'])
+                        and os.path.abspath(f['path']) not in active_source_paths
+                    ):
+                        os.unlink(f['path'])
+                    skipped.append(f['originalname'])
+                    continue
+
+                if not has_allowed_extension(f['originalname']):
+                    if (
+                        f.get('path')
+                        and os.path.exists(f['path'])
+                        and os.path.abspath(f['path']) not in active_source_paths
+                    ):
+                        os.unlink(f['path'])
+                    errors.append('Unsupported extension: {}'.format(f['originalname']))
+                    continue
+
+                try:
+                    source_obj = inspect_and_cache_source(
+                        paths_obj,
+                        paths_obj['id'],
+                        f['path'],
+                        f['originalname'],
+                        'copied',
+                    )
+                    project['sources'].append(source_obj)
+                    added.append(source_obj)
+                    existing_names.add(original_lower)
+                    if source_obj.get('path'):
+                        active_source_paths.add(os.path.abspath(str(source_obj['path'])))
+                except Exception as exc:
+                    if (
+                        f.get('path')
+                        and os.path.exists(f['path'])
+                        and os.path.abspath(f['path']) not in active_source_paths
+                    ):
+                        os.unlink(f['path'])
+                    errors.append('Failed to inspect {}: {}'.format(f['originalname'], exc))
+
+            project['updatedAt'] = iso_now()
+            write_project_json_atomic(paths_obj, project)
+            return self.send_json(200, {
+                'added': added,
+                'skipped': skipped,
+                'errors': errors,
+                'sources': project['sources'],
+            })
+        except Exception as exc:
+            cleanup_uploaded()
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_sources_link(self, proj_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+
+        try:
+            body = self.read_json_body()
+        except Exception as exc:
+            return self.send_json(400, {'error': str(exc)})
+
+        file_paths = body.get('paths') if isinstance(body.get('paths'), list) else []
+        if len(file_paths) == 0:
+            return self.send_json(400, {'error': 'No files selected'})
+        if len(file_paths) > MAX_IMPORT_BATCH:
+            return self.send_json(400, {
+                'error': 'Import limit exceeded: maximum {} clips can be imported at once.'.format(
+                    MAX_IMPORT_BATCH
+                ),
+            })
+
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+            if not isinstance(project.get('sources'), list):
+                project['sources'] = []
+
+            added = []
+            skipped = []
+            errors = []
+            existing_names = {str(s.get('name') or '').lower() for s in project['sources']}
+
+            for raw_path in file_paths:
+                resolved = os.path.abspath(str(raw_path))
+                base_name = os.path.basename(resolved)
+                lower_name = base_name.lower()
+                if lower_name in existing_names:
+                    skipped.append(base_name)
+                    continue
+                if not has_allowed_extension(resolved):
+                    errors.append('Unsupported file type: {}'.format(base_name))
+                    continue
+                if not os.path.exists(resolved):
+                    errors.append('File not found: {}'.format(resolved))
+                    continue
+                try:
+                    source_obj = inspect_and_cache_source(
+                        paths_obj,
+                        paths_obj['id'],
+                        resolved,
+                        base_name,
+                        'linked',
+                    )
+                    project['sources'].append(source_obj)
+                    added.append(source_obj)
+                    existing_names.add(lower_name)
+                except Exception as exc:
+                    errors.append('Failed to inspect {}: {}'.format(base_name, exc))
+
+            project['updatedAt'] = iso_now()
+            write_project_json_atomic(paths_obj, project)
+            return self.send_json(200, {
+                'added': added,
+                'skipped': skipped,
+                'errors': errors,
+                'sources': project['sources'],
+            })
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_verify_sources(self, proj_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+        self._drain_request_body()
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+            verify_project_sources(project)
+            return self.send_json(200, {'sources': project['sources']})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_relink_source(self, proj_id, source_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+
+        try:
+            body = self.read_json_body()
+        except Exception as exc:
+            return self.send_json(400, {'error': str(exc)})
+
+        new_path_raw = str(body.get('newPath') or '').strip()
+        if not new_path_raw:
+            return self.send_json(400, {'error': 'newPath is required'})
+        new_path = os.path.abspath(new_path_raw)
+
+        if not os.path.isfile(new_path):
+            return self.send_json(404, {'error': 'Target file does not exist'})
+        if not has_allowed_extension(new_path):
+            return self.send_json(400, {'error': 'Unsupported media file extension'})
+
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+            sources_list = project.get('sources') if isinstance(project.get('sources'), list) else []
+            idx = next((i for i, s in enumerate(sources_list) if s.get('id') == source_id), -1)
+            if idx == -1:
+                return self.send_json(404, {'error': 'Source not found in project'})
+
+            existing = sources_list[idx]
+            new_storage = 'linked' if existing.get('storageType') == 'copied' else (existing.get('storageType') or 'linked')
+            updated_source = inspect_and_cache_source(
+                paths_obj,
+                paths_obj['id'],
+                new_path,
+                os.path.basename(new_path),
+                new_storage,
+                existing.get('id'),
+            )
+            sources_list[idx] = updated_source
+            project['updatedAt'] = iso_now()
+            write_project_json_atomic(paths_obj, project)
+            return self.send_json(200, {'source': updated_source, 'sources': project['sources']})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_delete_media(self, proj_id, raw_filename, query):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            return self.send_json(400, {'error': 'Invalid project id'})
+
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+
+            requested_name = os.path.basename(raw_filename or '')
+            requested_source_id = (query.get('sourceId') or [None])[0]
+            if not requested_name and not requested_source_id:
+                return self.send_json(400, {'error': 'Filename is required'})
+
+            sources_list = project.get('sources') if isinstance(project.get('sources'), list) else []
+            target_lower = requested_name.lower()
+            idx = -1
+            if requested_source_id:
+                idx = next((i for i, s in enumerate(sources_list) if s.get('id') == requested_source_id), -1)
+            if idx == -1 and target_lower:
+                idx = next((i for i, s in enumerate(sources_list) if str(s.get('name') or '').lower() == target_lower), -1)
+            if idx == -1:
+                return self.send_json(404, {'error': 'Media file not found: {}'.format(requested_name)})
+
+            target_source = sources_list[idx]
+
+            # Check timeline usage across all tracks
+            used_ids = set()
+            tracks = project.get('tracks') if isinstance(project.get('tracks'), dict) else {}
+            for tk in ('track1', 'track2', 'track3'):
+                clips = tracks.get(tk) if isinstance(tracks.get(tk), list) else []
+                for clip in clips:
+                    if isinstance(clip, dict) and clip.get('sourceId'):
+                        used_ids.add(clip['sourceId'])
+            if target_source.get('id') in used_ids:
+                return self.send_json(409, {
+                    'error': 'Delete clips from timeline before deleting source file.',
+                })
+
+            project_root_resolved = os.path.abspath(paths_obj['root'])
+            candidate_files = set()
+            if target_source.get('path'):
+                resolved_src = os.path.abspath(str(target_source['path']))
+                if resolved_src.startswith(project_root_resolved + os.sep):
+                    candidate_files.add(resolved_src)
+            if target_source.get('name'):
+                candidate_files.add(os.path.join(paths_obj['sourcesDir'], os.path.basename(target_source['name'])))
+                candidate_files.add(os.path.join(paths_obj['root'], 'media', os.path.basename(target_source['name'])))
+            if target_source.get('path') and target_source.get('origin') == 'copied':
+                candidate_files.add(os.path.join(paths_obj['sourcesDir'], os.path.basename(str(target_source['path']))))
+
+            other_paths = {
+                os.path.abspath(str(s['path']))
+                for s_idx, s in enumerate(sources_list)
+                if s_idx != idx and s.get('path')
+            }
+
+            for file_to_delete in candidate_files:
+                resolved_del = os.path.abspath(file_to_delete)
+                if (
+                    resolved_del.startswith(project_root_resolved + os.sep)
+                    and resolved_del not in other_paths
+                    and os.path.exists(resolved_del)
+                ):
+                    try:
+                        os.unlink(resolved_del)
+                    except Exception:
+                        pass
+
+            if os.path.isdir(paths_obj['cacheDir']) and target_source.get('id'):
+                try:
+                    for entry in os.listdir(paths_obj['cacheDir']):
+                        if entry.startswith(target_source['id']):
+                            cache_file = os.path.join(paths_obj['cacheDir'], entry)
+                            if os.path.isfile(cache_file):
+                                os.unlink(cache_file)
+                except Exception:
+                    pass
+
+            sources_list.pop(idx)
+            project['sources'] = sources_list
+            project['updatedAt'] = iso_now()
+            write_project_json_atomic(paths_obj, project)
+            return self.send_json(200, {
+                'ok': True,
+                'deletedId': target_source.get('id'),
+                'sources': project['sources'],
+            })
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_stream_source(self, proj_id, source_id, head_only=False):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            return self.send_text(400, 'Invalid project id', head_only=head_only)
+
+        headers_sent = False
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_text(404, 'Project not found', head_only=head_only)
+            sources_list = project.get('sources') if isinstance(project.get('sources'), list) else []
+            source = next((s for s in sources_list if s.get('id') == source_id), None)
+            if not source or not source.get('path') or not os.path.isfile(source['path']):
+                return self.send_text(404, 'Media source missing on disk', head_only=head_only)
+
+            file_path = source['path']
+            total_size = os.path.getsize(file_path)
+            _, ext = os.path.splitext(file_path)
+            content_type = get_mime_type_for_ext(ext)
+            range_hdr = self.headers.get('Range')
+
+            if range_hdr:
+                m = re.search(r'bytes=(\d*)-(\d*)', range_hdr)
+                if not m:
+                    self.send_response(416)
+                    self.send_header('Content-Range', 'bytes */{}'.format(total_size))
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+
+                start_str, end_str = m.group(1), m.group(2)
+                if not start_str and not end_str:
+                    self.send_response(416)
+                    self.send_header('Content-Range', 'bytes */{}'.format(total_size))
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+
+                if not start_str and end_str:
+                    suffix_len = int(end_str)
+                    if suffix_len <= 0 or total_size == 0:
+                        self.send_response(416)
+                        self.send_header('Content-Range', 'bytes */{}'.format(total_size))
+                        self.send_header('Content-Length', '0')
+                        self.end_headers()
+                        return
+                    start = max(0, total_size - suffix_len)
+                    end = total_size - 1
+                else:
+                    start = int(start_str)
+                    end = int(end_str) if end_str else (total_size - 1)
+
+                if start > end or start >= total_size:
+                    self.send_response(416)
+                    self.send_header('Content-Range', 'bytes */{}'.format(total_size))
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+
+                end = min(end, total_size - 1)
+                chunk_size = end - start + 1
+
+                self.send_response(206)
+                self.send_header('Accept-Ranges', 'bytes')
+                self.send_header('Content-Type', content_type)
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Range', 'bytes {}-{}/{}'.format(start, end, total_size))
+                self.send_header('Content-Length', str(chunk_size))
+                self.end_headers()
+                headers_sent = True
+                if head_only:
+                    return
+
+                with open(file_path, 'rb') as f:
+                    f.seek(start)
+                    remaining = chunk_size
+                    while remaining > 0:
+                        data = f.read(min(65536, remaining))
+                        if not data:
+                            break
+                        self.wfile.write(data)
+                        remaining -= len(data)
+            else:
+                self.send_response(200)
+                self.send_header('Accept-Ranges', 'bytes')
+                self.send_header('Content-Type', content_type)
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(total_size))
+                self.end_headers()
+                headers_sent = True
+                if head_only:
+                    return
+
+                with open(file_path, 'rb') as f:
+                    while True:
+                        data = f.read(65536)
+                        if not data:
+                            break
+                        self.wfile.write(data)
+        except OSError as exc:
+            if not _is_disconnect_error(exc) and not headers_sent:
+                self.send_text(500, str(exc), head_only=head_only)
+        except Exception as exc:
+            if not headers_sent:
+                self.send_text(500, str(exc), head_only=head_only)
+
+    def _handle_get_cache(self, proj_id, filename, head_only=False):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            return self.send_text(400, 'Invalid project id', head_only=head_only)
+        safe_name = os.path.basename(filename or '')
+        file_path = os.path.join(paths_obj['cacheDir'], safe_name)
+        if not os.path.isfile(file_path):
+            return self.send_text(404, 'Cached asset not found', head_only=head_only)
+        return self.send_file_response(file_path, head_only=head_only)
+
+    def _handle_start_export(self, proj_id):
+        if not ffmpeg_path:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'FFmpeg not found. Install via: brew install ffmpeg'})
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                self._drain_request_body()
+                return self.send_json(404, {'error': 'Project not found'})
+            ensure_project_dirs(paths_obj)
+            options = self.read_json_body()
+            plan = build_export_pipeline(project, paths_obj, options)
+            job_id = generate_id('exp', 6)
+            job = {
+                'id': job_id,
+                'projectId': paths_obj['id'],
+                'status': 'running',
+                'percent': 0,
+                'filename': plan['outFilename'],
+                'outPath': plan['outPath'],
+                'encoderUsed': plan['encoderUsed'],
+                'totalSeconds': plan['totalVideoSeconds'],
+                'error': None,
+                'logs': [],
+                'startedAt': iso_now(),
+            }
+            with export_jobs_lock:
+                export_jobs[job_id] = job
+                job_copy = copy.deepcopy(job)
+
+            t = threading.Thread(target=_run_export_worker, args=(job_id, plan), daemon=True)
+            t.start()
+            return self.send_json(202, {'job': job_copy})
+        except Exception as exc:
+            return self.send_json(400, {'error': str(exc)})
+
+    def _handle_download_export(self, proj_id, filename, head_only=False):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            return self.send_text(400, 'Invalid project id', head_only=head_only)
+        safe_name = os.path.basename(filename or '')
+        file_path = os.path.join(paths_obj['exportsDir'], safe_name)
+        if not os.path.isfile(file_path):
+            return self.send_text(404, 'Exported file not found', head_only=head_only)
+        return self.send_file_response(
+            file_path,
+            content_type='video/mp4',
+            download_name=safe_name,
+            head_only=head_only,
+        )
+
+
+class GCutHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def init_runtime():
+    os.makedirs(PROJECTS_ROOT, exist_ok=True)
+    sync_asset_to_public('magnet.png')
+    threading.Thread(target=probe_hardware_encoders, daemon=True).start()
+
+
+def main():
+    init_runtime()
+    host = os.environ.get('GCUT_HOST', '127.0.0.1')
+    server = GCutHTTPServer((host, PORT), GCutRequestHandler)
+
+    def handle_signal(_signum, _frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig_name in ('SIGINT', 'SIGTERM'):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, handle_signal)
+            except Exception:
+                pass
+
+    print('gCut running at http://localhost:{}'.format(PORT), flush=True)
+    print('Projects workspace: {}'.format(PROJECTS_ROOT), flush=True)
+    print('FFmpeg: {} | FFprobe: {}'.format(ffmpeg_path or 'MISSING', ffprobe_path or 'MISSING'), flush=True)
+
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+
+
+if __name__ == '__main__':
+    main()
