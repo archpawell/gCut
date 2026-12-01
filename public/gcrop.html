@@ -1,0 +1,1503 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="night">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>gCrop — 4K Aspect Ratio Studio</title>
+  <style>
+    /* ==========================================================================
+       Theme & CSS Custom Properties
+       ========================================================================== */
+    :root,
+    [data-theme="day"] {
+      --bg-app: #f3f4f8;
+      --bg-surface: #ffffff;
+      --bg-elevated: #f8fafc;
+      --bg-canvas-well: #e2e8f0;
+      --checker-a: #cbd5e1;
+      --checker-b: #e2e8f0;
+      --text-primary: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+      --border-color: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: rgba(37, 99, 235, 0.1);
+      --accent-text: #ffffff;
+      --badge-bg: #dbeafe;
+      --badge-text: #1e40af;
+      --badge-warn-bg: #fef3c7;
+      --badge-warn-text: #92400e;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+      --shadow-md: 0 10px 30px -5px rgba(15, 23, 42, 0.12);
+      /* Required Day Mode Outside Mask: 50% White */
+      --crop-mask-overlay: rgba(255, 255, 255, 0.5);
+      --crop-border: #0f172a;
+      --crop-grid: rgba(15, 23, 42, 0.28);
+      --handle-fill: #ffffff;
+      --handle-stroke: #0f172a;
+    }
+
+    [data-theme="night"] {
+      --bg-app: #090d16;
+      --bg-surface: #111827;
+      --bg-elevated: #1e293b;
+      --bg-canvas-well: #06090f;
+      --checker-a: #0f172a;
+      --checker-b: #162032;
+      --text-primary: #f8fafc;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --border-color: #1e293b;
+      --border-strong: #334155;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --accent-soft: rgba(59, 130, 246, 0.16);
+      --accent-text: #ffffff;
+      --badge-bg: rgba(59, 130, 246, 0.18);
+      --badge-text: #93c5fd;
+      --badge-warn-bg: rgba(245, 158, 11, 0.18);
+      --badge-warn-text: #fcd34d;
+      --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.35);
+      --shadow-md: 0 15px 35px -5px rgba(0, 0, 0, 0.55);
+      /* Required Night Mode Outside Mask: 50% Black */
+      --crop-mask-overlay: rgba(0, 0, 0, 0.5);
+      --crop-border: #ffffff;
+      --crop-grid: rgba(255, 255, 255, 0.32);
+      --handle-fill: #3b82f6;
+      --handle-stroke: #ffffff;
+    }
+
+    /* ==========================================================================
+       Base Reset & Layout
+       ========================================================================== */
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html,
+    body {
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+      background-color: var(--bg-app);
+      color: var(--text-primary);
+      transition: background-color 0.2s ease, color 0.2s ease;
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+
+    .app-shell {
+      display: grid;
+      grid-template-rows: 60px 1fr;
+      height: 100vh;
+      width: 100vw;
+    }
+
+    /* ==========================================================================
+       Header Bar
+       ========================================================================== */
+    .app-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 20px;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-color);
+      z-index: 20;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 1rem;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      background: var(--accent);
+      color: var(--accent-text);
+      display: grid;
+      place-items: center;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .header-meta {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: var(--badge-bg);
+      color: var(--badge-text);
+    }
+
+    .status-pill.downscaled {
+      background: var(--badge-warn-bg);
+      color: var(--badge-warn-text);
+    }
+
+    .status-pill[hidden] {
+      display: none !important;
+    }
+
+    .theme-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .theme-toggle:hover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    /* ==========================================================================
+       Workspace & Sidebar Layout
+       ========================================================================== */
+    .app-main {
+      display: grid;
+      grid-template-columns: 1fr 330px;
+      height: calc(100vh - 60px);
+      overflow: hidden;
+    }
+
+    @media (max-width: 900px) {
+      .app-main {
+        grid-template-columns: 1fr;
+        grid-template-rows: 1fr auto;
+      }
+    }
+
+    /* ==========================================================================
+       Viewport / Canvas Well
+       ========================================================================== */
+    .viewport-well {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 28px;
+      background-color: var(--bg-canvas-well);
+      background-image:
+        linear-gradient(45deg, var(--checker-a) 25%, transparent 25%),
+        linear-gradient(-45deg, var(--checker-a) 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, var(--checker-a) 75%),
+        linear-gradient(-45deg, transparent 75%, var(--checker-a) 75%);
+      background-size: 24px 24px;
+      background-position: 0 0, 0 12px, 12px -12px, -12px 0;
+      overflow: hidden;
+    }
+
+    /* Drag-and-Drop Empty State */
+    .dropzone {
+      width: 100%;
+      max-width: 560px;
+      padding: 48px 32px;
+      border-radius: 16px;
+      border: 2px dashed var(--border-strong);
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-md);
+      text-align: center;
+      transition: border-color 0.2s ease, transform 0.15s ease, background-color 0.2s ease;
+      cursor: pointer;
+    }
+
+    .dropzone.drag-active,
+    .dropzone:hover {
+      border-color: var(--accent);
+      background: var(--bg-elevated);
+    }
+
+    .dropzone-icon {
+      width: 56px;
+      height: 56px;
+      margin: 0 auto 16px;
+      border-radius: 14px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: grid;
+      place-items: center;
+    }
+
+    .dropzone h2 {
+      font-size: 1.15rem;
+      font-weight: 700;
+      margin-bottom: 8px;
+    }
+
+    .dropzone p {
+      font-size: 0.88rem;
+      color: var(--text-secondary);
+      line-height: 1.5;
+      margin-bottom: 20px;
+    }
+
+    .dropzone-specs {
+      display: inline-block;
+      font-size: 0.76rem;
+      color: var(--text-muted);
+      background: var(--bg-app);
+      padding: 6px 12px;
+      border-radius: 6px;
+      margin-top: 14px;
+    }
+
+    /* ==========================================================================
+       Crop Stage & Mask Overlay
+       ========================================================================== */
+    .crop-stage {
+      position: relative;
+      display: none;
+      box-shadow: var(--shadow-md);
+      line-height: 0;
+      touch-action: none;
+    }
+
+    .crop-stage.active {
+      display: inline-block;
+    }
+
+    #previewCanvas {
+      display: block;
+      max-width: 100%;
+      max-height: 100%;
+      pointer-events: none;
+    }
+
+    /* Dedicated Mask Viewport strictly clipped to the image bounds */
+    .mask-layer {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      pointer-events: none;
+      z-index: 2;
+    }
+
+    /* Cutout div casts a 9999px spread shadow in Day (50% white) or Night (50% black) */
+    .mask-cutout {
+      position: absolute;
+      box-shadow: 0 0 0 9999px var(--crop-mask-overlay);
+      transition: box-shadow 0.2s ease;
+    }
+
+    /* Interactive Crop Selection Box */
+    .crop-box {
+      position: absolute;
+      z-index: 3;
+      outline: 2px solid var(--crop-border);
+      outline-offset: -1px;
+      cursor: move;
+      touch-action: none;
+    }
+
+    /* Rule of Thirds Grid */
+    .crop-grid {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background-image:
+        linear-gradient(to right, transparent calc(33.333% - 0.5px), var(--crop-grid) calc(33.333% - 0.5px), var(--crop-grid) calc(33.333% + 0.5px), transparent calc(33.333% + 0.5px), transparent calc(66.666% - 0.5px), var(--crop-grid) calc(66.666% - 0.5px), var(--crop-grid) calc(66.666% + 0.5px), transparent calc(66.666% + 0.5px)),
+        linear-gradient(to bottom, transparent calc(33.333% - 0.5px), var(--crop-grid) calc(33.333% - 0.5px), var(--crop-grid) calc(33.333% + 0.5px), transparent calc(33.333% + 0.5px), transparent calc(66.666% - 0.5px), var(--crop-grid) calc(66.666% - 0.5px), var(--crop-grid) calc(66.666% + 0.5px), transparent calc(66.666% + 0.5px));
+    }
+
+    /* Live Resolution Readout inside Crop Box */
+    .crop-dimensions-tag {
+      position: absolute;
+      bottom: 8px;
+      right: 8px;
+      padding: 4px 8px;
+      border-radius: 5px;
+      background: rgba(15, 23, 42, 0.78);
+      color: #f8fafc;
+      font-size: 0.72rem;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.2;
+      pointer-events: none;
+      white-space: nowrap;
+      backdrop-filter: blur(4px);
+    }
+
+    /* Corner & Edge Resize Handles */
+    .handle {
+      position: absolute;
+      width: 14px;
+      height: 14px;
+      background: var(--handle-fill);
+      border: 2px solid var(--handle-stroke);
+      border-radius: 3px;
+      z-index: 4;
+      touch-action: none;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+    }
+
+    /* Expand touch hit target without enlarging visual handle */
+    .handle::after {
+      content: "";
+      position: absolute;
+      inset: -10px;
+    }
+
+    .handle-nw { top: -7px; left: -7px; cursor: nwse-resize; }
+    .handle-ne { top: -7px; right: -7px; cursor: nesw-resize; }
+    .handle-sw { bottom: -7px; left: -7px; cursor: nesw-resize; }
+    .handle-se { bottom: -7px; right: -7px; cursor: nwse-resize; }
+
+    .handle-n { top: -7px; left: 50%; transform: translateX(-50%); width: 24px; height: 10px; border-radius: 99px; cursor: ns-resize; }
+    .handle-s { bottom: -7px; left: 50%; transform: translateX(-50%); width: 24px; height: 10px; border-radius: 99px; cursor: ns-resize; }
+    .handle-w { left: -7px; top: 50%; transform: translateY(-50%); width: 10px; height: 24px; border-radius: 99px; cursor: ew-resize; }
+    .handle-e { right: -7px; top: 50%; transform: translateY(-50%); width: 10px; height: 24px; border-radius: 99px; cursor: ew-resize; }
+
+    /* ==========================================================================
+       Controls Sidebar
+       ========================================================================== */
+    .sidebar {
+      background: var(--bg-surface);
+      border-left: 1px solid var(--border-color);
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 22px;
+      overflow-y: auto;
+      z-index: 10;
+    }
+
+    @media (max-width: 900px) {
+      .sidebar {
+        border-left: none;
+        border-top: 1px solid var(--border-color);
+        padding: 16px;
+        gap: 14px;
+      }
+    }
+
+    .panel-section {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .section-title {
+      font-size: 0.75rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    /* Aspect Ratio Preset Grid */
+    .ratio-grid {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 8px;
+    }
+
+    .ratio-btn {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 10px 4px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .ratio-btn:hover {
+      border-color: var(--accent);
+    }
+
+    .ratio-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-text);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .ratio-shape {
+      border: 1.5px solid currentColor;
+      border-radius: 2px;
+      opacity: 0.85;
+    }
+
+    /* Format Selector */
+    .format-group {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .format-btn {
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: center;
+      transition: all 0.15s ease;
+    }
+
+    .format-btn span {
+      display: block;
+      font-size: 0.7rem;
+      font-weight: 500;
+      opacity: 0.75;
+      margin-top: 2px;
+    }
+
+    .format-btn:hover {
+      border-color: var(--accent);
+    }
+
+    .format-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-text);
+    }
+
+    /* Info Summary Card */
+    .info-card {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-color);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 0.8rem;
+    }
+
+    .info-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .info-label {
+      color: var(--text-secondary);
+    }
+
+    .info-value {
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-primary);
+      text-overflow: ellipsis;
+      overflow: hidden;
+      white-space: nowrap;
+      max-width: 175px;
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      width: 100%;
+      padding: 11px 16px;
+      border-radius: 10px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      border: 1px solid transparent;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: var(--accent-text);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
+
+    .btn-secondary {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+
+    .btn-secondary:hover:not(:disabled) {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .sidebar-footer {
+      margin-top: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .error-banner {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: rgba(239, 68, 68, 0.15);
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      color: #ef4444;
+      font-size: 0.8rem;
+      font-weight: 500;
+      display: none;
+    }
+
+    .error-banner.visible {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="app-header">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6 2v14a2 2 0 0 0 2 2h14"></path>
+            <path d="M18 22V8a2 2 0 0 0-2-2H2"></path>
+          </svg>
+        </div>
+        <span>gCrop — 4K Aspect Ratio Studio</span>
+      </div>
+
+      <div class="header-meta">
+        <span id="resolutionBadge" class="status-pill" hidden></span>
+        <button id="themeToggleBtn" class="theme-toggle" type="button" aria-label="Toggle Day and Night theme">
+          <span id="themeIcon" aria-hidden="true">☀️</span>
+          <span id="themeLabel">Day Mode</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="app-main">
+      <!-- Interactive Image Viewport -->
+      <section id="viewportWell" class="viewport-well">
+        <input
+          id="fileInput"
+          type="file"
+          accept=".jpg,.jpeg,.png,image/jpeg,image/png"
+          hidden
+        />
+
+        <!-- Empty State Dropzone -->
+        <div id="dropzone" class="dropzone" role="button" tabindex="0" aria-label="Upload or drop an image">
+          <div class="dropzone-icon" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="17 8 12 3 7 8"></polyline>
+              <line x1="12" y1="3" x2="12" y2="15"></line>
+            </svg>
+          </div>
+          <h2>Drop your image here, or click to browse</h2>
+          <p>Supports high-resolution <strong>.JPG</strong>, <strong>.JPEG</strong>, and <strong>.PNG</strong> files (5K+ ready).</p>
+          <span class="btn btn-primary" style="max-width: 200px; margin: 0 auto;">Select Image</span>
+          <div>
+            <span class="dropzone-specs">100% Client-Side Memory • Auto 4K (3840px) High-Quality Downscaling</span>
+          </div>
+        </div>
+
+        <!-- Active Crop Stage -->
+        <div id="cropStage" class="crop-stage">
+          <canvas id="previewCanvas"></canvas>
+
+          <!-- 50% Mask Overlay (White in Day Mode, Black in Night Mode) -->
+          <div class="mask-layer" aria-hidden="true">
+            <div id="maskCutout" class="mask-cutout"></div>
+          </div>
+
+          <!-- Interactive Selection Box -->
+          <div id="cropBox" class="crop-box" role="region" aria-label="Crop selection area">
+            <div class="crop-grid"></div>
+            <div id="cropDimensionsTag" class="crop-dimensions-tag">0 × 0 px</div>
+
+            <!-- Corner Handles -->
+            <div class="handle handle-nw" data-handle="nw"></div>
+            <div class="handle handle-ne" data-handle="ne"></div>
+            <div class="handle handle-sw" data-handle="sw"></div>
+            <div class="handle handle-se" data-handle="se"></div>
+
+            <!-- Edge Handles -->
+            <div class="handle handle-n" data-handle="n"></div>
+            <div class="handle handle-s" data-handle="s"></div>
+            <div class="handle handle-w" data-handle="w"></div>
+            <div class="handle handle-e" data-handle="e"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Sidebar Controls -->
+      <aside class="sidebar">
+        <div id="errorBanner" class="error-banner" role="alert"></div>
+
+        <!-- File Actions -->
+        <div class="panel-section">
+          <div class="section-title">Source File</div>
+          <div style="display: grid; grid-template-columns: 1fr auto; gap: 8px;">
+            <button id="changeImageBtn" class="btn btn-secondary" type="button">
+              Load Image…
+            </button>
+            <button id="fitMaxBtn" class="btn btn-secondary" type="button" title="Maximize crop box to current ratio" disabled>
+              Reset Box
+            </button>
+          </div>
+        </div>
+
+        <!-- Aspect Ratio Presets (16:9 Default) -->
+        <div class="panel-section">
+          <div class="section-title">
+            <span>Aspect Ratio Preset</span>
+            <span id="activeRatioText">16:9</span>
+          </div>
+          <div class="ratio-grid" role="group" aria-label="Aspect Ratio Presets">
+            <button type="button" class="ratio-btn" data-ratio="1:1" data-w="1" data-h="1">
+              <span class="ratio-shape" style="width: 16px; height: 16px;"></span>
+              <span>1:1</span>
+            </button>
+            <button type="button" class="ratio-btn" data-ratio="4:3" data-w="4" data-h="3">
+              <span class="ratio-shape" style="width: 18px; height: 13.5px;"></span>
+              <span>4:3</span>
+            </button>
+            <button type="button" class="ratio-btn" data-ratio="3:4" data-w="3" data-h="4">
+              <span class="ratio-shape" style="width: 13.5px; height: 18px;"></span>
+              <span>3:4</span>
+            </button>
+            <button type="button" class="ratio-btn active" data-ratio="16:9" data-w="16" data-h="9">
+              <span class="ratio-shape" style="width: 20px; height: 11.25px;"></span>
+              <span>16:9</span>
+            </button>
+            <button type="button" class="ratio-btn" data-ratio="9:16" data-w="9" data-h="16">
+              <span class="ratio-shape" style="width: 11.25px; height: 20px;"></span>
+              <span>9:16</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Export Format Selector -->
+        <div class="panel-section">
+          <div class="section-title">Export Format</div>
+          <div class="format-group" role="group" aria-label="Export Format">
+            <button type="button" class="format-btn active" data-format="jpeg">
+              JPEG
+              <span>92% Quality • White BG</span>
+            </button>
+            <button type="button" class="format-btn" data-format="png">
+              PNG
+              <span>Lossless • Alpha</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Telemetry / Image Metadata -->
+        <div class="panel-section">
+          <div class="section-title">Working Pipeline</div>
+          <div class="info-card">
+            <div class="info-row">
+              <span class="info-label">Original File</span>
+              <span id="infoOriginalName" class="info-value">—</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">Natural Size</span>
+              <span id="infoNaturalRes" class="info-value">—</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">Working Master</span>
+              <span id="infoWorkingRes" class="info-value">—</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">Crop Output</span>
+              <span id="infoCropRes" class="info-value">—</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">Output Name</span>
+              <span id="infoOutputFilename" class="info-value">—</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Primary Export Action -->
+        <div class="sidebar-footer">
+          <button id="exportBtn" class="btn btn-primary" type="button" disabled>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+            <span>Crop &amp; Download</span>
+          </button>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script>
+    (() => {
+      "use strict";
+
+      /* ========================================================================
+         Constants & State
+         ======================================================================== */
+      const MAX_WORKING_EDGE = 3840; // 4K threshold
+      const JPEG_QUALITY = 0.92;
+      const MIN_CROP_DISPLAY_PX = 36;
+
+      const state = {
+        theme: "night",
+        hasImage: false,
+        baseFilename: "image",
+        naturalWidth: 0,
+        naturalHeight: 0,
+        workingWidth: 0,
+        workingHeight: 0,
+        wasDownscaled: false,
+        // Off-screen working master source (HTMLCanvasElement or HTMLImageElement)
+        masterSource: null,
+        // Displayed preview dimensions on screen
+        displayWidth: 0,
+        displayHeight: 0,
+        // Aspect Ratio state (Default: 16:9)
+        ratioLabel: "16:9",
+        ratioW: 16,
+        ratioH: 9,
+        get aspect() {
+          return this.ratioW / this.ratioH;
+        },
+        // Crop rectangle in display coordinates
+        crop: { x: 0, y: 0, w: 0, h: 0 },
+        // Export format: 'jpeg' | 'png'
+        exportFormat: "jpeg",
+        // Pointer interaction state
+        interaction: null
+      };
+
+      /* ========================================================================
+         DOM Elements
+         ======================================================================== */
+      const htmlEl = document.documentElement;
+      const themeToggleBtn = document.getElementById("themeToggleBtn");
+      const themeIcon = document.getElementById("themeIcon");
+      const themeLabel = document.getElementById("themeLabel");
+      const resolutionBadge = document.getElementById("resolutionBadge");
+
+      const viewportWell = document.getElementById("viewportWell");
+      const fileInput = document.getElementById("fileInput");
+      const dropzone = document.getElementById("dropzone");
+      const cropStage = document.getElementById("cropStage");
+      const previewCanvas = document.getElementById("previewCanvas");
+      const maskCutout = document.getElementById("maskCutout");
+      const cropBox = document.getElementById("cropBox");
+      const cropDimensionsTag = document.getElementById("cropDimensionsTag");
+
+      const errorBanner = document.getElementById("errorBanner");
+      const changeImageBtn = document.getElementById("changeImageBtn");
+      const fitMaxBtn = document.getElementById("fitMaxBtn");
+      const activeRatioText = document.getElementById("activeRatioText");
+      const ratioButtons = Array.from(document.querySelectorAll(".ratio-btn"));
+      const formatButtons = Array.from(document.querySelectorAll(".format-btn"));
+      const exportBtn = document.getElementById("exportBtn");
+
+      const infoOriginalName = document.getElementById("infoOriginalName");
+      const infoNaturalRes = document.getElementById("infoNaturalRes");
+      const infoWorkingRes = document.getElementById("infoWorkingRes");
+      const infoCropRes = document.getElementById("infoCropRes");
+      const infoOutputFilename = document.getElementById("infoOutputFilename");
+
+      /* ========================================================================
+         Theme Management (Day / Night)
+         ======================================================================== */
+      function setTheme(theme) {
+        state.theme = theme;
+        htmlEl.setAttribute("data-theme", theme);
+        if (theme === "day") {
+          themeIcon.textContent = "🌙";
+          themeLabel.textContent = "Night Mode";
+        } else {
+          themeIcon.textContent = "☀️";
+          themeLabel.textContent = "Day Mode";
+        }
+      }
+
+      themeToggleBtn.addEventListener("click", () => {
+        setTheme(state.theme === "day" ? "night" : "day");
+      });
+
+      /* ========================================================================
+         Error Banner Helper
+         ======================================================================== */
+      function showError(msg) {
+        if (!msg) {
+          errorBanner.textContent = "";
+          errorBanner.classList.remove("visible");
+          return;
+        }
+        errorBanner.textContent = msg;
+        errorBanner.classList.add("visible");
+      }
+
+      /* ========================================================================
+         File Input, 4K Auto-Downscaling & Memory Management
+         ======================================================================== */
+      function extractBaseFilename(filename) {
+        const stripped = filename.replace(/\.[^/.]+$/, "").trim();
+        return stripped || "image";
+      }
+
+      function isValidFile(file) {
+        if (!file) return false;
+        const validTypes = ["image/jpeg", "image/png"];
+        const validExts = /\.(jpe?g|png)$/i;
+        return validTypes.includes(file.type) || validExts.test(file.name);
+      }
+
+      function releasePreviousMaster() {
+        if (state.masterSource && state.masterSource instanceof HTMLCanvasElement) {
+          state.masterSource.width = 0;
+          state.masterSource.height = 0;
+        }
+        state.masterSource = null;
+      }
+
+      function handleFileSelect(file) {
+        showError("");
+        if (!file) return;
+
+        if (!isValidFile(file)) {
+          showError("Unsupported file format. Please choose a .JPG, .JPEG, or .PNG image.");
+          return;
+        }
+
+        const baseName = extractBaseFilename(file.name);
+        const objectUrl = URL.createObjectURL(file);
+        const img = new Image();
+
+        img.onload = () => {
+          // Immediately revoke temporary Object URL to avoid memory leaks
+          URL.revokeObjectURL(objectUrl);
+
+          const natW = img.naturalWidth;
+          const natH = img.naturalHeight;
+
+          if (!natW || !natH) {
+            showError("Could not read image dimensions.");
+            return;
+          }
+
+          releasePreviousMaster();
+
+          state.baseFilename = baseName;
+          state.naturalWidth = natW;
+          state.naturalHeight = natH;
+
+          const longestSide = Math.max(natW, natH);
+
+          if (longestSide > MAX_WORKING_EDGE) {
+            // Downscale to 4K (longest edge === 3840px) preserving exact aspect ratio
+            const scale = MAX_WORKING_EDGE / longestSide;
+            const targetW = natW >= natH ? MAX_WORKING_EDGE : Math.max(1, Math.round(natW * scale));
+            const targetH = natH > natW ? MAX_WORKING_EDGE : Math.max(1, Math.round(natH * scale));
+
+            const offscreen = document.createElement("canvas");
+            offscreen.width = targetW;
+            offscreen.height = targetH;
+
+            const ctx = offscreen.getContext("2d");
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = "high";
+            ctx.drawImage(img, 0, 0, targetW, targetH);
+
+            state.masterSource = offscreen;
+            state.workingWidth = targetW;
+            state.workingHeight = targetH;
+            state.wasDownscaled = true;
+          } else {
+            // Keep untouched at native resolution
+            state.masterSource = img;
+            state.workingWidth = natW;
+            state.workingHeight = natH;
+            state.wasDownscaled = false;
+          }
+
+          state.hasImage = true;
+          dropzone.hidden = true;
+          cropStage.classList.add("active");
+          exportBtn.disabled = false;
+          fitMaxBtn.disabled = false;
+
+          layoutPreviewStage(true);
+          updateMetadataUI();
+        };
+
+        img.onerror = () => {
+          URL.revokeObjectURL(objectUrl);
+          showError("Failed to decode the selected image file.");
+        };
+
+        img.src = objectUrl;
+      }
+
+      /* ========================================================================
+         Stage Layout & Preview Rendering
+         ======================================================================== */
+      function layoutPreviewStage(resetCropBox = false) {
+        if (!state.hasImage || !state.masterSource) return;
+
+        // Calculate available space inside the viewport well
+        const wellRect = viewportWell.getBoundingClientRect();
+        const pad = 56;
+        const availW = Math.max(120, wellRect.width - pad);
+        const availH = Math.max(120, wellRect.height - pad);
+
+        const imgAspect = state.workingWidth / state.workingHeight;
+        let dispW = availW;
+        let dispH = dispW / imgAspect;
+
+        if (dispH > availH) {
+          dispH = availH;
+          dispW = dispH * imgAspect;
+        }
+
+        dispW = Math.max(60, Math.round(dispW));
+        dispH = Math.max(60, Math.round(dispH));
+
+        const prevW = state.displayWidth;
+        const prevH = state.displayHeight;
+
+        state.displayWidth = dispW;
+        state.displayHeight = dispH;
+
+        // Render working image cleanly onto the display preview canvas
+        const dpr = window.devicePixelRatio || 1;
+        previewCanvas.width = Math.round(dispW * dpr);
+        previewCanvas.height = Math.round(dispH * dpr);
+        previewCanvas.style.width = `${dispW}px`;
+        previewCanvas.style.height = `${dispH}px`;
+
+        const ctx = previewCanvas.getContext("2d");
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.clearRect(0, 0, dispW, dispH);
+        ctx.drawImage(state.masterSource, 0, 0, dispW, dispH);
+        ctx.restore();
+
+        if (resetCropBox || prevW === 0 || prevH === 0) {
+          initCenteredCropBox();
+        } else {
+          // Rescale existing crop box proportionally when viewport resizes
+          const normX = state.crop.x / prevW;
+          const normY = state.crop.y / prevH;
+          const normW = state.crop.w / prevW;
+
+          let newW = normW * dispW;
+          let newH = newW / state.aspect;
+
+          const maxFit = getMaxLockedDimensions(dispW, dispH, state.aspect);
+          if (newW > maxFit.w) {
+            newW = maxFit.w;
+            newH = maxFit.h;
+          }
+
+          let newX = Math.max(0, Math.min(dispW - newW, normX * dispW));
+          let newY = Math.max(0, Math.min(dispH - newH, normY * dispH));
+
+          state.crop = { x: newX, y: newY, w: newW, h: newH };
+          renderCropOverlay();
+        }
+      }
+
+      function getMaxLockedDimensions(boundW, boundH, aspect) {
+        let w = boundW;
+        let h = w / aspect;
+        if (h > boundH) {
+          h = boundH;
+          w = h * aspect;
+        }
+        return { w, h };
+      }
+
+      function initCenteredCropBox() {
+        const { displayWidth: W, displayHeight: H, aspect } = state;
+        const maxFit = getMaxLockedDimensions(W, H, aspect);
+
+        // Start at 82% of maximum possible size for easy access to handles
+        const scale = 0.82;
+        const w = maxFit.w * scale;
+        const h = maxFit.h * scale;
+        const x = (W - w) / 2;
+        const y = (H - h) / 2;
+
+        state.crop = { x, y, w, h };
+        renderCropOverlay();
+      }
+
+      /* ========================================================================
+         Crop Overlay & Telemetry Rendering
+         ======================================================================== */
+      function getWorkingCropRect() {
+        if (!state.hasImage || !state.displayWidth || !state.displayHeight) {
+          return { x: 0, y: 0, w: 0, h: 0 };
+        }
+
+        // Exact scale multiplier between displayed preview and working master image
+        const scaleX = state.workingWidth / state.displayWidth;
+        const scaleY = state.workingHeight / state.displayHeight;
+
+        let srcW = Math.max(1, Math.round(state.crop.w * scaleX));
+        let srcH = Math.max(1, Math.round(state.crop.h * scaleY));
+        srcW = Math.min(state.workingWidth, srcW);
+        srcH = Math.min(state.workingHeight, srcH);
+
+        let srcX = Math.round(state.crop.x * scaleX);
+        let srcY = Math.round(state.crop.y * scaleY);
+        srcX = Math.max(0, Math.min(state.workingWidth - srcW, srcX));
+        srcY = Math.max(0, Math.min(state.workingHeight - srcH, srcY));
+
+        return { x: srcX, y: srcY, w: srcW, h: srcH };
+      }
+
+      function getFormattedOutputFilename() {
+        const sanitizedRatio = state.ratioLabel.replace(":", "x");
+        const ext = state.exportFormat === "jpeg" ? "jpg" : "png";
+        return `${state.baseFilename}_${sanitizedRatio}.${ext}`;
+      }
+
+      function renderCropOverlay() {
+        const { x, y, w, h } = state.crop;
+
+        // Position both the interactive crop box and the 50% mask cutout
+        const leftPx = `${x}px`;
+        const topPx = `${y}px`;
+        const widthPx = `${w}px`;
+        const heightPx = `${h}px`;
+
+        cropBox.style.left = leftPx;
+        cropBox.style.top = topPx;
+        cropBox.style.width = widthPx;
+        cropBox.style.height = heightPx;
+
+        maskCutout.style.left = leftPx;
+        maskCutout.style.top = topPx;
+        maskCutout.style.width = widthPx;
+        maskCutout.style.height = heightPx;
+
+        const outRect = getWorkingCropRect();
+        cropDimensionsTag.textContent = `${outRect.w} × ${outRect.h} px`;
+        infoCropRes.textContent = `${outRect.w} × ${outRect.h} px`;
+        infoOutputFilename.textContent = state.hasImage ? getFormattedOutputFilename() : "—";
+        infoOutputFilename.title = state.hasImage ? getFormattedOutputFilename() : "";
+      }
+
+      function updateMetadataUI() {
+        if (!state.hasImage) return;
+
+        infoOriginalName.textContent = state.baseFilename;
+        infoOriginalName.title = state.baseFilename;
+        infoNaturalRes.textContent = `${state.naturalWidth} × ${state.naturalHeight} px`;
+        infoWorkingRes.textContent = `${state.workingWidth} × ${state.workingHeight} px`;
+
+        resolutionBadge.hidden = false;
+        if (state.wasDownscaled) {
+          resolutionBadge.className = "status-pill downscaled";
+          resolutionBadge.textContent = `4K Auto-Downscaled (${state.naturalWidth}×${state.naturalHeight} → ${state.workingWidth}×${state.workingHeight})`;
+        } else {
+          resolutionBadge.className = "status-pill";
+          resolutionBadge.textContent = `Native Resolution (${state.workingWidth}×${state.workingHeight})`;
+        }
+
+        renderCropOverlay();
+      }
+
+      /* ========================================================================
+         Interactive Crop Dragging & Aspect-Locked Resizing (Mouse + Touch)
+         ======================================================================== */
+      function getStageCoordinates(clientX, clientY) {
+        const rect = cropStage.getBoundingClientRect();
+        return {
+          x: clientX - rect.left,
+          y: clientY - rect.top
+        };
+      }
+
+      function getMinLockedDimensions(W, H, R) {
+        const maxFit = getMaxLockedDimensions(W, H, R);
+        let minW = R >= 1 ? MIN_CROP_DISPLAY_PX * R : MIN_CROP_DISPLAY_PX;
+        minW = Math.min(minW, maxFit.w * 0.5);
+        return { minW, minH: minW / R };
+      }
+
+      cropBox.addEventListener("pointerdown", (e) => {
+        if (!state.hasImage) return;
+        e.preventDefault();
+        e.stopPropagation();
+
+        const handleEl = e.target.closest("[data-handle]");
+        const mode = handleEl ? handleEl.getAttribute("data-handle") : "move";
+        const startPt = getStageCoordinates(e.clientX, e.clientY);
+
+        state.interaction = {
+          pointerId: e.pointerId,
+          mode,
+          startPt,
+          startCrop: { ...state.crop }
+        };
+
+        cropBox.setPointerCapture(e.pointerId);
+      });
+
+      cropBox.addEventListener("pointermove", (e) => {
+        if (!state.interaction || e.pointerId !== state.interaction.pointerId) return;
+        e.preventDefault();
+
+        const curPt = getStageCoordinates(e.clientX, e.clientY);
+        const { mode, startPt, startCrop } = state.interaction;
+        const W = state.displayWidth;
+        const H = state.displayHeight;
+        const R = state.aspect;
+
+        if (mode === "move") {
+          const dx = curPt.x - startPt.x;
+          const dy = curPt.y - startPt.y;
+
+          const newX = Math.max(0, Math.min(W - startCrop.w, startCrop.x + dx));
+          const newY = Math.max(0, Math.min(H - startCrop.h, startCrop.y + dy));
+
+          state.crop.x = newX;
+          state.crop.y = newY;
+          renderCropOverlay();
+          return;
+        }
+
+        const { minW, minH } = getMinLockedDimensions(W, H, R);
+
+        // Corner Handles (nw, ne, sw, se)
+        if (mode === "se" || mode === "sw" || mode === "ne" || mode === "nw") {
+          const dirX = (mode === "se" || mode === "ne") ? 1 : -1;
+          const dirY = (mode === "se" || mode === "sw") ? 1 : -1;
+
+          const anchorX = dirX === 1 ? startCrop.x : startCrop.x + startCrop.w;
+          const anchorY = dirY === 1 ? startCrop.y : startCrop.y + startCrop.h;
+
+          const availW = dirX === 1 ? (W - anchorX) : anchorX;
+          const availH = dirY === 1 ? (H - anchorY) : anchorY;
+          const maxW = Math.min(availW, availH * R);
+
+          const rawW = dirX === 1 ? (curPt.x - anchorX) : (anchorX - curPt.x);
+          const rawH = dirY === 1 ? (curPt.y - anchorY) : (anchorY - curPt.y);
+
+          // Project pointer movement smoothly onto the locked aspect ratio
+          const desiredW = (rawW + rawH * R) / 2;
+          const newW = Math.max(minW, Math.min(maxW, desiredW));
+          const newH = newW / R;
+
+          const newX = dirX === 1 ? anchorX : anchorX - newW;
+          const newY = dirY === 1 ? anchorY : anchorY - newH;
+
+          state.crop = { x: newX, y: newY, w: newW, h: newH };
+          renderCropOverlay();
+          return;
+        }
+
+        // Horizontal Edge Handles (e, w)
+        if (mode === "e" || mode === "w") {
+          const dirX = mode === "e" ? 1 : -1;
+          const anchorX = dirX === 1 ? startCrop.x : startCrop.x + startCrop.w;
+          const centerY = startCrop.y + startCrop.h / 2;
+
+          const availW = dirX === 1 ? (W - anchorX) : anchorX;
+          const maxW = Math.min(availW, H * R);
+
+          const rawW = dirX === 1 ? (curPt.x - anchorX) : (anchorX - curPt.x);
+          const newW = Math.max(minW, Math.min(maxW, rawW));
+          const newH = newW / R;
+
+          const newX = dirX === 1 ? anchorX : anchorX - newW;
+          const newY = Math.max(0, Math.min(H - newH, centerY - newH / 2));
+
+          state.crop = { x: newX, y: newY, w: newW, h: newH };
+          renderCropOverlay();
+          return;
+        }
+
+        // Vertical Edge Handles (s, n)
+        if (mode === "s" || mode === "n") {
+          const dirY = mode === "s" ? 1 : -1;
+          const anchorY = dirY === 1 ? startCrop.y : startCrop.y + startCrop.h;
+          const centerX = startCrop.x + startCrop.w / 2;
+
+          const availH = dirY === 1 ? (H - anchorY) : anchorY;
+          const maxH = Math.min(availH, W / R);
+
+          const rawH = dirY === 1 ? (curPt.y - anchorY) : (anchorY - curPt.y);
+          const newH = Math.max(minH, Math.min(maxH, rawH));
+          const newW = newH * R;
+
+          const newY = dirY === 1 ? anchorY : anchorY - newH;
+          const newX = Math.max(0, Math.min(W - newW, centerX - newW / 2));
+
+          state.crop = { x: newX, y: newY, w: newW, h: newH };
+          renderCropOverlay();
+        }
+      });
+
+      function endInteraction(e) {
+        if (!state.interaction) return;
+        if (cropBox.hasPointerCapture(state.interaction.pointerId)) {
+          cropBox.releasePointerCapture(state.interaction.pointerId);
+        }
+        state.interaction = null;
+      }
+
+      cropBox.addEventListener("pointerup", endInteraction);
+      cropBox.addEventListener("pointercancel", endInteraction);
+
+      /* ========================================================================
+         Preset Aspect Ratio & Format Switching
+         ======================================================================== */
+      ratioButtons.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          ratioButtons.forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+
+          const label = btn.getAttribute("data-ratio");
+          const w = Number(btn.getAttribute("data-w"));
+          const h = Number(btn.getAttribute("data-h"));
+
+          state.ratioLabel = label;
+          state.ratioW = w;
+          state.ratioH = h;
+          activeRatioText.textContent = label;
+
+          if (state.hasImage) {
+            // Re-fit crop box around current center while clamping inside image bounds
+            const W = state.displayWidth;
+            const H = state.displayHeight;
+            const R = state.aspect;
+
+            const centerX = state.crop.x + state.crop.w / 2;
+            const centerY = state.crop.y + state.crop.h / 2;
+            const currentArea = state.crop.w * state.crop.h;
+
+            const maxFit = getMaxLockedDimensions(W, H, R);
+            const { minW } = getMinLockedDimensions(W, H, R);
+
+            let targetW = Math.sqrt(currentArea * R);
+            targetW = Math.max(minW, Math.min(maxFit.w, targetW));
+            const targetH = targetW / R;
+
+            const newX = Math.max(0, Math.min(W - targetW, centerX - targetW / 2));
+            const newY = Math.max(0, Math.min(H - targetH, centerY - targetH / 2));
+
+            state.crop = { x: newX, y: newY, w: targetW, h: targetH };
+            renderCropOverlay();
+          }
+        });
+      });
+
+      formatButtons.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          formatButtons.forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          state.exportFormat = btn.getAttribute("data-format");
+          renderCropOverlay();
+        });
+      });
+
+      fitMaxBtn.addEventListener("click", () => {
+        if (!state.hasImage) return;
+        initCenteredCropBox();
+      });
+
+      /* ========================================================================
+         High-Resolution Off-Screen Export & Automatic Download
+         ======================================================================== */
+      exportBtn.addEventListener("click", () => {
+        if (!state.hasImage || !state.masterSource) return;
+
+        const { x: srcX, y: srcY, w: srcW, h: srcH } = getWorkingCropRect();
+        if (srcW <= 0 || srcH <= 0) return;
+
+        const exportCanvas = document.createElement("canvas");
+        exportCanvas.width = srcW;
+        exportCanvas.height = srcH;
+
+        const ctx = exportCanvas.getContext("2d");
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+
+        // If exporting to JPEG, fill background with solid white so transparent PNG pixels don't turn black
+        if (state.exportFormat === "jpeg") {
+          ctx.fillStyle = "#FFFFFF";
+          ctx.fillRect(0, 0, srcW, srcH);
+        }
+
+        ctx.drawImage(
+          state.masterSource,
+          srcX,
+          srcY,
+          srcW,
+          srcH,
+          0,
+          0,
+          srcW,
+          srcH
+        );
+
+        const isJpeg = state.exportFormat === "jpeg";
+        const mimeType = isJpeg ? "image/jpeg" : "image/png";
+        const quality = isJpeg ? JPEG_QUALITY : undefined;
+        const outputFilename = getFormattedOutputFilename();
+
+        exportCanvas.toBlob(
+          (blob) => {
+            // Release temporary export canvas memory immediately
+            exportCanvas.width = 0;
+            exportCanvas.height = 0;
+
+            if (!blob) {
+              showError("Export failed while encoding the output image.");
+              return;
+            }
+
+            const downloadUrl = URL.createObjectURL(blob);
+            const link = document.createElement("a");
+            link.href = downloadUrl;
+            link.download = outputFilename;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+
+            // Free temporary download Object URL
+            setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+          },
+          mimeType,
+          quality
+        );
+      });
+
+      /* ========================================================================
+         Drag & Drop, File Picker & Resize Listeners
+         ======================================================================== */
+      function openFilePicker() {
+        fileInput.value = "";
+        fileInput.click();
+      }
+
+      dropzone.addEventListener("click", openFilePicker);
+      dropzone.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openFilePicker();
+        }
+      });
+      changeImageBtn.addEventListener("click", openFilePicker);
+
+      fileInput.addEventListener("change", (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (file) handleFileSelect(file);
+      });
+
+      // Global Drag-and-Drop on the viewport well
+      ["dragenter", "dragover"].forEach((evtName) => {
+        viewportWell.addEventListener(evtName, (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dropzone.classList.add("drag-active");
+        });
+      });
+
+      ["dragleave", "drop"].forEach((evtName) => {
+        viewportWell.addEventListener(evtName, (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dropzone.classList.remove("drag-active");
+        });
+      });
+
+      viewportWell.addEventListener("drop", (e) => {
+        const dt = e.dataTransfer;
+        if (dt && dt.files && dt.files.length > 0) {
+          handleFileSelect(dt.files[0]);
+        }
+      });
+
+      // Responsive window resize listener
+      let resizeRaf = null;
+      window.addEventListener("resize", () => {
+        if (!state.hasImage) return;
+        if (resizeRaf) cancelAnimationFrame(resizeRaf);
+        resizeRaf = requestAnimationFrame(() => layoutPreviewStage(false));
+      });
+
+      // gCut iframe theme sync, resize hook & Escape close bridge
+      const urlTheme = new URLSearchParams(window.location.search).get("theme");
+      if (urlTheme === "day" || urlTheme === "night") {
+        setTheme(urlTheme);
+      }
+
+      window.addEventListener("message", (e) => {
+        if (e.origin !== window.location.origin || !e.data || typeof e.data !== "object") return;
+        if (e.data.type === "gcut-theme") {
+          setTheme(e.data.theme === "day" ? "day" : "night");
+        } else if (e.data.type === "gcut-resize") {
+          if (state.hasImage) layoutPreviewStage(false);
+        }
+      });
+
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && window.parent && window.parent !== window) {
+          window.parent.postMessage({ type: "gcrop-close" }, window.location.origin);
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

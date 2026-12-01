@@ -2486,3 +2486,40 @@ body.is-fullscreen .color-grading-panel {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* gCrop Embedded Studio Modal */
+.gcrop-btn .material-symbols-rounded {
+  font-size: 16px;
+}
+
+.modal-gcrop {
+  width: min(1280px, 95vw);
+  height: min(860px, 90vh);
+  max-width: 95vw;
+  max-height: 92vh;
+}
+
+.gcrop-modal-header {
+  padding: 10px 16px;
+  flex-shrink: 0;
+}
+
+.gcrop-modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gcrop-frame-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  background: var(--bg-canvas);
+}
+
+.gcrop-iframe {
+  width: 100%;
+  height: 100%;
+  border: none;
+  display: block;
+}

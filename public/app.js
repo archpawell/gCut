@@ -276,6 +276,12 @@
     pngResultsList: document.getElementById('pngResultsList'),
     pngClearResultsBtn: document.getElementById('pngClearResultsBtn'),
     pngCloseFooterBtn: document.getElementById('pngCloseFooterBtn'),
+
+    gCropBtn: document.getElementById('gCropBtn'),
+    gCropModal: document.getElementById('gCropModal'),
+    closeGCropModalBtn: document.getElementById('closeGCropModalBtn'),
+    gCropFrame: document.getElementById('gCropFrame'),
+    gCropOpenTabLink: document.getElementById('gCropOpenTabLink'),
   };
 
   // -------------------------------------------------------------------------
@@ -920,6 +926,23 @@
     img.src = '/magnet.png';
   }
 
+  function syncGCropTheme(theme) {
+    const gCropTheme = theme === 'light' ? 'day' : 'night';
+    if (el.gCropOpenTabLink) {
+      el.gCropOpenTabLink.href = `/gcrop.html?theme=${gCropTheme}`;
+    }
+    if (el.gCropFrame && el.gCropFrame.getAttribute('src') && el.gCropFrame.contentWindow) {
+      try {
+        el.gCropFrame.contentWindow.postMessage(
+          { type: 'gcut-theme', theme: gCropTheme },
+          window.location.origin
+        );
+      } catch {
+        // Ignore cross-frame timing errors before iframe loads
+      }
+    }
+  }
+
   function applyTheme(theme) {
     const resolved = theme === 'light' ? 'light' : 'dark';
     document.documentElement.dataset.theme = resolved;
@@ -927,6 +950,7 @@
     el.themeIcon.textContent = resolved === 'dark' ? 'light_mode' : 'dark_mode';
     updateCircularBrandLogo(resolved);
     updateTransparentFavicon(resolved);
+    syncGCropTheme(resolved);
     drawTimelineRuler();
     renderAllTimelineClips();
   }
@@ -1812,6 +1836,31 @@
   function closePngConvertModal() {
     if (!el.pngConvertModal) return;
     el.pngConvertModal.classList.add('hidden');
+  }
+
+  function openGCropModal() {
+    if (!el.gCropModal || !el.gCropFrame) return;
+    const isLight = document.documentElement.dataset.theme === 'light';
+    const gCropTheme = isLight ? 'day' : 'night';
+    if (!el.gCropFrame.getAttribute('src')) {
+      el.gCropFrame.src = `/gcrop.html?embedded=1&theme=${gCropTheme}`;
+    }
+    el.gCropModal.classList.remove('hidden');
+    syncGCropTheme(document.documentElement.dataset.theme);
+    requestAnimationFrame(() => {
+      if (el.gCropFrame?.contentWindow) {
+        try {
+          el.gCropFrame.contentWindow.postMessage({ type: 'gcut-resize' }, window.location.origin);
+        } catch {
+          // Ignore resize postMessage before initial load
+        }
+      }
+    });
+  }
+
+  function closeGCropModal() {
+    if (!el.gCropModal) return;
+    el.gCropModal.classList.add('hidden');
   }
 
   async function convertUploadedPngFiles(fileList) {
@@ -5358,6 +5407,29 @@
       };
     }
 
+    // gCrop Embedded 4K Aspect Ratio Studio Modal
+    if (el.gCropBtn) {
+      el.gCropBtn.onclick = openGCropModal;
+    }
+    if (el.closeGCropModalBtn) {
+      el.closeGCropModalBtn.onclick = closeGCropModal;
+    }
+    if (el.gCropModal) {
+      el.gCropModal.addEventListener('mousedown', (e) => {
+        if (e.target === el.gCropModal) closeGCropModal();
+      });
+    }
+    if (el.gCropFrame) {
+      el.gCropFrame.addEventListener('load', () => {
+        syncGCropTheme(document.documentElement.dataset.theme);
+      });
+    }
+    window.addEventListener('message', (e) => {
+      if (e.origin === window.location.origin && e.data?.type === 'gcrop-close') {
+        closeGCropModal();
+      }
+    });
+
     // 16:9 Full-Screen Preview & Floating HUD
     if (el.fullscreenBtn) {
       el.fullscreenBtn.onclick = () => {
@@ -5410,6 +5482,10 @@
 
       if (e.key === 'Escape' && el.fsBrowserModal && !el.fsBrowserModal.classList.contains('hidden')) {
         closeFsBrowser();
+        return;
+      }
+      if (e.key === 'Escape' && el.gCropModal && !el.gCropModal.classList.contains('hidden')) {
+        closeGCropModal();
         return;
       }
       if (e.key === 'Escape' && el.pngConvertModal && !el.pngConvertModal.classList.contains('hidden')) {

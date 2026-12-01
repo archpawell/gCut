@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261129" />
+  <link rel="stylesheet" href="/styles.css?v=20261201" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -60,6 +60,10 @@
       <button id="pngConvertBtn" class="btn btn-outlined btn-sm png-convert-btn" title="Convert 4K PNGs to 1920×1080 PNG">
         <span class="material-symbols-rounded">photo_size_select_large</span>
         <span>PNG 1080p</span>
+      </button>
+      <button id="gCropBtn" class="btn btn-outlined btn-sm gcrop-btn" title="Open gCrop — 4K Aspect Ratio Image Cropper">
+        <span class="material-symbols-rounded">crop</span>
+        <span>gCrop</span>
       </button>
       <button id="updateAppBtn" class="btn btn-outlined btn-sm update-app-btn" title="Pull latest gCut update from GitHub and restart">
         <span class="material-symbols-rounded">system_update_alt</span>
@@ -771,6 +775,30 @@
     </div>
   </div>
 
+  <!-- Modal 6: gCrop (4K Aspect Ratio Studio) -->
+  <div id="gCropModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="gCropModalTitle">
+    <div class="modal-card modal-gcrop">
+      <div class="modal-header gcrop-modal-header">
+        <div class="modal-title-row">
+          <span class="material-symbols-rounded">crop</span>
+          <h3 id="gCropModalTitle">gCrop — 4K Aspect Ratio Studio</h3>
+        </div>
+        <div class="gcrop-modal-actions">
+          <a id="gCropOpenTabLink" href="/gcrop.html" target="_blank" rel="noopener" class="btn btn-outlined btn-xs" title="Open gCrop in a separate browser tab">
+            <span class="material-symbols-rounded" style="font-size:14px">open_in_new</span>
+            <span>New Tab</span>
+          </a>
+          <button id="closeGCropModalBtn" type="button" class="icon-btn icon-btn-sm" title="Close (Esc)">
+            <span class="material-symbols-rounded">close</span>
+          </button>
+        </div>
+      </div>
+      <div class="gcrop-frame-wrap">
+        <iframe id="gCropFrame" class="gcrop-iframe" title="gCrop — 4K Aspect Ratio Studio"></iframe>
+      </div>
+    </div>
+  </div>
+
   <!-- Track 1 Junction Transition Popover -->
   <div id="transitionPopover" class="transition-popover hidden" role="dialog" aria-label="Junction Transition">
     <div class="transition-popover-header">
@@ -851,6 +879,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261129b"></script>
+  <script src="/app.js?v=20261201"></script>
 </body>
 </html>
