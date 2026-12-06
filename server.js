@@ -17,8 +17,9 @@ const SAMPLE_RATE = 48000;
 const MAX_IMPORT_BATCH = 10;
 const ALLOWED_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.wav', '.mp3', '.m4a']);
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv']);
-const AUDIO_TRACK_KEYS = ['track2', 'track3', 'track4'];
-const ALL_TRACK_KEYS = ['track1', 'track2', 'track3', 'track4'];
+const MANUAL_AUDIO_TRACK_KEYS = ['track2', 'track3', 'track4'];
+const AUDIO_TRACK_KEYS = ['track0', 'track2', 'track3', 'track4'];
+const ALL_TRACK_KEYS = ['track1', 'track0', 'track2', 'track3', 'track4'];
 const VERSION_FILE = path.join(__dirname, 'version.json');
 const REMOTE_VERSION_URL = 'https://raw.githubusercontent.com/archpawell/gCut/main/version.json';
 
@@ -328,6 +329,7 @@ function resolveTrack1LayoutAndTransitions(track1, rawTransitions) {
 function normalizeTrackMuted(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   return {
+    track0: Boolean(src.track0),
     track2: Boolean(src.track2),
     track3: Boolean(src.track3),
     track4: Boolean(src.track4),
@@ -357,7 +359,9 @@ function computeAudioMaxEndFrame(tracks) {
       const inF = Math.max(0, Math.round(Number(c.inFrame) || 0));
       const rawOut = Number(c.outFrame);
       const outF = Number.isFinite(rawOut) && rawOut > 0 ? Math.round(rawOut) : inF + 1;
-      const durF = Math.max(1, outF - inF);
+      const rawSp = Number(c.speed);
+      const sp = Number.isFinite(rawSp) && rawSp > 0 ? rawSp : 1;
+      const durF = Math.max(1, Math.floor(Math.max(1, outF - inF) / sp));
       maxEnd = Math.max(maxEnd, startF + durF);
     }
   }
@@ -367,7 +371,7 @@ function computeAudioMaxEndFrame(tracks) {
 function normalizeProjectData(project) {
   if (!project || typeof project !== 'object') return project;
   if (!project.tracks || typeof project.tracks !== 'object') {
-    project.tracks = { track1: [], track2: [], track3: [], track4: [] };
+    project.tracks = { track1: [], track0: [], track2: [], track3: [], track4: [] };
   }
   project.tracks.track1 = Array.isArray(project.tracks.track1)
     ? project.tracks.track1.map((c) => ({
@@ -382,8 +386,33 @@ function normalizeProjectData(project) {
         blue: clampColorGrade(c.blue),
       }))
     : [];
-  for (const tk of AUDIO_TRACK_KEYS) {
-    project.tracks[tk] = Array.isArray(project.tracks[tk]) ? project.tracks[tk] : [];
+  project.tracks.track0 = Array.isArray(project.tracks.track0)
+    ? project.tracks.track0.map((c) => {
+        const sp = Number(c && c.speed);
+        return {
+          ...c,
+          speed: Number.isFinite(sp) && sp > 0 ? sp : 1,
+          reversed: Boolean(c && c.reversed),
+          mirrored: Boolean(c && c.mirrored),
+          muted: Boolean(c && c.muted),
+        };
+      })
+    : [];
+  for (const tk of MANUAL_AUDIO_TRACK_KEYS) {
+    project.tracks[tk] = Array.isArray(project.tracks[tk])
+      ? project.tracks[tk].map((c) => {
+          if (!c || typeof c !== 'object') return c;
+          const next = { ...c };
+          if ('speed' in next) {
+            const sp = Number(next.speed);
+            next.speed = Number.isFinite(sp) && sp > 0 ? sp : 1;
+          }
+          if ('reversed' in next) next.reversed = Boolean(next.reversed);
+          if ('mirrored' in next) next.mirrored = Boolean(next.mirrored);
+          if ('muted' in next) next.muted = Boolean(next.muted);
+          return next;
+        })
+      : [];
   }
   project.trackMuted = normalizeTrackMuted(project.trackMuted);
   project.mergedInto = normalizeMergedInto(project.mergedInto);
@@ -416,12 +445,13 @@ function makeDefaultProject(id, name) {
     height: 1080,
     snapEnabled: true,
     rippleSyncAudio: false,
-    trackMuted: { track2: false, track3: false, track4: false },
+    trackMuted: { track0: false, track2: false, track3: false, track4: false },
     isMergeTarget: false,
     mergedInto: null,
     sources: [],
     tracks: {
       track1: [],
+      track0: [],
       track2: [],
       track3: [],
       track4: [],
@@ -701,7 +731,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.2.0',
+    version: '1.2.1',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -709,7 +739,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.2.0').replace(/^v/i, '').trim() || '1.2.0';
+        const version = String(data.version || '1.2.1').replace(/^v/i, '').trim() || '1.2.1';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -1298,6 +1328,7 @@ app.get('/api/projects', (_req, res) => {
         const tracks = project.tracks || {};
         const clipCount =
           (Array.isArray(tracks.track1) ? tracks.track1.length : 0) +
+          (Array.isArray(tracks.track0) ? tracks.track0.length : 0) +
           (Array.isArray(tracks.track2) ? tracks.track2.length : 0) +
           (Array.isArray(tracks.track3) ? tracks.track3.length : 0) +
           (Array.isArray(tracks.track4) ? tracks.track4.length : 0);
@@ -1609,6 +1640,7 @@ app.put('/api/projects/:id', (req, res) => {
       sources: Array.isArray(payload.sources) ? payload.sources : existing.sources,
       tracks: payload.tracks && typeof payload.tracks === 'object' ? {
         track1: Array.isArray(payload.tracks.track1) ? payload.tracks.track1 : [],
+        track0: Array.isArray(payload.tracks.track0) ? payload.tracks.track0 : [],
         track2: Array.isArray(payload.tracks.track2) ? payload.tracks.track2 : [],
         track3: Array.isArray(payload.tracks.track3) ? payload.tracks.track3 : [],
         track4: Array.isArray(payload.tracks.track4) ? payload.tracks.track4 : [],
@@ -1878,6 +1910,9 @@ app.post('/api/projects/:id/merge-into', (req, res) => {
         const newClip = JSON.parse(JSON.stringify(clip));
         newClip.id = newCid;
         if (sourceIdMap.has(newClip.sourceId)) newClip.sourceId = sourceIdMap.get(newClip.sourceId);
+        if (typeof newClip.linkedVideoClipId === 'string' && clipIdMap.has(newClip.linkedVideoClipId)) {
+          newClip.linkedVideoClipId = clipIdMap.get(newClip.linkedVideoClipId);
+        }
         const origStart = Math.max(0, Math.round(Number(newClip.timelineStartFrame) || 0));
         newClip.timelineStartFrame = origStart + offsetFrames;
         dstTracks[tk].push(newClip);
@@ -2534,6 +2569,7 @@ function buildExportPipeline(project, pathsObj, options) {
   const outH = resSpec.h;
 
   const track1 = Array.isArray(project.tracks?.track1) ? project.tracks.track1 : [];
+  const track0 = Array.isArray(project.tracks?.track0) ? project.tracks.track0 : [];
   const track2 = Array.isArray(project.tracks?.track2) ? project.tracks.track2 : [];
   const track3 = Array.isArray(project.tracks?.track3) ? project.tracks.track3 : [];
   const track4 = Array.isArray(project.tracks?.track4) ? project.tracks.track4 : [];
@@ -2562,10 +2598,17 @@ function buildExportPipeline(project, pathsObj, options) {
 
   const totalVideoSeconds = totalTrack1Frames / FPS;
 
-  // Collect active audio segments from Track 1 (if embedded audio exists) and Tracks 2 & 3
+  const linkedVideoClipIds = new Set(
+    track0
+      .map((c) => (c && typeof c.linkedVideoClipId === 'string' ? c.linkedVideoClipId : ''))
+      .filter(Boolean)
+  );
+
+  // Collect active audio segments from unlinked Track 1 clips and Tracks A0, A1, A2, A3
   const audioJobs = [];
 
   for (const clip of t1Resolved) {
+    if (linkedVideoClipIds.has(clip.id)) continue;
     const vol = clip.volume !== undefined ? Number(clip.volume) : 1;
     if (clip.source.hasAudio && vol > 0.0001) {
       audioJobs.push({
@@ -2573,6 +2616,7 @@ function buildExportPipeline(project, pathsObj, options) {
         source: clip.source,
         speed: clip.speed,
         reversed: Boolean(clip.reversed),
+        mirrored: Boolean(clip.mirrored),
         inFrame: clip.inFrame,
         outFrame: clip.outFrame,
         timelineStartFrame: clip.timelineStartFrame,
@@ -2584,9 +2628,10 @@ function buildExportPipeline(project, pathsObj, options) {
   }
 
   const trackMuted = normalizeTrackMuted(project.trackMuted);
-  for (const [tk, trackList] of [['track2', track2], ['track3', track3], ['track4', track4]]) {
+  for (const [tk, trackList] of [['track0', track0], ['track2', track2], ['track3', track3], ['track4', track4]]) {
     if (trackMuted[tk]) continue;
     for (const clip of trackList) {
+      if (!clip || typeof clip !== 'object' || clip.muted) continue;
       const startFrame = Math.max(0, Math.round(clip.timelineStartFrame || 0));
       if (startFrame >= totalTrack1Frames) continue;
       const source = sourceMap.get(clip.sourceId);
@@ -2599,11 +2644,14 @@ function buildExportPipeline(project, pathsObj, options) {
       if (vol <= 0.0001) continue;
       const inFrame = Math.max(0, Math.round(clip.inFrame || 0));
       const outFrame = Math.max(inFrame + 1, Math.round(clip.outFrame || inFrame + 1));
+      const rawSp = Number(clip.speed);
+      const speed = Number.isFinite(rawSp) && rawSp > 0 ? rawSp : 1;
       audioJobs.push({
         clip,
         source,
-        speed: 1,
-        reversed: false,
+        speed,
+        reversed: Boolean(clip.reversed),
+        mirrored: Boolean(clip.mirrored),
         inFrame,
         outFrame,
         timelineStartFrame: startFrame,
@@ -2835,7 +2883,8 @@ function buildExportPipeline(project, pathsObj, options) {
 
     const startSample = Math.round((aj.inFrame / FPS) * SAMPLE_RATE);
     const endSample = Math.max(startSample + 1, Math.round((aj.outFrame / FPS) * SAMPLE_RATE));
-    const clipDurSec = (aj.outFrame - aj.inFrame) / (FPS * aj.speed);
+    const speed = Number.isFinite(Number(aj.speed)) && Number(aj.speed) > 0 ? Number(aj.speed) : 1;
+    const clipDurSec = (aj.outFrame - aj.inFrame) / (FPS * speed);
 
     const fadeIn = Math.min(aj.fadeInSec, clipDurSec);
     const fadeOut = Math.min(aj.fadeOutSec, Math.max(0, clipDurSec - fadeIn));
@@ -2847,11 +2896,14 @@ function buildExportPipeline(project, pathsObj, options) {
       `atrim=start_sample=${startSample}:end_sample=${endSample}`,
       'asetpts=PTS-STARTPTS',
     ];
+    if (aj.mirrored) {
+      parts.push('pan=stereo|c0=c1|c1=c0');
+    }
     if (aj.reversed) {
       parts.push('areverse', 'asetpts=PTS-STARTPTS');
     }
-    if (Math.abs(aj.speed - 1) > 1e-4) {
-      const atempoChain = buildAtempoChain(aj.speed);
+    if (Math.abs(speed - 1) > 1e-4) {
+      const atempoChain = buildAtempoChain(speed);
       if (atempoChain) parts.push(atempoChain);
     }
     if (Math.abs(aj.volume - 1) > 1e-4) {

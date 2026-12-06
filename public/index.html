@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261206c" />
+  <link rel="stylesheet" href="/styles.css?v=20261206d" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -28,7 +28,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.2.0</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.2.1</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -408,8 +408,12 @@
           </button>
         </div>
 
-        <!-- Audio Volume & Fades (Track 2/3, or Track 1 with embedded audio) -->
+        <!-- Audio Volume & Fades (A0 / A1 / A2 / A3, or Track 1 with unlinked embedded audio) -->
         <div id="audioInspectorGroup" class="inspector-group hidden">
+          <button id="clipMuteToggleBtn" type="button" class="btn btn-toggle btn-sm" title="Mute / Unmute Selected Audio Clip">
+            <span id="clipMuteIcon" class="material-symbols-rounded">volume_up</span>
+            <span id="clipMuteLabel">Mute</span>
+          </button>
           <label class="ctrl-label">
             <span class="material-symbols-rounded">volume_up</span>
             <input id="volumeRange" type="range" min="0" max="200" step="1" value="100" />
@@ -462,6 +466,9 @@
           <div class="track-header track-header-v1">
             <button id="trackBtnV1" type="button" class="track-btn badge-v1" title="Video Track (Magnetic Ripple)">VID</button>
           </div>
+          <div class="track-header track-header-a0">
+            <button id="trackBtnA0" type="button" class="track-btn track-mute-btn badge-a0" data-track="track0" aria-pressed="false" title="A0 (Auto Video Audio) — Click for options">A0</button>
+          </div>
           <div class="track-header track-header-a1">
             <button id="trackBtnA1" type="button" class="track-btn track-mute-btn badge-a1" data-track="track2" aria-pressed="false" title="Audio 1 — Click to mute/unmute">A1</button>
           </div>
@@ -480,6 +487,9 @@
 
             <div id="track1Lane" class="track-lane track-lane-v1" data-track="track1">
               <div class="lane-drop-hint">Drop Video Clips Here (Sequential Magnetic Track)</div>
+            </div>
+            <div id="track0Lane" class="track-lane track-lane-a0" data-track="track0">
+              <div class="lane-drop-hint">Auto Video Audio (A0 — linked automatically from Video Track)</div>
             </div>
             <div id="track2Lane" class="track-lane track-lane-a1" data-track="track2">
               <div class="lane-drop-hint">Drop Audio 1 Clips Here</div>
@@ -903,6 +913,10 @@
           Do you want to remove the audio tracks from the timeline?
         </p>
         <div id="deleteVideoAudioList" class="attached-audio-list"></div>
+        <div id="deleteVideoKeepBlockedWarn" class="drop-action-warn hidden">
+          <span class="material-symbols-rounded">block</span>
+          <span id="deleteVideoKeepBlockedText">No free audio line (A1–A3) available in this time range to move connected A0 audio. Clear an audio line first if you want to keep the audio.</span>
+        </div>
       </div>
       <div class="modal-footer">
         <button id="cancelDeleteVideoAudioBtn" type="button" class="btn btn-outlined">Cancel</button>
@@ -1022,6 +1036,30 @@
     </div>
   </div>
 
+  <!-- A0 Button Options Popover -->
+  <div id="a0MenuPopover" class="a0-menu-popover hidden" role="menu" aria-label="A0 Audio Track Options">
+    <button id="a0MenuMuteBtn" type="button" class="context-menu-btn" role="menuitem">
+      <span class="material-symbols-rounded">volume_off</span>
+      <span id="a0MenuMuteLabel">Mute A0 Track</span>
+    </button>
+    <button id="a0MenuRecreateBtn" type="button" class="context-menu-btn" role="menuitem">
+      <span class="material-symbols-rounded">autorenew</span>
+      <span>Re-create &amp; Re-add All Video Audio</span>
+    </button>
+  </div>
+
+  <!-- Video Clip Right-Click Context Menu -->
+  <div id="videoClipContextMenu" class="clip-context-menu hidden" role="menu" aria-label="Video Clip Audio Options">
+    <button id="ctxAddLinkA0Btn" type="button" class="context-menu-btn" role="menuitem">
+      <span class="material-symbols-rounded">audiotrack</span>
+      <span>Add &amp; Link A0 Audio</span>
+    </button>
+    <button id="ctxToggleA0MuteBtn" type="button" class="context-menu-btn" role="menuitem">
+      <span class="material-symbols-rounded">volume_off</span>
+      <span id="ctxToggleA0MuteLabel">Mute Linked A0 Audio</span>
+    </button>
+  </div>
+
   <!-- Modal 10: Version History & Changelog -->
   <div id="changelogModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="changelogModalTitle">
     <div class="modal-card modal-lg">
@@ -1029,7 +1067,7 @@
         <div class="modal-title-row">
           <span class="material-symbols-rounded" style="color:var(--accent-blue)">history_edu</span>
           <h3 id="changelogModalTitle">gCut Changelog</h3>
-          <span id="changelogCurrentPill" class="version-pill">v1.2.0</span>
+          <span id="changelogCurrentPill" class="version-pill">v1.2.1</span>
         </div>
         <button id="closeChangelogModalBtn" type="button" class="icon-btn icon-btn-sm" title="Close">
           <span class="material-symbols-rounded">close</span>
@@ -1080,6 +1118,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261206c"></script>
+  <script src="/app.js?v=20261206d"></script>
 </body>
 </html>

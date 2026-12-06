@@ -6,8 +6,9 @@
   const MAX_PNG_BATCH = 50;
   const SNAP_PX_THRESHOLD = 8;
   const ALLOWED_EXTENSIONS = ['.mp4', '.mov', '.mkv', '.wav', '.mp3', '.m4a'];
-  const AUDIO_TRACK_KEYS = ['track2', 'track3', 'track4'];
-  const ALL_TRACK_KEYS = ['track1', 'track2', 'track3', 'track4'];
+  const MANUAL_AUDIO_TRACK_KEYS = ['track2', 'track3', 'track4'];
+  const AUDIO_TRACK_KEYS = ['track0', 'track2', 'track3', 'track4'];
+  const ALL_TRACK_KEYS = ['track1', 'track0', 'track2', 'track3', 'track4'];
   const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
   const THREE_CIRCLES_SVG =
     '<svg class="project-svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">' +
@@ -31,14 +32,14 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.2.0',
+      version: '1.2.1',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
       hwSupport: { h264_videotoolbox: false, hevc_videotoolbox: false },
       downloadsDir: '',
     },
-    appVersion: '1.2.0',
+    appVersion: '1.2.1',
     changelog: [],
     updateInfo: null,
     updateCheckTimer: null,
@@ -67,7 +68,9 @@
     videoNodesReady: false,
     videoGainA: null,
     videoGainB: null,
-    audioNodePool: new Map(), // clipId -> { clipId, sourceId, audioEl, sourceNode, gainNode }
+    audioNodePool: new Map(), // clipId -> { clipId, sourceId, audioEl, sourceNode, splitter, merger, normalGain, swapGain, gainNode }
+    reversedAudioBuffers: new Map(), // sourceId -> { status, buffer }
+    reversedActiveSources: new Map(), // clipId -> { node, startedAtAudio, startOffsetSec, playbackRate }
 
     // Dual video playback state
     activeVideoSlot: 'A',
@@ -108,6 +111,9 @@
     pendingAudioExtract: null, // { projectId, sourceId, videoName, targetName, trackKey, dropFrame }
     exportHistoryItems: [],
     activeAudioExtractions: new Map(),
+    audioExtractionPromises: new Map(),
+    a0MenuOpen: false,
+    videoContextClipId: null,
     pngResults: [],
     pngConverting: false,
   };
@@ -206,6 +212,9 @@
     audioInspectorGroup: document.getElementById('audioInspectorGroup'),
     volumeRange: document.getElementById('volumeRange'),
     volumeLabel: document.getElementById('volumeLabel'),
+    clipMuteToggleBtn: document.getElementById('clipMuteToggleBtn'),
+    clipMuteIcon: document.getElementById('clipMuteIcon'),
+    clipMuteLabel: document.getElementById('clipMuteLabel'),
     fadeInInput: document.getElementById('fadeInInput'),
     fadeOutInput: document.getElementById('fadeOutInput'),
     deleteClipBtn: document.getElementById('deleteClipBtn'),
@@ -217,10 +226,12 @@
     timelineInner: document.getElementById('timelineInner'),
     timelineRuler: document.getElementById('timelineRuler'),
     track1Lane: document.getElementById('track1Lane'),
+    track0Lane: document.getElementById('track0Lane'),
     track2Lane: document.getElementById('track2Lane'),
     track3Lane: document.getElementById('track3Lane'),
     track4Lane: document.getElementById('track4Lane'),
     trackBtnV1: document.getElementById('trackBtnV1'),
+    trackBtnA0: document.getElementById('trackBtnA0'),
     trackBtnA1: document.getElementById('trackBtnA1'),
     trackBtnA2: document.getElementById('trackBtnA2'),
     trackBtnA3: document.getElementById('trackBtnA3'),
@@ -350,9 +361,20 @@
     closeDeleteVideoAudioBtn: document.getElementById('closeDeleteVideoAudioBtn'),
     deleteVideoAudioMessage: document.getElementById('deleteVideoAudioMessage'),
     deleteVideoAudioList: document.getElementById('deleteVideoAudioList'),
+    deleteVideoKeepBlockedWarn: document.getElementById('deleteVideoKeepBlockedWarn'),
+    deleteVideoKeepBlockedText: document.getElementById('deleteVideoKeepBlockedText'),
     cancelDeleteVideoAudioBtn: document.getElementById('cancelDeleteVideoAudioBtn'),
     deleteVideoOnlyBtn: document.getElementById('deleteVideoOnlyBtn'),
     deleteVideoWithAudioBtn: document.getElementById('deleteVideoWithAudioBtn'),
+
+    a0MenuPopover: document.getElementById('a0MenuPopover'),
+    a0MenuMuteBtn: document.getElementById('a0MenuMuteBtn'),
+    a0MenuMuteLabel: document.getElementById('a0MenuMuteLabel'),
+    a0MenuRecreateBtn: document.getElementById('a0MenuRecreateBtn'),
+    videoClipContextMenu: document.getElementById('videoClipContextMenu'),
+    ctxAddLinkA0Btn: document.getElementById('ctxAddLinkA0Btn'),
+    ctxToggleA0MuteBtn: document.getElementById('ctxToggleA0MuteBtn'),
+    ctxToggleA0MuteLabel: document.getElementById('ctxToggleA0MuteLabel'),
 
     extractAudioModal: document.getElementById('extractAudioModal'),
     closeExtractAudioBtn: document.getElementById('closeExtractAudioBtn'),
@@ -479,7 +501,7 @@
   function normalizeProjectModel(project) {
     if (!project || typeof project !== 'object') return project;
     if (!project.tracks || typeof project.tracks !== 'object') {
-      project.tracks = { track1: [], track2: [], track3: [], track4: [] };
+      project.tracks = { track1: [], track0: [], track2: [], track3: [], track4: [] };
     }
     project.tracks.track1 = Array.isArray(project.tracks.track1)
       ? project.tracks.track1.map((c) => ({
@@ -494,11 +516,24 @@
           blue: clampColorGrade(c.blue),
         }))
       : [];
-    for (const tk of AUDIO_TRACK_KEYS) {
+    project.tracks.track0 = Array.isArray(project.tracks.track0)
+      ? project.tracks.track0.map((c) => {
+          const sp = Number(c && c.speed);
+          return {
+            ...c,
+            speed: Number.isFinite(sp) && sp > 0 ? sp : 1,
+            reversed: Boolean(c && c.reversed),
+            mirrored: Boolean(c && c.mirrored),
+            muted: Boolean(c && c.muted),
+          };
+        })
+      : [];
+    for (const tk of MANUAL_AUDIO_TRACK_KEYS) {
       project.tracks[tk] = Array.isArray(project.tracks[tk]) ? project.tracks[tk] : [];
     }
     const rawMuted = project.trackMuted && typeof project.trackMuted === 'object' ? project.trackMuted : {};
     project.trackMuted = {
+      track0: Boolean(rawMuted.track0),
       track2: Boolean(rawMuted.track2),
       track3: Boolean(rawMuted.track3),
       track4: Boolean(rawMuted.track4),
@@ -534,8 +569,8 @@
 
   function getClipDurationFrames(clip, trackKey) {
     const span = Math.max(1, (clip.outFrame || 0) - (clip.inFrame || 0));
-    if (trackKey === 'track1') {
-      const speed = Number(clip.speed) > 0 ? Number(clip.speed) : 1;
+    const speed = Number(clip.speed) > 0 ? Number(clip.speed) : 1;
+    if (trackKey === 'track1' || Math.abs(speed - 1) > 1e-4) {
       return Math.max(1, Math.floor(span / speed));
     }
     return span;
@@ -698,6 +733,42 @@
     return maxF;
   }
 
+  function getLinkedA0Clip(videoClipId) {
+    if (!state.project || !videoClipId) return null;
+    const t0 = state.project.tracks?.track0 || [];
+    return t0.find((c) => c && c.linkedVideoClipId === videoClipId) || null;
+  }
+
+  function hasLinkedA0Clip(videoClipId) {
+    return Boolean(getLinkedA0Clip(videoClipId));
+  }
+
+  function syncLinkedA0ClipsToTrack1() {
+    if (!state.project) return;
+    const t1 = state.project.tracks?.track1 || [];
+    const t0 = state.project.tracks?.track0 || [];
+    const vMap = new Map(t1.map((v) => [v.id, v]));
+
+    state.project.tracks.track0 = t0.filter((aClip) => {
+      if (!aClip || typeof aClip.linkedVideoClipId !== 'string') return false;
+      const vClip = vMap.get(aClip.linkedVideoClipId);
+      if (!vClip) return false;
+
+      const aSrc = getSourceById(aClip.sourceId);
+      const maxAFrames = Math.max(1, Number(aSrc?.totalFrames) || Number(vClip.outFrame) || 24);
+      const vIn = Math.max(0, Math.min(maxAFrames - 1, Math.round(vClip.inFrame || 0)));
+      const vOut = Math.max(vIn + 1, Math.min(maxAFrames, Math.round(vClip.outFrame || vIn + 1)));
+
+      aClip.timelineStartFrame = Math.max(0, Math.round(vClip.timelineStartFrame || 0));
+      aClip.inFrame = vIn;
+      aClip.outFrame = vOut;
+      aClip.speed = Number(vClip.speed) > 0 ? Number(vClip.speed) : 1;
+      aClip.reversed = Boolean(vClip.reversed);
+      aClip.mirrored = Boolean(vClip.mirrored);
+      return true;
+    });
+  }
+
   function repackTrack1() {
     if (!state.project) return;
     const t1 = state.project.tracks.track1;
@@ -710,11 +781,12 @@
         if (t) cursor += getTransitionNetDelta(t.type);
       }
     }
+    syncLinkedA0ClipsToTrack1();
   }
 
   function shiftAudioFromSegmentStart(segmentStartFrame, deltaFrames) {
     if (!state.project || deltaFrames === 0) return;
-    for (const tk of AUDIO_TRACK_KEYS) {
+    for (const tk of MANUAL_AUDIO_TRACK_KEYS) {
       for (const clip of state.project.tracks[tk] || []) {
         const curStart = clip.timelineStartFrame || 0;
         if (curStart >= segmentStartFrame) {
@@ -724,12 +796,13 @@
     }
   }
 
-  function applyAudioCutRipple(cutStartFrame, cutEndFrame) {
+  function applyAudioCutRipple(cutStartFrame, cutEndFrame, excludeClipIds = null) {
     if (!state.project || cutEndFrame <= cutStartFrame) return;
     const removedFrames = cutEndFrame - cutStartFrame;
     const safeSnap = Math.max(0, Math.round(cutStartFrame));
-    for (const tk of AUDIO_TRACK_KEYS) {
+    for (const tk of MANUAL_AUDIO_TRACK_KEYS) {
       for (const clip of state.project.tracks[tk] || []) {
+        if (excludeClipIds && excludeClipIds.has(clip.id)) continue;
         const curStart = clip.timelineStartFrame || 0;
         if (curStart < cutStartFrame) continue;
         if (curStart >= cutEndFrame) {
@@ -1087,7 +1160,7 @@
     return JSON.stringify({
       tracks: state.project.tracks,
       transitions: state.project.transitions || [],
-      trackMuted: state.project.trackMuted || { track2: false, track3: false, track4: false },
+      trackMuted: state.project.trackMuted || { track0: false, track2: false, track3: false, track4: false },
       snapEnabled: state.project.snapEnabled,
       rippleSyncAudio: state.project.rippleSyncAudio,
     });
@@ -1107,7 +1180,7 @@
     const snap = JSON.parse(snapJson);
     state.project.tracks = snap.tracks;
     state.project.transitions = Array.isArray(snap.transitions) ? snap.transitions : [];
-    state.project.trackMuted = snap.trackMuted || { track2: false, track3: false, track4: false };
+    state.project.trackMuted = snap.trackMuted || { track0: false, track2: false, track3: false, track4: false };
     state.project.snapEnabled = snap.snapEnabled;
     state.project.rippleSyncAudio = snap.rippleSyncAudio;
     normalizeProjectModel(state.project);
@@ -1177,7 +1250,7 @@
         rippleSyncAudio: state.project.rippleSyncAudio,
         sources: state.project.sources,
         tracks: state.project.tracks,
-        trackMuted: state.project.trackMuted || { track2: false, track3: false, track4: false },
+        trackMuted: state.project.trackMuted || { track0: false, track2: false, track3: false, track4: false },
         transitions: state.project.transitions || [],
       }),
     });
@@ -1203,7 +1276,7 @@
             rippleSyncAudio: state.project.rippleSyncAudio,
             sources: state.project.sources,
             tracks: state.project.tracks,
-            trackMuted: state.project.trackMuted || { track2: false, track3: false, track4: false },
+            trackMuted: state.project.trackMuted || { track0: false, track2: false, track3: false, track4: false },
             transitions: state.project.transitions || [],
           }),
         });
@@ -2361,6 +2434,7 @@
   // -------------------------------------------------------------------------
   function getTrackShortBadge(trackKey) {
     if (trackKey === 'track1') return 'V1';
+    if (trackKey === 'track0') return 'A0';
     if (trackKey === 'track2') return 'A1';
     if (trackKey === 'track3') return 'A2';
     if (trackKey === 'track4') return 'A3';
@@ -2369,6 +2443,7 @@
 
   function getTrackDisplayLabel(trackKey) {
     if (trackKey === 'track1') return 'Video Track';
+    if (trackKey === 'track0') return 'Audio A0';
     if (trackKey === 'track2') return 'Audio 1';
     if (trackKey === 'track3') return 'Audio 2';
     if (trackKey === 'track4') return 'Audio 3';
@@ -2475,8 +2550,174 @@
     }
   }
 
+  async function ensureProjectM4aSource(videoSrc, { silent = false } = {}) {
+    if (!state.project || !videoSrc || videoSrc.missing || !videoSrc.hasAudio) return null;
+    if (videoSrc.mediaType === 'audio') return videoSrc;
+
+    const projectId = state.project.id;
+    const targetName = getExtractedM4aName(videoSrc.name);
+    const existing = (state.project.sources || []).find(
+      (s) => !s.missing && String(s.name || '').toLowerCase() === targetName.toLowerCase()
+    );
+    if (existing) return existing;
+
+    const exKey = `${projectId}::${targetName.toLowerCase()}`;
+    if (state.audioExtractionPromises.has(exKey)) {
+      return state.audioExtractionPromises.get(exKey);
+    }
+
+    const workPromise = (async () => {
+      state.activeAudioExtractions.set(exKey, true);
+      renderSourcesList();
+      if (!silent) {
+        showToast(`Extracting "${targetName}" for A0 in background...`, 'info');
+      }
+      try {
+        const startRes = await apiJson(`/api/projects/${projectId}/sources/${videoSrc.id}/extract-audio`, {
+          method: 'POST',
+        });
+        let readySource = null;
+        if (startRes?.status === 'completed' && startRes.source) {
+          readySource = startRes.source;
+        } else {
+          const job = startRes?.job;
+          if (!job || !job.id) {
+            throw new Error('Unexpected response from audio extractor');
+          }
+          const deadline = Date.now() + 300000;
+          while (Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 400));
+            const poll = await apiJson(`/api/projects/${projectId}/extract-audio/${job.id}`);
+            const j = poll?.job;
+            if (!j) throw new Error('Audio extraction job disappeared');
+            if (j.status === 'completed' && j.source) {
+              readySource = j.source;
+              break;
+            }
+            if (j.status === 'failed') {
+              throw new Error(j.error || 'Background audio extraction failed');
+            }
+          }
+          if (!readySource) throw new Error('Timed out waiting for background audio extraction');
+        }
+
+        if (state.project && state.project.id === projectId) {
+          if (!Array.isArray(state.project.sources)) state.project.sources = [];
+          const idx = state.project.sources.findIndex((s) => s.id === readySource.id);
+          if (idx === -1) state.project.sources.push(readySource);
+          else state.project.sources[idx] = readySource;
+          await preloadMissingPeaks();
+          renderSourcesList();
+        }
+        return readySource;
+      } finally {
+        state.activeAudioExtractions.delete(exKey);
+        state.audioExtractionPromises.delete(exKey);
+        renderSourcesList();
+      }
+    })();
+
+    state.audioExtractionPromises.set(exKey, workPromise);
+    return workPromise;
+  }
+
+  async function ensureAndLinkA0ForVideoClip(videoClip, { silent = false, forceReplace = false, withUndo = false } = {}) {
+    if (!state.project || !videoClip || !videoClip.id) return null;
+    const projectId = state.project.id;
+    const curVClip = (state.project.tracks?.track1 || []).find((c) => c.id === videoClip.id);
+    if (!curVClip) return null;
+    const vidSrc = getSourceById(curVClip.sourceId);
+    if (!vidSrc || vidSrc.missing || !vidSrc.hasAudio) return null;
+
+    const existingA0 = getLinkedA0Clip(curVClip.id);
+    const existingSrc = existingA0 ? getSourceById(existingA0.sourceId) : null;
+    if (existingA0 && existingSrc && !existingSrc.missing && !forceReplace) {
+      syncLinkedA0ClipsToTrack1();
+      renderTimelineAndInspector();
+      syncAudioPool();
+      syncPreviewAtCurrentFrame();
+      scheduleAutoSave();
+      return existingA0;
+    }
+
+    try {
+      const m4aSrc = await ensureProjectM4aSource(vidSrc, { silent });
+      if (!m4aSrc || !state.project || state.project.id !== projectId) return null;
+      const freshVClip = (state.project.tracks?.track1 || []).find((c) => c.id === curVClip.id);
+      if (!freshVClip) return null;
+
+      if (withUndo) pushUndoState();
+      if (!Array.isArray(state.project.tracks.track0)) state.project.tracks.track0 = [];
+      let linked = getLinkedA0Clip(freshVClip.id);
+      if (linked) {
+        linked.sourceId = m4aSrc.id;
+      } else {
+        linked = {
+          id: makeClipId(),
+          sourceId: m4aSrc.id,
+          linkedVideoClipId: freshVClip.id,
+          inFrame: 0,
+          outFrame: Math.max(1, freshVClip.outFrame || m4aSrc.totalFrames || 24),
+          speed: Number(freshVClip.speed) > 0 ? Number(freshVClip.speed) : 1,
+          reversed: Boolean(freshVClip.reversed),
+          mirrored: Boolean(freshVClip.mirrored),
+          muted: false,
+          timelineStartFrame: Math.max(0, Math.round(freshVClip.timelineStartFrame || 0)),
+          volume: freshVClip.volume !== undefined ? freshVClip.volume : 1.0,
+          fadeInSec: Number(freshVClip.fadeInSec || 0),
+          fadeOutSec: Number(freshVClip.fadeOutSec || 0),
+        };
+        state.project.tracks.track0.push(linked);
+      }
+
+      syncLinkedA0ClipsToTrack1();
+      renderTimelineAndInspector();
+      syncAudioPool();
+      syncPreviewAtCurrentFrame();
+      scheduleAutoSave();
+      if (!silent) {
+        showToast(`Linked "${m4aSrc.name}" on A0`, 'success');
+      }
+      return linked;
+    } catch (err) {
+      if (!silent) {
+        showToast(`Failed to extract A0 audio: ${err.message}`, 'error');
+      }
+      return null;
+    }
+  }
+
+  async function recreateAndRelinkAllA0Audio() {
+    if (!state.project) return;
+    const t1 = [...(state.project.tracks?.track1 || [])];
+    const audioBearing = t1.filter((c) => {
+      const s = getSourceById(c.sourceId);
+      return s && !s.missing && s.hasAudio;
+    });
+    if (audioBearing.length === 0) {
+      syncLinkedA0ClipsToTrack1();
+      renderTimelineAndInspector();
+      syncAudioPool();
+      scheduleAutoSave();
+      showToast('No video clips with audio streams found on Video Track.', 'info');
+      return;
+    }
+    pushUndoState();
+    syncLinkedA0ClipsToTrack1();
+    let linkedCount = 0;
+    for (const vClip of audioBearing) {
+      const res = await ensureAndLinkA0ForVideoClip(vClip, { silent: true, forceReplace: true, withUndo: false });
+      if (res) linkedCount += 1;
+    }
+    showToast(`Re-created & linked A0 audio for ${linkedCount} video clip(s).`, 'success');
+  }
+
   function addSourceToTrack(sourceId, trackKey, dropFrame = 0) {
     if (!state.project) return;
+    if (trackKey === 'track0') {
+      showToast('A0 is automatically managed from Video Track. Drop audio onto A1–A3 instead.', 'warn');
+      return;
+    }
     const src = getSourceById(sourceId);
     if (!src) return;
     if (src.missing) {
@@ -2488,7 +2729,7 @@
       showToast('Video Track accepts video clips only. Drop audio onto Audio 1–3.', 'warn');
       return;
     }
-    if (AUDIO_TRACK_KEYS.includes(trackKey) && !src.hasAudio) {
+    if (MANUAL_AUDIO_TRACK_KEYS.includes(trackKey) && !src.hasAudio) {
       showToast('Selected source has no audio stream.', 'warn');
       return;
     }
@@ -2546,6 +2787,10 @@
     syncAudioPool();
     syncPreviewAtCurrentFrame();
     scheduleAutoSave();
+
+    if (trackKey === 'track1' && src.hasAudio) {
+      ensureAndLinkA0ForVideoClip(newClip);
+    }
   }
 
   function findTrack1ClipAtClientX(clientX, targetEl) {
@@ -2700,6 +2945,10 @@
     syncAudioPool();
     syncPreviewAtCurrentFrame();
     scheduleAutoSave();
+
+    if (newSrc.hasAudio) {
+      ensureAndLinkA0ForVideoClip(newClip);
+    }
   }
 
   function replaceTrack1ClipWithSource(targetClipId, sourceId) {
@@ -2724,9 +2973,12 @@
     closeDropActionModal();
     pushUndoState();
 
-    // Remove transitions bound to the old clip and replace with full untrimmed clip
+    // Remove transitions and linked A0 audio bound to the old clip and replace with full untrimmed clip
     state.project.transitions = (state.project.transitions || []).filter(
       (t) => t.fromClipId !== oldClip.id && t.toClipId !== oldClip.id
+    );
+    state.project.tracks.track0 = (state.project.tracks.track0 || []).filter(
+      (c) => c.linkedVideoClipId !== oldClip.id
     );
 
     const newClip = makeFreshTrack1Clip(newSrc, oldStart);
@@ -2819,6 +3071,10 @@
     const lenNote = newDur !== oldDur ? ` (${oldDur}f → ${newDur}f)` : '';
     const transNote = transAlerts.length > 0 ? ` • ${transAlerts.join(', ')}` : '';
     showToast(`Replaced with "${newSrc.name}"${lenNote}${transNote}`, transAlerts.length > 0 ? 'warn' : 'success');
+
+    if (newSrc.hasAudio) {
+      ensureAndLinkA0ForVideoClip(newClip);
+    }
   }
 
   function getSelectedClipObj() {
@@ -2845,26 +3101,62 @@
     return spans;
   }
 
-  function getAudioClipsAttachedToVideoClip(videoClipId) {
+  function findFreeManualAudioTrackForRange(startFrame, endFrame) {
+    if (!state.project) return null;
+    const s0 = Math.max(0, Math.round(startFrame || 0));
+    const e0 = Math.max(s0 + 1, Math.round(endFrame || s0 + 1));
+    for (const tk of MANUAL_AUDIO_TRACK_KEYS) {
+      const list = state.project.tracks?.[tk] || [];
+      const overlaps = list.some((c) => {
+        const cs = Math.max(0, Math.round(c.timelineStartFrame || 0));
+        const ce = cs + getClipDurationFrames(c, tk);
+        return cs < e0 && ce > s0;
+      });
+      if (!overlaps) return tk;
+    }
+    return null;
+  }
+
+  function getAudioClipsAttachedToVideoClip(videoClipId, { includeManual = true, includeLinkedA0 = true } = {}) {
     if (!state.project) return [];
     const span = getTrack1ClipSpans().find((s) => s.clip.id === videoClipId);
     if (!span) return [];
     const attached = [];
-    for (const tk of AUDIO_TRACK_KEYS) {
-      const clips = state.project.tracks?.[tk] || [];
-      for (const clip of clips) {
-        const aStart = clip.timelineStartFrame || 0;
-        if (aStart >= span.startFrame && aStart < span.endFrame) {
-          const src = getSourceById(clip.sourceId);
-          attached.push({
-            trackKey: tk,
-            trackBadge: getTrackShortBadge(tk),
-            trackLabel: getTrackDisplayLabel(tk),
-            clip,
-            sourceName: src ? src.name : 'Audio Clip',
-            startFrame: aStart,
-            offsetFrames: aStart - span.startFrame,
-          });
+    if (includeLinkedA0) {
+      const linkedA0 = getLinkedA0Clip(videoClipId);
+      if (linkedA0) {
+        const aSrc = getSourceById(linkedA0.sourceId);
+        const aStart = linkedA0.timelineStartFrame || 0;
+        attached.push({
+          trackKey: 'track0',
+          trackBadge: getTrackShortBadge('track0'),
+          trackLabel: getTrackDisplayLabel('track0'),
+          clip: linkedA0,
+          sourceName: aSrc ? aSrc.name : 'Auto A0 Audio',
+          startFrame: aStart,
+          offsetFrames: aStart - span.startFrame,
+          isLinkedA0: true,
+        });
+      }
+    }
+    if (includeManual) {
+      for (const tk of MANUAL_AUDIO_TRACK_KEYS) {
+        const clips = state.project.tracks?.[tk] || [];
+        for (const clip of clips) {
+          const aStart = clip.timelineStartFrame || 0;
+          if (aStart >= span.startFrame && aStart < span.endFrame) {
+            const src = getSourceById(clip.sourceId);
+            attached.push({
+              trackKey: tk,
+              trackBadge: getTrackShortBadge(tk),
+              trackLabel: getTrackDisplayLabel(tk),
+              clip,
+              sourceName: src ? src.name : 'Audio Clip',
+              startFrame: aStart,
+              offsetFrames: aStart - span.startFrame,
+              isLinkedA0: false,
+            });
+          }
         }
       }
     }
@@ -2882,17 +3174,34 @@
   function openDeleteVideoAudioModal(videoClip, attached) {
     if (!el.deleteVideoAudioModal) return;
     const vidSrc = getSourceById(videoClip.sourceId);
+    const linkedItem = attached.find((a) => a.isLinkedA0);
+    let freeKeepTrack = null;
+    let keepBlocked = false;
+    if (linkedItem) {
+      const a0Start = linkedItem.clip.timelineStartFrame || 0;
+      const a0End = a0Start + getClipDurationFrames(linkedItem.clip, 'track0');
+      freeKeepTrack = findFreeManualAudioTrackForRange(a0Start, a0End);
+      keepBlocked = !freeKeepTrack;
+    }
+
     if (el.deleteVideoAudioMessage) {
       el.deleteVideoAudioMessage.innerHTML =
-        `Video clip <strong>${escapeHtml(vidSrc ? vidSrc.name : 'Video Clip')}</strong> has ${attached.length} attached audio clip(s) starting within it. ` +
-        `Do you want to remove the audio tracks from the timeline?`;
+        `Video clip <strong>${escapeHtml(vidSrc ? vidSrc.name : 'Video Clip')}</strong> has ${attached.length} connected audio clip(s). ` +
+        `Delete connected audio or keep it?`;
     }
     if (el.deleteVideoAudioList) {
       el.deleteVideoAudioList.innerHTML = '';
       for (const item of attached) {
         const row = document.createElement('div');
         row.className = 'attached-audio-row';
-        const pillCls = item.trackKey === 'track2' ? 'a1' : item.trackKey === 'track3' ? 'a2' : 'a3';
+        const pillCls =
+          item.trackKey === 'track0'
+            ? 'a0'
+            : item.trackKey === 'track2'
+              ? 'a1'
+              : item.trackKey === 'track3'
+                ? 'a2'
+                : 'a3';
         row.innerHTML = `
           <div class="attached-audio-left">
             <span class="track-pill ${pillCls}">${escapeHtml(item.trackBadge)}</span>
@@ -2903,7 +3212,24 @@
         el.deleteVideoAudioList.appendChild(row);
       }
     }
-    state.pendingVideoDelete = { clipId: videoClip.id, attached };
+
+    if (el.deleteVideoKeepBlockedWarn) {
+      el.deleteVideoKeepBlockedWarn.classList.toggle('hidden', !keepBlocked);
+    }
+    if (el.deleteVideoKeepBlockedText && keepBlocked) {
+      el.deleteVideoKeepBlockedText.textContent =
+        'All manual audio lines (A1–A3) are occupied in this time range, so A0 audio cannot be kept here. Free a line first or delete video & audio together.';
+    }
+    if (el.deleteVideoOnlyBtn) {
+      el.deleteVideoOnlyBtn.disabled = keepBlocked;
+      el.deleteVideoOnlyBtn.textContent = keepBlocked
+        ? 'Keep Audio (No Free Line)'
+        : linkedItem
+          ? `Keep Audio (Move A0 → ${getTrackShortBadge(freeKeepTrack)})`
+          : 'Delete Video Only (Keep Audio)';
+    }
+
+    state.pendingVideoDelete = { clipId: videoClip.id, attached, freeKeepTrack, keepBlocked };
     el.deleteVideoAudioModal.classList.remove('hidden');
   }
 
@@ -2914,10 +3240,23 @@
     if (idx === -1) return;
 
     const targetClip = list[idx];
+    const linkedA0 = getLinkedA0Clip(clipId);
     const attached = removeAttachedAudio ? getAudioClipsAttachedToVideoClip(clipId) : [];
+
+    let freeKeepTrack = null;
+    if (!removeAttachedAudio && linkedA0) {
+      const a0Start = linkedA0.timelineStartFrame || 0;
+      const a0End = a0Start + getClipDurationFrames(linkedA0, 'track0');
+      freeKeepTrack = findFreeManualAudioTrackForRange(a0Start, a0End);
+      if (!freeKeepTrack) {
+        showToast('No free audio line (A1–A3) available to keep connected A0 audio.', 'warn');
+        return;
+      }
+    }
 
     closeDeleteVideoAudioModal();
     closeTransitionPopover();
+    closeVideoClipContextMenu();
     pushUndoState();
 
     const oldRightBoundary =
@@ -2930,18 +3269,27 @@
       (t) => t.fromClipId !== targetClip.id && t.toClipId !== targetClip.id
     );
 
+    const preserveMovedIds = new Set();
     if (removeAttachedAudio && attached.length > 0) {
       const removeIds = new Set(attached.map((a) => a.clip.id));
       for (const tk of AUDIO_TRACK_KEYS) {
         state.project.tracks[tk] = (state.project.tracks[tk] || []).filter((c) => !removeIds.has(c.id));
       }
+    } else if (!removeAttachedAudio && linkedA0 && freeKeepTrack) {
+      state.project.tracks.track0 = (state.project.tracks.track0 || []).filter((c) => c.id !== linkedA0.id);
+      delete linkedA0.linkedVideoClipId;
+      if (!Array.isArray(state.project.tracks[freeKeepTrack])) {
+        state.project.tracks[freeKeepTrack] = [];
+      }
+      state.project.tracks[freeKeepTrack].push(linkedA0);
+      preserveMovedIds.add(linkedA0.id);
     }
 
     repackTrack1();
     const newRightBoundary =
       idx < list.length ? (list[idx].timelineStartFrame || 0) : getTotalTrack1Frames();
     if (oldRightBoundary > newRightBoundary) {
-      applyAudioCutRipple(newRightBoundary, oldRightBoundary);
+      applyAudioCutRipple(newRightBoundary, oldRightBoundary, preserveMovedIds);
     }
 
     state.selectedClip = null;
@@ -2949,11 +3297,19 @@
     syncAudioPool();
     syncPreviewAtCurrentFrame();
     scheduleAutoSave();
+
+    if (!removeAttachedAudio && linkedA0 && freeKeepTrack) {
+      showToast(`Deleted video clip and moved A0 audio to ${getTrackShortBadge(freeKeepTrack)}.`, 'info');
+    }
   }
 
   function deleteSelectedClip() {
     const sel = getSelectedClipObj();
     if (!sel) return;
+    if (sel.trackKey === 'track0') {
+      showToast('A0 clips cannot be deleted directly. Delete the linked video clip or mute A0 instead.', 'warn');
+      return;
+    }
     if (sel.trackKey === 'track1') {
       const attached = getAudioClipsAttachedToVideoClip(sel.clip.id);
       if (attached.length > 0) {
@@ -2984,6 +3340,10 @@
 
     let target = getSelectedClipObj();
     if (target) {
+      if (target.trackKey === 'track0') {
+        showToast('Trim or split the Video Track clip to adjust its linked A0 audio.', 'warn');
+        return null;
+      }
       const start = target.clip.timelineStartFrame || 0;
       const end = start + getClipDurationFrames(target.clip, target.trackKey);
       if (frame >= start && frame <= end) {
@@ -2994,7 +3354,7 @@
       }
     }
 
-    for (const tk of ALL_TRACK_KEYS) {
+    for (const tk of ['track1', ...MANUAL_AUDIO_TRACK_KEYS]) {
       for (const c of state.project.tracks[tk] || []) {
         const start = c.timelineStartFrame || 0;
         const end = start + getClipDurationFrames(c, tk);
@@ -3011,7 +3371,7 @@
 
   function computeSplitSegments(target, frame) {
     const { trackKey, clip, start } = target;
-    const speed = trackKey === 'track1' ? (Number(clip.speed) > 0 ? Number(clip.speed) : 1) : 1;
+    const speed = Number(clip.speed) > 0 ? Number(clip.speed) : 1;
     const offsetTimelineFrames = frame - start;
 
     let splitSourceFrame = clip.reversed
@@ -3115,6 +3475,18 @@
         if (t.fromClipId === target.clip.id) {
           t.fromClipId = segs.rightSeg.id;
         }
+      }
+      // Also split any linked A0 clip so both video segments keep linked A0 audio
+      const linkedA0 = getLinkedA0Clip(target.clip.id);
+      if (linkedA0) {
+        const rightA0 = {
+          ...linkedA0,
+          id: makeClipId(),
+          linkedVideoClipId: segs.rightSeg.id,
+          fadeInSec: 0,
+        };
+        linkedA0.fadeOutSec = 0;
+        state.project.tracks.track0.push(rightA0);
       }
       repackTrack1();
       const totalAfter = getTotalTrack1Frames();
@@ -3355,6 +3727,7 @@
     if (!state.project) return;
     const lanes = [
       { key: 'track1', el: el.track1Lane, cls: 'v1', hint: 'Drop Video Clips Here (Sequential Magnetic Track)' },
+      { key: 'track0', el: el.track0Lane, cls: 'a0', hint: 'Auto Video Audio (A0 — linked automatically from Video Track)' },
       { key: 'track2', el: el.track2Lane, cls: 'a1', hint: 'Drop Audio 1 Clips Here' },
       { key: 'track3', el: el.track3Lane, cls: 'a2', hint: 'Drop Audio 2 Clips Here' },
       { key: 'track4', el: el.track4Lane, cls: 'a3', hint: 'Drop Audio 3 Clips Here' },
@@ -3377,7 +3750,7 @@
         const leftPx = (clip.timelineStartFrame || 0) * state.pxPerFrame;
 
         const clipEl = document.createElement('div');
-        clipEl.className = `tl-clip ${lane.cls} ${
+        clipEl.className = `tl-clip ${lane.cls} ${clip.muted ? 'clip-muted' : ''} ${
           state.selectedClip?.trackKey === lane.key && state.selectedClip?.clipId === clip.id ? 'selected' : ''
         }`;
         clipEl.dataset.clipId = clip.id;
@@ -3413,13 +3786,15 @@
           const fadeInFrac = Math.min(1, Math.max(0, (clip.fadeInSec || 0) / Math.max(0.01, durSec)));
           const fadeOutFrac = Math.min(1 - fadeInFrac, Math.max(0, (clip.fadeOutSec || 0) / Math.max(0.01, durSec)));
           const color =
-            lane.key === 'track2'
-              ? '#81C995'
-              : lane.key === 'track3'
-                ? '#FDD663'
-                : lane.key === 'track4'
-                  ? '#C58AF9'
-                  : '#8AB4F8';
+            lane.key === 'track0'
+              ? '#4DD0E1'
+              : lane.key === 'track2'
+                ? '#81C995'
+                : lane.key === 'track3'
+                  ? '#FDD663'
+                  : lane.key === 'track4'
+                    ? '#C58AF9'
+                    : '#8AB4F8';
           drawWaveformOnCanvas(waveCanvas, slicePeaks, color, fadeInFrac, fadeOutFrac);
         }
 
@@ -3450,6 +3825,31 @@
             mir.textContent = 'MIR';
             pills.appendChild(mir);
           }
+        } else if (AUDIO_TRACK_KEYS.includes(lane.key)) {
+          if (Math.abs((clip.speed || 1) - 1) > 0.001) {
+            const sp = document.createElement('span');
+            sp.className = 'tl-badge';
+            sp.textContent = `${Number(clip.speed).toFixed(2).replace(/\.?0+$/, '')}x`;
+            pills.appendChild(sp);
+          }
+          if (clip.reversed) {
+            const rev = document.createElement('span');
+            rev.className = 'tl-badge';
+            rev.textContent = 'REV';
+            pills.appendChild(rev);
+          }
+          if (clip.mirrored) {
+            const mir = document.createElement('span');
+            mir.className = 'tl-badge mirror-badge';
+            mir.textContent = 'L↔R';
+            pills.appendChild(mir);
+          }
+          if (clip.muted) {
+            const mutedBadge = document.createElement('span');
+            mutedBadge.className = 'tl-badge';
+            mutedBadge.textContent = 'MUTED';
+            pills.appendChild(mutedBadge);
+          }
         }
         header.append(title, pills);
 
@@ -3457,12 +3857,17 @@
         footer.className = 'tl-clip-footer';
         footer.textContent = `${durFrames}f (${formatDurationShort(durFrames / FPS)})`;
 
-        const leftTrim = document.createElement('div');
-        leftTrim.className = 'trim-handle left';
-        const rightTrim = document.createElement('div');
-        rightTrim.className = 'trim-handle right';
-
-        clipEl.append(header, footer, leftTrim, rightTrim);
+        let leftTrim = null;
+        let rightTrim = null;
+        if (lane.key === 'track0') {
+          clipEl.append(header, footer);
+        } else {
+          leftTrim = document.createElement('div');
+          leftTrim.className = 'trim-handle left';
+          rightTrim = document.createElement('div');
+          rightTrim.className = 'trim-handle right';
+          clipEl.append(header, footer, leftTrim, rightTrim);
+        }
 
         // Select & Move Clip
         clipEl.addEventListener('mousedown', (e) => {
@@ -3472,23 +3877,41 @@
           renderInspector();
           Array.from(document.querySelectorAll('.tl-clip.selected')).forEach((n) => n.classList.remove('selected'));
           clipEl.classList.add('selected');
-          startClipDrag(e, lane.key, clip, clipEl);
+          if (e.button === 0 && lane.key !== 'track0') {
+            startClipDrag(e, lane.key, clip, clipEl);
+          }
         });
 
-        // Trim Left / Right Edge (1-frame precision)
-        leftTrim.addEventListener('mousedown', (e) => {
-          e.stopPropagation();
-          state.selectedClip = { trackKey: lane.key, clipId: clip.id };
-          renderInspector();
-          startClipTrim(e, lane.key, clip, 'left');
-        });
+        if (lane.key === 'track1') {
+          clipEl.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            state.selectedClip = { trackKey: 'track1', clipId: clip.id };
+            renderInspector();
+            Array.from(document.querySelectorAll('.tl-clip.selected')).forEach((n) => n.classList.remove('selected'));
+            clipEl.classList.add('selected');
+            openVideoClipContextMenu(e, clip);
+          });
+        }
 
-        rightTrim.addEventListener('mousedown', (e) => {
-          e.stopPropagation();
-          state.selectedClip = { trackKey: lane.key, clipId: clip.id };
-          renderInspector();
-          startClipTrim(e, lane.key, clip, 'right');
-        });
+        // Trim Left / Right Edge (1-frame precision; disabled on auto A0)
+        if (leftTrim && rightTrim) {
+          leftTrim.addEventListener('mousedown', (e) => {
+            if (e.button !== 0) return;
+            e.stopPropagation();
+            state.selectedClip = { trackKey: lane.key, clipId: clip.id };
+            renderInspector();
+            startClipTrim(e, lane.key, clip, 'left');
+          });
+
+          rightTrim.addEventListener('mousedown', (e) => {
+            if (e.button !== 0) return;
+            e.stopPropagation();
+            state.selectedClip = { trackKey: lane.key, clipId: clip.id };
+            renderInspector();
+            startClipTrim(e, lane.key, clip, 'right');
+          });
+        }
 
         lane.el.appendChild(clipEl);
       }
@@ -3734,6 +4157,7 @@
   }
 
   function startClipDrag(downEvent, trackKey, clip, clipEl) {
+    if (trackKey === 'track0') return;
     const startX = downEvent.clientX;
     const origStartFrame = clip.timelineStartFrame || 0;
     const beforeJunctions = trackKey === 'track1' ? snapshotValidJunctions() : [];
@@ -3838,9 +4262,10 @@
   }
 
   function startClipTrim(downEvent, trackKey, clip, side) {
+    if (trackKey === 'track0') return;
     const src = getSourceById(clip.sourceId);
     const maxSourceFrames = Math.max(2, src?.totalFrames || clip.outFrame);
-    const speed = trackKey === 'track1' ? (Number(clip.speed) > 0 ? Number(clip.speed) : 1) : 1;
+    const speed = Number(clip.speed) > 0 ? Number(clip.speed) : 1;
     const minAllowedFrames = trackKey === 'track1' ? getClipTransitionInfo(clip.id).minAllowedFrames : 1;
     const startX = downEvent.clientX;
     const origIn = clip.inFrame;
@@ -3914,7 +4339,7 @@
           const targetEndRaw = origTlStart + origTlDur + rawDeltaTimelineFrames;
           const snap = snapFrameIfEnabled(targetEndRaw, clip.id);
           const desiredDur = Math.max(1, snap.frame - origTlStart);
-          clip.outFrame = Math.max(clip.inFrame + 1, Math.min(maxSourceFrames, origIn + desiredDur));
+          clip.outFrame = Math.max(clip.inFrame + 1, Math.min(maxSourceFrames, origIn + Math.round(desiredDur * speed)));
           showSnapGuide(snap.snappedTo);
         }
       }
@@ -3973,7 +4398,15 @@
     el.inspectorControls.classList.remove('hidden');
 
     el.inspectorTrackBadge.className = `track-pill ${
-      trackKey === 'track2' ? 'a1' : trackKey === 'track3' ? 'a2' : trackKey === 'track4' ? 'a3' : ''
+      trackKey === 'track0'
+        ? 'a0'
+        : trackKey === 'track2'
+          ? 'a1'
+          : trackKey === 'track3'
+            ? 'a2'
+            : trackKey === 'track4'
+              ? 'a3'
+              : ''
     }`;
     el.inspectorTrackBadge.textContent = getTrackShortBadge(trackKey);
     el.inspectorClipName.textContent = source ? source.name : 'Clip';
@@ -4005,8 +4438,8 @@
       el.reverseToggleBtn.classList.toggle('active', Boolean(clip.reversed));
       el.mirrorToggleBtn.classList.toggle('active', Boolean(clip.mirrored));
 
-      // Hide audio controls cleanly for silent Google Flow video clips
-      if (source && source.hasAudio) {
+      // Hide audio controls when silent or when audio is managed on linked A0
+      if (source && source.hasAudio && !hasLinkedA0Clip(clip.id)) {
         el.audioInspectorGroup.classList.remove('hidden');
       } else {
         el.audioInspectorGroup.classList.add('hidden');
@@ -4014,6 +4447,20 @@
     } else {
       el.videoInspectorGroup.classList.add('hidden');
       el.audioInspectorGroup.classList.remove('hidden');
+    }
+
+    const isAudioTrack = AUDIO_TRACK_KEYS.includes(trackKey);
+    if (el.clipMuteToggleBtn) {
+      el.clipMuteToggleBtn.classList.toggle('hidden', !isAudioTrack);
+      const isClipMuted = Boolean(clip.muted);
+      el.clipMuteToggleBtn.classList.toggle('active', isClipMuted);
+      if (el.clipMuteIcon) el.clipMuteIcon.textContent = isClipMuted ? 'volume_off' : 'volume_up';
+      if (el.clipMuteLabel) el.clipMuteLabel.textContent = isClipMuted ? 'Muted' : 'Mute';
+    }
+    if (el.deleteClipBtn) {
+      el.deleteClipBtn.disabled = trackKey === 'track0';
+      el.deleteClipBtn.title =
+        trackKey === 'track0' ? 'Delete the linked Video clip to remove A0 audio' : 'Delete Selected Clip';
     }
 
     const volPct = Math.round((clip.volume !== undefined ? clip.volume : 1) * 100);
@@ -4027,10 +4474,14 @@
   function syncTrackMuteUI() {
     const mutedMap = state.project?.trackMuted || {};
     const specs = [
+      { key: 'track0', btn: el.trackBtnA0, lane: el.track0Lane, label: 'Audio A0' },
       { key: 'track2', btn: el.trackBtnA1, lane: el.track2Lane, label: 'Audio 1' },
       { key: 'track3', btn: el.trackBtnA2, lane: el.track3Lane, label: 'Audio 2' },
       { key: 'track4', btn: el.trackBtnA3, lane: el.track4Lane, label: 'Audio 3' },
     ];
+    if (el.a0MenuMuteLabel) {
+      el.a0MenuMuteLabel.textContent = mutedMap.track0 ? 'Unmute A0 Track' : 'Mute A0 Track';
+    }
     for (const { key, btn, lane, label } of specs) {
       const isMuted = Boolean(mutedMap[key]);
       if (btn) {
@@ -4050,7 +4501,7 @@
     if (!state.project || !AUDIO_TRACK_KEYS.includes(trackKey)) return;
     pushUndoState();
     if (!state.project.trackMuted || typeof state.project.trackMuted !== 'object') {
-      state.project.trackMuted = { track2: false, track3: false, track4: false };
+      state.project.trackMuted = { track0: false, track2: false, track3: false, track4: false };
     }
     const nextMuted = !Boolean(state.project.trackMuted[trackKey]);
     state.project.trackMuted[trackKey] = nextMuted;
@@ -4058,6 +4509,7 @@
 
     if (nextMuted) {
       for (const clip of state.project.tracks?.[trackKey] || []) {
+        stopReversedAudioSource(clip.id);
         const entry = state.audioNodePool.get(clip.id);
         if (entry) {
           if (!entry.audioEl.paused) entry.audioEl.pause();
@@ -4206,13 +4658,120 @@
     }
   }
 
+  function closeA0MenuPopover() {
+    if (el.a0MenuPopover) el.a0MenuPopover.classList.add('hidden');
+    state.a0MenuOpen = false;
+  }
+
+  function closeVideoClipContextMenu() {
+    if (el.videoClipContextMenu) el.videoClipContextMenu.classList.add('hidden');
+    state.videoContextClipId = null;
+  }
+
+  function openA0MenuPopover() {
+    if (!el.a0MenuPopover || !el.trackBtnA0) return;
+    if (state.a0MenuOpen) {
+      closeA0MenuPopover();
+      return;
+    }
+    closeVideoClipContextMenu();
+    if (el.a0MenuMuteLabel) {
+      el.a0MenuMuteLabel.textContent = state.project?.trackMuted?.track0 ? 'Unmute A0 Track' : 'Mute A0 Track';
+    }
+    el.a0MenuPopover.classList.remove('hidden');
+    const rect = el.trackBtnA0.getBoundingClientRect();
+    const menuW = el.a0MenuPopover.offsetWidth;
+    const menuH = el.a0MenuPopover.offsetHeight;
+    el.a0MenuPopover.style.left = `${Math.max(8, Math.min(window.innerWidth - menuW - 8, rect.right + 8))}px`;
+    el.a0MenuPopover.style.top = `${Math.max(8, Math.min(window.innerHeight - menuH - 8, rect.top))}px`;
+    state.a0MenuOpen = true;
+  }
+
+  function openVideoClipContextMenu(e, clip) {
+    if (!el.videoClipContextMenu) return;
+    closeA0MenuPopover();
+    state.videoContextClipId = clip.id;
+    const src = getSourceById(clip.sourceId);
+    const linkedA0 = getLinkedA0Clip(clip.id);
+    if (el.ctxAddLinkA0Btn) {
+      el.ctxAddLinkA0Btn.disabled = !src || src.missing || !src.hasAudio;
+      const lbl = el.ctxAddLinkA0Btn.querySelector('span:not(.material-symbols-rounded)');
+      if (lbl) lbl.textContent = linkedA0 ? 'Re-link A0 Audio' : 'Add & Link A0 Audio';
+    }
+    if (el.ctxToggleA0MuteBtn) el.ctxToggleA0MuteBtn.classList.toggle('hidden', !linkedA0);
+    if (el.ctxToggleA0MuteLabel) {
+      el.ctxToggleA0MuteLabel.textContent = linkedA0?.muted ? 'Unmute Linked A0 Audio' : 'Mute Linked A0 Audio';
+    }
+    el.videoClipContextMenu.classList.remove('hidden');
+    const menuW = el.videoClipContextMenu.offsetWidth;
+    const menuH = el.videoClipContextMenu.offsetHeight;
+    el.videoClipContextMenu.style.left = `${Math.max(8, Math.min(window.innerWidth - menuW - 8, e.clientX))}px`;
+    el.videoClipContextMenu.style.top = `${Math.max(8, Math.min(window.innerHeight - menuH - 8, e.clientY))}px`;
+  }
+
+  function stopReversedAudioSource(clipId) {
+    const active = state.reversedActiveSources.get(clipId);
+    if (!active) return;
+    state.reversedActiveSources.delete(clipId);
+    try {
+      active.node.onended = null;
+      active.node.stop();
+    } catch {
+      // already stopped
+    }
+    try {
+      active.node.disconnect();
+    } catch {
+      // already disconnected
+    }
+  }
+
+  const reversedBufferPromises = new Map();
+  function ensureReversedAudioBuffer(sourceId) {
+    const cached = state.reversedAudioBuffers.get(sourceId);
+    if (cached) return Promise.resolve(cached);
+    if (reversedBufferPromises.has(sourceId)) return reversedBufferPromises.get(sourceId);
+    if (!state.audioCtx || !state.project) return Promise.resolve(null);
+    const projectId = state.project.id;
+    const p = (async () => {
+      try {
+        const res = await fetch(`/api/projects/${projectId}/stream/${sourceId}`);
+        if (!res.ok) return null;
+        const arr = await res.arrayBuffer();
+        const decoded = await state.audioCtx.decodeAudioData(arr);
+        const rev = state.audioCtx.createBuffer(decoded.numberOfChannels, decoded.length, decoded.sampleRate);
+        for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
+          const srcData = decoded.getChannelData(ch);
+          const dst = rev.getChannelData(ch);
+          const len = srcData.length;
+          for (let i = 0; i < len; i++) dst[i] = srcData[len - 1 - i];
+        }
+        state.reversedAudioBuffers.set(sourceId, rev);
+        return rev;
+      } catch {
+        return null;
+      } finally {
+        reversedBufferPromises.delete(sourceId);
+      }
+    })();
+    reversedBufferPromises.set(sourceId, p);
+    return p;
+  }
+
   function releaseClipAudioNode(nodeEntry) {
     try {
+      stopReversedAudioSource(nodeEntry.clipId);
       nodeEntry.audioEl.pause();
       nodeEntry.audioEl.removeAttribute('src');
       nodeEntry.audioEl.load();
       nodeEntry.sourceNode.disconnect();
-      nodeEntry.gainNode.disconnect();
+      for (const k of ['splitter', 'merger', 'normalGain', 'swapGain', 'gainNode']) {
+        try {
+          nodeEntry[k]?.disconnect();
+        } catch {
+          // ignore
+        }
+      }
     } catch {
       // Ignore already disconnected nodes
     }
@@ -4285,6 +4844,10 @@
     el.previewClipBadge?.classList.remove('source-mode');
     updateSourcesPreviewHighlight();
 
+    for (const cid of Array.from(state.reversedActiveSources.keys())) {
+      stopReversedAudioSource(cid);
+    }
+    state.reversedAudioBuffers.clear();
     for (const entry of state.audioNodePool.values()) {
       releaseClipAudioNode(entry);
     }
@@ -4321,16 +4884,37 @@
           audioEl.preload = 'auto';
           audioEl.src = `/api/projects/${state.project.id}/stream/${src.id}`;
           const sourceNode = state.audioCtx.createMediaElementSource(audioEl);
+          const normalGain = state.audioCtx.createGain();
+          normalGain.gain.value = 1;
+          const swapGain = state.audioCtx.createGain();
+          swapGain.gain.value = 0;
+          const splitter = state.audioCtx.createChannelSplitter(2);
+          splitter.channelCount = 2;
+          splitter.channelCountMode = 'explicit';
+          splitter.channelInterpretation = 'speakers';
+          const merger = state.audioCtx.createChannelMerger(2);
           const gainNode = state.audioCtx.createGain();
-          sourceNode.connect(gainNode).connect(state.masterGain);
+          sourceNode.connect(normalGain);
+          normalGain.connect(gainNode);
+          sourceNode.connect(splitter);
+          splitter.connect(merger, 0, 1);
+          splitter.connect(merger, 1, 0);
+          merger.connect(swapGain);
+          swapGain.connect(gainNode);
+          gainNode.connect(state.masterGain);
           state.audioNodePool.set(clip.id, {
             clipId: clip.id,
             sourceId: src.id,
             audioEl,
             sourceNode,
+            splitter,
+            merger,
+            normalGain,
+            swapGain,
             gainNode,
           });
         }
+        if (clip.reversed && state.audioCtx) ensureReversedAudioBuffer(src.id);
       }
     }
 
@@ -4712,7 +5296,8 @@
       const gainA = slotA === 'A' ? state.videoGainA : state.videoGainB;
       const gainB = slotB === 'A' ? state.videoGainA : state.videoGainB;
       if (gainB) gainB.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.008);
-      if (gainA && (!srcA || !srcA.hasAudio || clipA.reversed)) {
+      if (hasLinkedA0Clip(clipA.id)) playerA.muted = true;
+      if (gainA && (!srcA || !srcA.hasAudio || clipA.reversed || hasLinkedA0Clip(clipA.id))) {
         gainA.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.01);
       }
 
@@ -4779,7 +5364,7 @@
             activePlayer.currentTime = targetSrcSec;
           }
         } else {
-          const hasAudio = Boolean(src && src.hasAudio);
+          const hasAudio = Boolean(src && src.hasAudio && !hasLinkedA0Clip(clip.id));
           activePlayer.muted = !hasAudio;
           if (activeGain) {
             const g = hasAudio ? computeEnvelopeGain(clip, elapsedInClip, durSec) : 0;
@@ -4841,22 +5426,75 @@
         const durSec = getClipDurationFrames(clip, tk) / FPS;
         const endSec = startSec + durSec;
         const { audioEl, gainNode } = entry;
+        const isClipMuted = trackIsMuted || Boolean(clip.muted);
+        const clipSpeed = Number(clip.speed) > 0 ? Number(clip.speed) : 1;
+        const mirrored = Boolean(clip.mirrored);
+        entry.normalGain.gain.setTargetAtTime(mirrored ? 0 : 1, state.audioCtx.currentTime, 0.005);
+        entry.swapGain.gain.setTargetAtTime(mirrored ? 1 : 0, state.audioCtx.currentTime, 0.005);
 
-        if (!trackIsMuted && timelineSec >= startSec && timelineSec < endSec) {
+        if (!isClipMuted && timelineSec >= startSec && timelineSec < endSec) {
           const elapsedInClip = timelineSec - startSec;
-          const targetSrcSec = clip.inFrame / FPS + elapsedInClip;
           const g = computeEnvelopeGain(clip, elapsedInClip, durSec);
           gainNode.gain.setTargetAtTime(g, state.audioCtx.currentTime, 0.015);
-          if (audioEl.paused && audioEl.readyState >= 2) {
-            if (Math.abs(audioEl.currentTime - targetSrcSec) > 0.04) {
+          if (clip.reversed) {
+            if (!audioEl.paused) audioEl.pause();
+            const revBuf = state.reversedAudioBuffers.get(clip.sourceId);
+            if (!revBuf) {
+              ensureReversedAudioBuffer(clip.sourceId);
+            } else {
+              const now = state.audioCtx.currentTime;
+              const srcSec = clip.outFrame / FPS - elapsedInClip * clipSpeed;
+              const revOffset = Math.max(0, Math.min(revBuf.duration - 0.005, revBuf.duration - srcSec));
+              const remainingSrcSec = Math.max(0.01, (clip.outFrame - clip.inFrame) / FPS - elapsedInClip * clipSpeed);
+              const active = state.reversedActiveSources.get(clip.id);
+              const predicted = active
+                ? active.startedRevOffset + (now - active.startedAudioCtxTime) * active.speed
+                : 0;
+              if (
+                !active ||
+                active.sourceId !== clip.sourceId ||
+                Math.abs(active.speed - clipSpeed) > 0.001 ||
+                Math.abs(predicted - revOffset) > 0.08
+              ) {
+                stopReversedAudioSource(clip.id);
+                const bufSrc = state.audioCtx.createBufferSource();
+                bufSrc.buffer = revBuf;
+                bufSrc.playbackRate.value = clipSpeed;
+                bufSrc.connect(entry.normalGain);
+                bufSrc.connect(entry.splitter);
+                bufSrc.start(now, revOffset, Math.min(revBuf.duration - revOffset, remainingSrcSec));
+                const rec = {
+                  node: bufSrc,
+                  sourceId: clip.sourceId,
+                  startedAudioCtxTime: now,
+                  startedRevOffset: revOffset,
+                  speed: clipSpeed,
+                };
+                bufSrc.onended = () => {
+                  if (state.reversedActiveSources.get(clip.id) === rec) {
+                    state.reversedActiveSources.delete(clip.id);
+                  }
+                };
+                state.reversedActiveSources.set(clip.id, rec);
+              }
+            }
+          } else {
+            stopReversedAudioSource(clip.id);
+            const targetSrcSec = clip.inFrame / FPS + elapsedInClip * clipSpeed;
+            audioEl.playbackRate = clipSpeed;
+            audioEl.preservesPitch = true;
+            if (audioEl.paused && audioEl.readyState >= 2) {
+              if (Math.abs(audioEl.currentTime - targetSrcSec) > 0.04) {
+                audioEl.currentTime = targetSrcSec;
+              }
+              audioEl.play().catch(() => {});
+            } else if (!audioEl.seeking && Math.abs(audioEl.currentTime - targetSrcSec) > 1 / FPS) {
               audioEl.currentTime = targetSrcSec;
             }
-            audioEl.play().catch(() => {});
-          } else if (!audioEl.seeking && Math.abs(audioEl.currentTime - targetSrcSec) > 1 / FPS) {
-            audioEl.currentTime = targetSrcSec;
           }
         } else {
           if (!audioEl.paused) audioEl.pause();
+          stopReversedAudioSource(clip.id);
           gainNode.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.01);
         }
       }
@@ -5008,7 +5646,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.2.0').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.2.1').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -5310,6 +5948,9 @@
     el.videoPlayerB.pause();
     for (const entry of state.audioNodePool.values()) {
       entry.audioEl.pause();
+    }
+    for (const cid of Array.from(state.reversedActiveSources.keys())) {
+      stopReversedAudioSource(cid);
     }
     drawVuMeter(true);
   }
@@ -5997,6 +6638,7 @@
     // Drop from Sources Bin onto 4 Timeline Lanes (Video Track + Audio 1-3)
     [
       { lane: el.track1Lane, key: 'track1' },
+      { lane: el.track0Lane, key: 'track0' },
       { lane: el.track2Lane, key: 'track2' },
       { lane: el.track3Lane, key: 'track3' },
       { lane: el.track4Lane, key: 'track4' },
@@ -6004,6 +6646,10 @@
       if (!lane) return;
       lane.addEventListener('dragover', (e) => {
         e.preventDefault();
+        if (key === 'track0') {
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
+          return;
+        }
         lane.classList.add('drag-target');
         if (key === 'track1') {
           clearTrack1DropHover();
@@ -6035,6 +6681,10 @@
           // Use fallback state.dragSourceId
         }
         state.dragSourceId = null;
+        if (key === 'track0') {
+          showToast('A0 is managed automatically from Video Track clips. Drop audio onto A1–A3 instead.', 'warn');
+          return;
+        }
         if (!sourceId) return;
 
         if (key === 'track1') {
@@ -6052,7 +6702,7 @@
         const rawFrame = Math.max(0, Math.round((e.clientX - rect.left) / state.pxPerFrame));
         const snapped = key === 'track1' ? rawFrame : snapFrameIfEnabled(rawFrame).frame;
 
-        if (AUDIO_TRACK_KEYS.includes(key)) {
+        if (MANUAL_AUDIO_TRACK_KEYS.includes(key)) {
           const src = getSourceById(sourceId);
           if (!src || src.missing) {
             addSourceToTrack(sourceId, key, snapped);
@@ -6186,6 +6836,7 @@
       } else if (newDur > oldDur) {
         shiftAudioFromSegmentStart(segStart + oldDur, newDur - oldDur);
       }
+      syncAudioPool();
       renderTimelineAndInspector();
       syncPreviewAtCurrentFrame();
       scheduleAutoSave();
@@ -6203,6 +6854,8 @@
       if (!sel || sel.trackKey !== 'track1') return;
       pushUndoState();
       sel.clip.reversed = !sel.clip.reversed;
+      syncLinkedA0ClipsToTrack1();
+      syncAudioPool();
       renderTimelineAndInspector();
       syncPreviewAtCurrentFrame();
       scheduleAutoSave();
@@ -6213,6 +6866,8 @@
       if (!sel || sel.trackKey !== 'track1') return;
       pushUndoState();
       sel.clip.mirrored = !sel.clip.mirrored;
+      syncLinkedA0ClipsToTrack1();
+      syncAudioPool();
       renderTimelineAndInspector();
       syncPreviewAtCurrentFrame();
       scheduleAutoSave();
@@ -6282,6 +6937,76 @@
     el.fadeInInput.onchange = () => applyFadeChange('fadeInSec', el.fadeInInput.value);
     el.fadeOutInput.onchange = () => applyFadeChange('fadeOutSec', el.fadeOutInput.value);
     el.deleteClipBtn.onclick = deleteSelectedClip;
+
+    const silenceClipAudio = (clipId) => {
+      stopReversedAudioSource(clipId);
+      const entry = state.audioNodePool.get(clipId);
+      if (entry) {
+        if (!entry.audioEl.paused) entry.audioEl.pause();
+        if (state.audioCtx) entry.gainNode.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.01);
+      }
+    };
+    if (el.clipMuteToggleBtn) {
+      el.clipMuteToggleBtn.onclick = () => {
+        const sel = getSelectedClipObj();
+        if (!sel || !AUDIO_TRACK_KEYS.includes(sel.trackKey)) return;
+        pushUndoState();
+        sel.clip.muted = !sel.clip.muted;
+        if (sel.clip.muted) silenceClipAudio(sel.clip.id);
+        renderTimelineAndInspector();
+        scheduleAutoSave();
+      };
+    }
+
+    // A0 track popover & video clip context menu
+    if (el.trackBtnA0) {
+      el.trackBtnA0.onclick = (e) => {
+        e.stopPropagation();
+        openA0MenuPopover();
+      };
+    }
+    if (el.a0MenuMuteBtn) {
+      el.a0MenuMuteBtn.onclick = () => {
+        closeA0MenuPopover();
+        toggleTrackMute('track0');
+      };
+    }
+    if (el.a0MenuRecreateBtn) {
+      el.a0MenuRecreateBtn.onclick = async () => {
+        closeA0MenuPopover();
+        await recreateAndRelinkAllA0Audio();
+      };
+    }
+    if (el.ctxAddLinkA0Btn) {
+      el.ctxAddLinkA0Btn.onclick = async () => {
+        const clipId = state.videoContextClipId;
+        closeVideoClipContextMenu();
+        const clip = (state.project?.tracks?.track1 || []).find((c) => c.id === clipId);
+        if (!clip) return;
+        await ensureAndLinkA0ForVideoClip(clip, { forceReplace: true, withUndo: true });
+      };
+    }
+    if (el.ctxToggleA0MuteBtn) {
+      el.ctxToggleA0MuteBtn.onclick = () => {
+        const clipId = state.videoContextClipId;
+        closeVideoClipContextMenu();
+        const linked = clipId ? getLinkedA0Clip(clipId) : null;
+        if (!linked) return;
+        pushUndoState();
+        linked.muted = !linked.muted;
+        if (linked.muted) silenceClipAudio(linked.id);
+        renderTimelineAndInspector();
+        scheduleAutoSave();
+      };
+    }
+    document.addEventListener('mousedown', (e) => {
+      if (state.a0MenuOpen && !el.a0MenuPopover.contains(e.target) && !el.trackBtnA0.contains(e.target)) {
+        closeA0MenuPopover();
+      }
+      if (state.videoContextClipId && !el.videoClipContextMenu.contains(e.target)) {
+        closeVideoClipContextMenu();
+      }
+    });
 
     // Zoom Controls (Slider + Cmd/Ctrl + Wheel centered on playhead)
     el.zoomSlider.oninput = () => updateZoomFromSlider(el.zoomSlider.value, true);
@@ -6665,6 +7390,11 @@
         return; // Ignore timeline editing hotkeys while in full screen
       }
 
+      if (e.key === 'Escape' && (state.a0MenuOpen || state.videoContextClipId)) {
+        closeA0MenuPopover();
+        closeVideoClipContextMenu();
+        return;
+      }
       if (e.key === 'Escape' && el.mergeProjectModal && !el.mergeProjectModal.classList.contains('hidden')) {
         closeMergeProjectModal();
         return;

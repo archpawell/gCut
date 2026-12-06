@@ -39,8 +39,9 @@ MAX_PNG_CONVERT_BATCH = 50
 MAX_JSON_BODY_BYTES = 25 * 1024 * 1024
 ALLOWED_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.wav', '.mp3', '.m4a'}
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.mkv'}
-AUDIO_TRACK_KEYS = ('track2', 'track3', 'track4')
-ALL_TRACK_KEYS = ('track1', 'track2', 'track3', 'track4')
+MANUAL_AUDIO_TRACK_KEYS = ('track2', 'track3', 'track4')
+AUDIO_TRACK_KEYS = ('track0', 'track2', 'track3', 'track4')
+ALL_TRACK_KEYS = ('track1', 'track0', 'track2', 'track3', 'track4')
 ALLOWED_TRACK_TRANSITIONS = {'transform', 'fade_black', 'fade_white'}
 ALLOWED_EXPORT_RESOLUTIONS = {'1920x1080', '1280x720', '2560x1440', '3840x2160'}
 ALLOWED_AUDIO_BITRATES = {'128k', '192k', '256k', '320k'}
@@ -59,7 +60,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.2.0',
+        'version': '1.2.1',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -68,7 +69,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.2.0').lstrip('vV').strip() or '1.2.0'
+                ver = str(data.get('version') or '1.2.1').lstrip('vV').strip() or '1.2.1'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -570,7 +571,9 @@ def compute_audio_max_end_frame(tracks):
             start_f = max(0, js_round(to_number(c.get('timelineStartFrame'), 0)))
             in_f = max(0, js_round(to_number(c.get('inFrame'), 0)))
             out_f = js_round(to_number(c.get('outFrame'), in_f + 1))
-            dur_f = max(1, out_f - in_f)
+            raw_sp = to_number(c.get('speed'), 1.0)
+            sp = raw_sp if raw_sp > 0 else 1.0
+            dur_f = max(1, int((max(1, out_f - in_f)) / sp))
             max_end = max(max_end, start_f + dur_f)
     return max_end
 
@@ -579,7 +582,7 @@ def normalize_project_data(project):
     if not isinstance(project, dict):
         return project
     if not isinstance(project.get('tracks'), dict):
-        project['tracks'] = {'track1': [], 'track2': [], 'track3': [], 'track4': []}
+        project['tracks'] = {'track1': [], 'track0': [], 'track2': [], 'track3': [], 'track4': []}
     tracks = project['tracks']
     raw_t1 = tracks.get('track1')
     norm_t1 = []
@@ -598,8 +601,39 @@ def normalize_project_data(project):
             })
             norm_t1.append(clip)
     tracks['track1'] = norm_t1
-    for tk in AUDIO_TRACK_KEYS:
-        tracks[tk] = tracks.get(tk) if isinstance(tracks.get(tk), list) else []
+
+    raw_t0 = tracks.get('track0')
+    norm_t0 = []
+    if isinstance(raw_t0, list):
+        for c in raw_t0:
+            clip = dict(c) if isinstance(c, dict) else {}
+            sp = to_number(clip.get('speed'), 1.0)
+            clip.update({
+                'speed': sp if sp > 0 else 1.0,
+                'reversed': bool(clip.get('reversed')),
+                'mirrored': bool(clip.get('mirrored')),
+                'muted': bool(clip.get('muted')),
+            })
+            norm_t0.append(clip)
+    tracks['track0'] = norm_t0
+
+    for tk in MANUAL_AUDIO_TRACK_KEYS:
+        raw_tk = tracks.get(tk)
+        norm_tk = []
+        if isinstance(raw_tk, list):
+            for c in raw_tk:
+                clip = dict(c) if isinstance(c, dict) else {}
+                sp = to_number(clip.get('speed'), 1.0)
+                if 'speed' in clip:
+                    clip['speed'] = sp if sp > 0 else 1.0
+                if 'reversed' in clip:
+                    clip['reversed'] = bool(clip.get('reversed'))
+                if 'mirrored' in clip:
+                    clip['mirrored'] = bool(clip.get('mirrored'))
+                if 'muted' in clip:
+                    clip['muted'] = bool(clip.get('muted'))
+                norm_tk.append(clip)
+        tracks[tk] = norm_tk
 
     project['trackMuted'] = normalize_track_muted(project.get('trackMuted'))
     project['mergedInto'] = normalize_merged_into(project.get('mergedInto'))
@@ -636,12 +670,13 @@ def make_default_project(project_id, name):
         'height': 1080,
         'snapEnabled': True,
         'rippleSyncAudio': False,
-        'trackMuted': {'track2': False, 'track3': False, 'track4': False},
+        'trackMuted': {'track0': False, 'track2': False, 'track3': False, 'track4': False},
         'isMergeTarget': False,
         'mergedInto': None,
         'sources': [],
         'tracks': {
             'track1': [],
+            'track0': [],
             'track2': [],
             'track3': [],
             'track4': [],
@@ -1287,6 +1322,7 @@ def build_export_pipeline(project, paths_obj, options):
 
     tracks = project.get('tracks') if isinstance(project.get('tracks'), dict) else {}
     track1 = tracks.get('track1') if isinstance(tracks.get('track1'), list) else []
+    track0 = tracks.get('track0') if isinstance(tracks.get('track0'), list) else []
     track2 = tracks.get('track2') if isinstance(tracks.get('track2'), list) else []
     track3 = tracks.get('track3') if isinstance(tracks.get('track3'), list) else []
     track4 = tracks.get('track4') if isinstance(tracks.get('track4'), list) else []
@@ -1317,9 +1353,18 @@ def build_export_pipeline(project, paths_obj, options):
 
     total_video_seconds = total_track1_frames / float(FPS)
 
-    # Collect active audio segments from Track 1 and Tracks 2 & 3
+    # Suppress embedded Track 1 audio whenever a linked A0 (track0) clip owns that video clip's audio
+    linked_video_clip_ids = {
+        c.get('linkedVideoClipId')
+        for c in track0
+        if isinstance(c, dict) and isinstance(c.get('linkedVideoClipId'), str) and c.get('linkedVideoClipId')
+    }
+
+    # Collect active audio segments from unlinked Track 1 clips and Tracks A0, A1, A2, A3
     audio_jobs = []
     for clip in t1_resolved:
+        if clip.get('id') in linked_video_clip_ids:
+            continue
         vol = to_number(clip.get('volume'), 1.0) if clip.get('volume') is not None else 1.0
         if clip['source'].get('hasAudio') and vol > 0.0001:
             audio_jobs.append({
@@ -1327,6 +1372,7 @@ def build_export_pipeline(project, paths_obj, options):
                 'source': clip['source'],
                 'speed': clip['speed'],
                 'reversed': bool(clip.get('reversed')),
+                'mirrored': bool(clip.get('mirrored')),
                 'inFrame': clip['inFrame'],
                 'outFrame': clip['outFrame'],
                 'timelineStartFrame': clip['timelineStartFrame'],
@@ -1336,11 +1382,13 @@ def build_export_pipeline(project, paths_obj, options):
             })
 
     track_muted = normalize_track_muted(project.get('trackMuted'))
-    for tk, track_list in (('track2', track2), ('track3', track3), ('track4', track4)):
+    for tk, track_list in (('track0', track0), ('track2', track2), ('track3', track3), ('track4', track4)):
         if track_muted.get(tk):
             continue
         for clip in track_list:
             if not isinstance(clip, dict):
+                continue
+            if bool(clip.get('muted')):
                 continue
             start_frame = max(0, js_round(to_number(clip.get('timelineStartFrame'), 0)))
             if start_frame >= total_track1_frames:
@@ -1360,11 +1408,14 @@ def build_export_pipeline(project, paths_obj, options):
             in_frame = max(0, js_round(to_number(clip.get('inFrame'), 0)))
             raw_out = to_number(clip.get('outFrame'), 0)
             out_frame = max(in_frame + 1, js_round(raw_out if raw_out > 0 else in_frame + 1))
+            raw_sp = to_number(clip.get('speed'), 1.0)
+            sp = raw_sp if raw_sp > 0 else 1.0
             audio_jobs.append({
                 'clip': clip,
                 'source': source,
-                'speed': 1.0,
-                'reversed': False,
+                'speed': sp,
+                'reversed': bool(clip.get('reversed')),
+                'mirrored': bool(clip.get('mirrored')),
                 'inFrame': in_frame,
                 'outFrame': out_frame,
                 'timelineStartFrame': start_frame,
@@ -1586,9 +1637,11 @@ def build_export_pipeline(project, paths_obj, options):
         in_pad = next_audio_pad(idx)
         out_pad = '[aseg_{}]'.format(j)
 
+        raw_sp = to_number(aj.get('speed'), 1.0)
+        sp = raw_sp if raw_sp > 0 else 1.0
         start_sample = js_round((aj['inFrame'] / float(FPS)) * SAMPLE_RATE)
         end_sample = max(start_sample + 1, js_round((aj['outFrame'] / float(FPS)) * SAMPLE_RATE))
-        clip_dur_sec = (aj['outFrame'] - aj['inFrame']) / float(FPS * aj['speed'])
+        clip_dur_sec = (aj['outFrame'] - aj['inFrame']) / float(FPS * sp)
 
         fade_in = min(aj['fadeInSec'], clip_dur_sec)
         fade_out = min(aj['fadeOutSec'], max(0.0, clip_dur_sec - fade_in))
@@ -1600,10 +1653,12 @@ def build_export_pipeline(project, paths_obj, options):
             'atrim=start_sample={}:end_sample={}'.format(start_sample, end_sample),
             'asetpts=PTS-STARTPTS',
         ]
+        if aj.get('mirrored'):
+            parts.append('pan=stereo|c0=c1|c1=c0')
         if aj['reversed']:
             parts.extend(['areverse', 'asetpts=PTS-STARTPTS'])
-        if abs(aj['speed'] - 1.0) > 1e-4:
-            atempo_chain = build_atempo_chain(aj['speed'])
+        if abs(sp - 1.0) > 1e-4:
+            atempo_chain = build_atempo_chain(sp)
             if atempo_chain:
                 parts.append(atempo_chain)
         if abs(aj['volume'] - 1.0) > 1e-4:
@@ -2589,10 +2644,11 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                             continue
                         tracks = project.get('tracks') if isinstance(project.get('tracks'), dict) else {}
                         t1 = tracks.get('track1') if isinstance(tracks.get('track1'), list) else []
+                        t0 = tracks.get('track0') if isinstance(tracks.get('track0'), list) else []
                         t2 = tracks.get('track2') if isinstance(tracks.get('track2'), list) else []
                         t3 = tracks.get('track3') if isinstance(tracks.get('track3'), list) else []
                         t4 = tracks.get('track4') if isinstance(tracks.get('track4'), list) else []
-                        clip_count = len(t1) + len(t2) + len(t3) + len(t4)
+                        clip_count = len(t1) + len(t0) + len(t2) + len(t3) + len(t4)
                         total_frames = compute_track1_duration_frames(t1, project.get('transitions') or [])
                         sources = project.get('sources') if isinstance(project.get('sources'), list) else []
                         merged_into = normalize_merged_into(project.get('mergedInto'))
@@ -2680,6 +2736,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 if isinstance(p_tracks, dict):
                     merged['tracks'] = {
                         'track1': p_tracks['track1'] if isinstance(p_tracks.get('track1'), list) else [],
+                        'track0': p_tracks['track0'] if isinstance(p_tracks.get('track0'), list) else [],
                         'track2': p_tracks['track2'] if isinstance(p_tracks.get('track2'), list) else [],
                         'track3': p_tracks['track3'] if isinstance(p_tracks.get('track3'), list) else [],
                         'track4': p_tracks['track4'] if isinstance(p_tracks.get('track4'), list) else [],
@@ -2960,6 +3017,9 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                         old_sid = new_clip.get('sourceId')
                         if old_sid in source_id_map:
                             new_clip['sourceId'] = source_id_map[old_sid]
+                        old_linked = new_clip.get('linkedVideoClipId')
+                        if isinstance(old_linked, str) and old_linked in clip_id_map:
+                            new_clip['linkedVideoClipId'] = clip_id_map[old_linked]
                         orig_start = max(0, js_round(to_number(new_clip.get('timelineStartFrame'), 0)))
                         new_clip['timelineStartFrame'] = orig_start + offset_frames
                         dst_tracks[tk].append(new_clip)

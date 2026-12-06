@@ -1,11 +1,24 @@
 {
-  "version": "1.2.0",
+  "version": "1.2.1",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.2.1",
+      "type": "tiny",
+      "date": "2026-12-06",
+      "title": "Dedicated A0 Auto-Linked Video Audio Track",
+      "changes": [
+        "Added A0 (auto-managed video audio) track at the top of the audio stack right beneath VID; manual drops onto A0 are blocked and A0 clips cannot be deleted directly without deleting their linked video (per-clip and whole-track Mute supported)",
+        "Automatically extracts or reuses <stem>.m4a and links it on A0 whenever a video clip with audio is added, inserted, or replaced on VID, silencing duplicate embedded video audio in playback and export",
+        "Synchronizes trims, splits, reorders, speed changes, Reverse (live reversed Web Audio + FFmpeg areverse), and Horizontal Mirror (live Web Audio L/R channel swap + FFmpeg pan=stereo|c0=c1|c1=c0) from VID clips to their linked A0 clips",
+        "Added A0 button pop-up with Mute/Unmute and Re-create & Re-add All Video Audio actions, plus right-click menu on VID clips to Add & Link A0 Audio",
+        "Deleting a VID clip prompts to delete connected audio or move kept A0 audio to the first free A1–A3 line (disabling Keep Audio when all A1–A3 lines are occupied)"
+      ]
+    },
     {
       "version": "1.2.0",
       "type": "minor",
