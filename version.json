@@ -1,5 +1,5 @@
 {
-  "version": "1.2.1",
+  "version": "1.2.2",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
@@ -62,6 +62,17 @@
         "Dual-player gap-free preview stage, black-screen audio-only playback, 16:9 full-screen HUD, live Stereo VU meter, and Sources preview click-to-play with progress scrubber",
         "Drop-over existing Video Track clip prompt (Replace / Insert Before / Insert After) with duration mismatch notice and First Frame timeline thumbnails",
         "4K PNG to 1920x1080 PNG converter, embedded gCrop (4K Aspect Ratio Studio), Change-Date macOS folder browser, Day/Night themes, and one-click GitHub self-update"
+      ]
+    },
+    {
+      "version": "1.2.2",
+      "type": "tiny",
+      "date": "2026-12-06",
+      "title": "VID Clip Frame Strip & A0 Waveform Cleanup",
+      "changes": [
+        "VID clips that have linked A0 audio no longer draw the duplicate waveform visualization",
+        "VID clip thumbnails now show the first frame at the left and the last frame at the right end of the clip; if the last frame does not fully fit, its right-hand portion is shown",
+        "Leftover space between the first and last frames is filled with gray (#444444 night theme, #BBBBBB day theme); clips too short for one whole frame still show the cropped first frame"
       ]
     }
   ]

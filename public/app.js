@@ -32,14 +32,14 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.2.1',
+      version: '1.2.2',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
       hwSupport: { h264_videotoolbox: false, hevc_videotoolbox: false },
       downloadsDir: '',
     },
-    appVersion: '1.2.1',
+    appVersion: '1.2.2',
     changelog: [],
     updateInfo: null,
     updateCheckTimer: null,
@@ -3723,6 +3723,116 @@
     el.totalTimecode.textContent = framesToTimecode(getTotalProjectFrames());
   }
 
+  // -------------------------------------------------------------------------
+  // VID clip end-frame strip: first frame at left, last frame at right, gray gap between
+  // -------------------------------------------------------------------------
+  const clipFrameCache = new Map();
+  const clipFrameQueue = [];
+  let clipFrameBusy = false;
+  let clipFrameVideo = null;
+
+  function waitForVideoEvent(video, evt, ms = 8000) {
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => {
+        video.removeEventListener(evt, ok);
+        reject(new Error('timeout'));
+      }, ms);
+      const ok = () => {
+        clearTimeout(t);
+        resolve();
+      };
+      video.addEventListener(evt, ok, { once: true });
+    });
+  }
+
+  async function extractClipFrame(projectId, sourceId, frame) {
+    if (!clipFrameVideo) {
+      clipFrameVideo = document.createElement('video');
+      clipFrameVideo.muted = true;
+      clipFrameVideo.preload = 'auto';
+      clipFrameVideo.crossOrigin = 'anonymous';
+    }
+    const v = clipFrameVideo;
+    const url = `/api/projects/${projectId}/stream/${sourceId}`;
+    if (v.dataset.url !== url) {
+      v.dataset.url = url;
+      const ready = waitForVideoEvent(v, 'loadedmetadata');
+      v.src = url;
+      await ready;
+    }
+    const dur = Number.isFinite(v.duration) ? v.duration : frame / FPS + 1;
+    const t = Math.max(0, Math.min(dur - 0.02, (frame + 0.25) / FPS));
+    const seeked = waitForVideoEvent(v, 'seeked');
+    v.currentTime = t;
+    await seeked;
+    const h = 120;
+    const w = Math.max(1, Math.round((h * (v.videoWidth || 16)) / (v.videoHeight || 9)));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    canvas.getContext('2d').drawImage(v, 0, 0, w, h);
+    return canvas.toDataURL('image/jpeg', 0.75);
+  }
+
+  async function drainClipFrameQueue() {
+    if (clipFrameBusy) return;
+    clipFrameBusy = true;
+    while (clipFrameQueue.length) {
+      const job = clipFrameQueue.shift();
+      if (clipFrameCache.has(job.key)) {
+        job.cbs.forEach((cb) => cb(clipFrameCache.get(job.key)));
+        continue;
+      }
+      try {
+        const data = await extractClipFrame(job.projectId, job.sourceId, job.frame);
+        clipFrameCache.set(job.key, data);
+        job.cbs.forEach((cb) => cb(data));
+      } catch {
+        // leave gray gap if the frame cannot be decoded
+      }
+    }
+    clipFrameBusy = false;
+  }
+
+  function requestClipFrame(sourceId, frame, cb) {
+    if (!state.project) return;
+    const projectId = state.project.id;
+    const key = `${projectId}:${sourceId}:${frame}`;
+    if (clipFrameCache.has(key)) {
+      cb(clipFrameCache.get(key));
+      return;
+    }
+    const pending = clipFrameQueue.find((j) => j.key === key);
+    if (pending) {
+      pending.cbs.push(cb);
+    } else {
+      clipFrameQueue.push({ key, projectId, sourceId, frame, cbs: [cb] });
+    }
+    drainClipFrameQueue();
+  }
+
+  function layoutClipEndFrame(clipEl, src, clip, widthPx) {
+    const h = clipEl.clientHeight;
+    const ratio = src && src.width && src.height ? src.width / src.height : 16 / 9;
+    const fw = h * ratio;
+    const remaining = widthPx - fw;
+    if (!(h > 0) || remaining < 2) return; // too short: cropped first frame only
+    const box = document.createElement('div');
+    box.className = 'tl-clip-lastframe';
+    box.style.width = `${Math.min(fw, remaining)}px`;
+    const img = document.createElement('img');
+    img.alt = '';
+    img.draggable = false;
+    img.style.width = `${fw}px`;
+    box.appendChild(img);
+    clipEl.appendChild(box);
+    const lastFrame = clip.reversed ? clip.inFrame : Math.max(clip.inFrame, clip.outFrame - 1);
+    requestClipFrame(src.id, lastFrame, (dataUrl) => {
+      img.src = dataUrl;
+      box.classList.add('ready');
+    });
+  }
+
   function renderAllTimelineClips() {
     if (!state.project) return;
     const lanes = [
@@ -3767,7 +3877,7 @@
           clipEl.appendChild(thumbImg);
         }
 
-        if (src && src.hasAudio) {
+        if (src && src.hasAudio && !(lane.key === 'track1' && hasLinkedA0Clip(clip.id))) {
           const isAudioLane = AUDIO_TRACK_KEYS.includes(lane.key);
           const waveCanvas = document.createElement('canvas');
           waveCanvas.className = 'tl-clip-waveform';
@@ -3914,6 +4024,9 @@
         }
 
         lane.el.appendChild(clipEl);
+        if (lane.key === 'track1' && clipEl.classList.contains('has-thumb')) {
+          layoutClipEndFrame(clipEl, src, clip, widthPx);
+        }
       }
 
       if (lane.key === 'track1' && clips.length > 1) {
@@ -5649,7 +5762,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.2.1').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.2.2').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;

@@ -1229,6 +1229,39 @@ code {
   display: block;
 }
 
+.tl-clip.v1.has-thumb {
+  background: #444444;
+}
+
+[data-theme="light"] .tl-clip.v1.has-thumb {
+  background: #BBBBBB;
+}
+
+.tl-clip-lastframe {
+  position: absolute;
+  right: 0;
+  top: 0;
+  height: 100%;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+  display: none;
+}
+
+.tl-clip-lastframe.ready {
+  display: block;
+}
+
+.tl-clip-lastframe img {
+  position: absolute;
+  right: 0;
+  top: 0;
+  height: 100%;
+  max-width: none;
+  display: block;
+  user-select: none;
+}
+
 .tl-clip.v1.has-thumb::after {
   content: "";
   position: absolute;
