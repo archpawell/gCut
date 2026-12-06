@@ -9,24 +9,43 @@
   const AUDIO_TRACK_KEYS = ['track2', 'track3', 'track4'];
   const ALL_TRACK_KEYS = ['track1', 'track2', 'track3', 'track4'];
   const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+  const THREE_CIRCLES_SVG =
+    '<svg class="project-svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">' +
+    '<circle cx="12" cy="7.6" r="5" />' +
+    '<circle cx="8.4" cy="14.3" r="5" />' +
+    '<circle cx="15.6" cy="14.3" r="5" />' +
+    '</svg>';
+  const MERGED_ICON_SVG =
+    '<svg class="project-svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M9 6.5 L12 3.5 L15 6.5" />' +
+    '<path d="M7.7 13.5 C10.4 13.5 12 11.4 12 7.5 L12 3.5" />' +
+    '<path d="M16.3 13.5 C13.6 13.5 12.4 11.6 12.1 8.8" />' +
+    '<path d="M12 16.6 V11.4" />' +
+    '<circle cx="5.5" cy="13.5" r="2.2" />' +
+    '<circle cx="18.5" cy="13.5" r="2.2" />' +
+    '<circle cx="12" cy="18.8" r="2.2" />' +
+    '</svg>';
 
   // -------------------------------------------------------------------------
   // State
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.1.0',
+      version: '1.2.0',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
       hwSupport: { h264_videotoolbox: false, hevc_videotoolbox: false },
       downloadsDir: '',
     },
-    appVersion: '1.1.0',
+    appVersion: '1.2.0',
     changelog: [],
     updateInfo: null,
     updateCheckTimer: null,
     sourcesFilterText: '',
+    sourcesUsageFilter: 'all',
+    sourcesTypeFilter: 'all',
+    pendingMergeSourceProject: null,
     project: null,
     projectsList: [],
     historyByProject: new Map(), // projectId -> { undo: string[], redo: string[] }
@@ -122,6 +141,8 @@
     addFromDiskBtn: document.getElementById('addFromDiskBtn'),
     sourcesSearchInput: document.getElementById('sourcesSearchInput'),
     sourcesSearchClearBtn: document.getElementById('sourcesSearchClearBtn'),
+    sourcesUsageFilterGroup: document.getElementById('sourcesUsageFilterGroup'),
+    sourcesTypeFilterGroup: document.getElementById('sourcesTypeFilterGroup'),
     finderDropZone: document.getElementById('finderDropZone'),
     finderFileInput: document.getElementById('finderFileInput'),
     sourcesList: document.getElementById('sourcesList'),
@@ -339,6 +360,13 @@
     cancelExtractAudioBtn: document.getElementById('cancelExtractAudioBtn'),
     confirmExtractAudioBtn: document.getElementById('confirmExtractAudioBtn'),
 
+    mergeProjectModal: document.getElementById('mergeProjectModal'),
+    mergeProjectModalTitle: document.getElementById('mergeProjectModalTitle'),
+    closeMergeProjectModalBtn: document.getElementById('closeMergeProjectModalBtn'),
+    mergeProjectSourceSummary: document.getElementById('mergeProjectSourceSummary'),
+    mergeTargetList: document.getElementById('mergeTargetList'),
+    cancelMergeProjectBtn: document.getElementById('cancelMergeProjectBtn'),
+
     changelogModal: document.getElementById('changelogModal'),
     closeChangelogModalBtn: document.getElementById('closeChangelogModalBtn'),
     changelogFooterCloseBtn: document.getElementById('changelogFooterCloseBtn'),
@@ -475,6 +503,16 @@
       track3: Boolean(rawMuted.track3),
       track4: Boolean(rawMuted.track4),
     };
+    const rawMerged = project.mergedInto && typeof project.mergedInto === 'object' ? project.mergedInto : null;
+    project.mergedInto =
+      rawMerged && typeof rawMerged.projectId === 'string' && rawMerged.projectId.trim()
+        ? {
+            projectId: rawMerged.projectId.trim(),
+            projectName: String(rawMerged.projectName || 'Untitled Project').trim() || 'Untitled Project',
+            mergedAt: String(rawMerged.mergedAt || ''),
+          }
+        : null;
+    project.isMergeTarget = project.mergedInto ? false : Boolean(project.isMergeTarget);
     project.transitions = Array.isArray(project.transitions)
       ? project.transitions
           .filter(
@@ -1191,8 +1229,11 @@
     closeTransitionPopover();
     state.playheadFrame = 0;
     state.sourcesFilterText = '';
+    state.sourcesUsageFilter = 'all';
+    state.sourcesTypeFilter = 'all';
     if (el.sourcesSearchInput) el.sourcesSearchInput.value = '';
     if (el.sourcesSearchClearBtn) el.sourcesSearchClearBtn.classList.add('hidden');
+    syncSourcesFilterButtons();
     localStorage.setItem('montage_last_project', project.id);
 
     repackTrack1();
@@ -1225,17 +1266,33 @@
       row.className = `project-row ${state.project?.id === proj.id ? 'active' : ''}`;
 
       const modDate = proj.updatedAt ? new Date(proj.updatedAt).toLocaleString() : 'Unknown';
-      const info = document.createElement('div');
-      info.className = 'project-row-info';
-      info.innerHTML = `
-        <strong>${escapeHtml(proj.name)}</strong>
-        <span>Modified: ${escapeHtml(modDate)} • ${proj.clipCount} clips • ${formatDurationShort(proj.durationSec)}</span>
-      `;
+      const clipLabel = proj.clipCount === 1 ? 'clip' : 'clips';
 
+      // Line 1: Clickable project name (opens project)
+      const header = document.createElement('div');
+      header.className = 'project-row-header';
+      const nameBtn = document.createElement('button');
+      nameBtn.type = 'button';
+      nameBtn.className = 'project-name-btn';
+      nameBtn.title = `Open "${proj.name}"`;
+      nameBtn.textContent = proj.name;
+      nameBtn.onclick = async () => {
+        await loadProject(proj.id);
+        closeProjectsModal();
+      };
+      header.appendChild(nameBtn);
+
+      // Line 2: Modified, length, number of clips
+      const metaLine = document.createElement('div');
+      metaLine.className = 'project-row-meta';
+      metaLine.textContent = `Modified: ${modDate} • ${formatDurationShort(proj.durationSec)} • ${proj.clipCount} ${clipLabel}`;
+
+      // Line 3: All buttons
       const actions = document.createElement('div');
       actions.className = 'project-row-actions';
 
       const openBtn = document.createElement('button');
+      openBtn.type = 'button';
       openBtn.className = 'btn btn-tonal btn-sm';
       openBtn.innerHTML = '<span class="material-symbols-rounded">folder_open</span><span>Open</span>';
       openBtn.onclick = async () => {
@@ -1243,7 +1300,42 @@
         closeProjectsModal();
       };
 
+      const addToProjBtn = document.createElement('button');
+      addToProjBtn.type = 'button';
+      addToProjBtn.className = 'btn btn-outlined btn-sm project-add-btn';
+      addToProjBtn.textContent = '+ Project';
+      if (proj.isMergeTarget) {
+        addToProjBtn.disabled = true;
+        addToProjBtn.title = '3-circle projects cannot be added to other projects. Remove the 3-circle mark first.';
+      } else {
+        addToProjBtn.title = 'Add this project (in-use assets & timeline) to the end of a marked (3-circle) project';
+        addToProjBtn.onclick = () => openMergeProjectModal(proj);
+      }
+
+      let statusActionBtn;
+      if (proj.mergedInto && proj.mergedInto.projectId) {
+        statusActionBtn = document.createElement('button');
+        statusActionBtn.type = 'button';
+        statusActionBtn.className = 'icon-btn icon-btn-sm project-merged-btn';
+        statusActionBtn.title = `Merged into "${proj.mergedInto.projectName}" — Click to clear merged status`;
+        statusActionBtn.setAttribute('aria-label', `Merged into ${proj.mergedInto.projectName}`);
+        statusActionBtn.innerHTML = MERGED_ICON_SVG;
+        statusActionBtn.onclick = () => resetProjectMergedStatus(proj, statusActionBtn);
+      } else {
+        statusActionBtn = document.createElement('button');
+        statusActionBtn.type = 'button';
+        statusActionBtn.className = `icon-btn icon-btn-sm project-target-btn${proj.isMergeTarget ? ' active' : ''}`;
+        statusActionBtn.setAttribute('aria-pressed', proj.isMergeTarget ? 'true' : 'false');
+        statusActionBtn.title = proj.isMergeTarget
+          ? 'Marked (3-circle) merge target — Click to unmark'
+          : 'Mark (3-circle) so other projects can be added to this project';
+        statusActionBtn.setAttribute('aria-label', 'Toggle merge target mark');
+        statusActionBtn.innerHTML = THREE_CIRCLES_SVG;
+        statusActionBtn.onclick = () => toggleProjectMergeTarget(proj, statusActionBtn);
+      }
+
       const dupBtn = document.createElement('button');
+      dupBtn.type = 'button';
       dupBtn.className = 'btn btn-outlined btn-sm';
       dupBtn.title = 'Duplicate with APFS Hardlinks';
       dupBtn.innerHTML = '<span class="material-symbols-rounded">content_copy</span><span>Duplicate</span>';
@@ -1258,6 +1350,7 @@
       };
 
       const renameBtn = document.createElement('button');
+      renameBtn.type = 'button';
       renameBtn.className = 'icon-btn icon-btn-sm';
       renameBtn.title = 'Rename Project';
       renameBtn.innerHTML = '<span class="material-symbols-rounded">edit</span>';
@@ -1281,12 +1374,14 @@
       };
 
       const zipBtn = document.createElement('button');
+      zipBtn.type = 'button';
       zipBtn.className = 'btn btn-outlined btn-sm';
       zipBtn.title = 'Export Project ZIP (in-use assets only, excludes rendered MP4s)';
-      zipBtn.innerHTML = '<span class="material-symbols-rounded">folder_zip</span><span>Export ZIP</span>';
+      zipBtn.innerHTML = '<span class="material-symbols-rounded">folder_zip</span><span>Export</span>';
       zipBtn.onclick = () => exportProjectZip(proj, zipBtn);
 
       const delBtn = document.createElement('button');
+      delBtn.type = 'button';
       delBtn.className = 'icon-btn icon-btn-sm';
       delBtn.title = 'Delete Project';
       delBtn.style.color = 'var(--accent-red)';
@@ -1308,9 +1403,140 @@
         }
       };
 
-      actions.append(openBtn, dupBtn, zipBtn, renameBtn, delBtn);
-      row.append(info, actions);
+      actions.append(openBtn, addToProjBtn, statusActionBtn, dupBtn, zipBtn, renameBtn, delBtn);
+      row.append(header, metaLine, actions);
       el.projectsList.appendChild(row);
+    }
+  }
+
+  async function toggleProjectMergeTarget(proj, triggerBtn = null) {
+    if (!proj || !proj.id) return;
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+      const nextVal = !Boolean(proj.isMergeTarget);
+      const { project } = await apiJson(`/api/projects/${encodeURIComponent(proj.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isMergeTarget: nextVal }),
+      });
+      if (state.project?.id === proj.id) {
+        state.project.isMergeTarget = Boolean(project.isMergeTarget);
+      }
+      await refreshProjectsModalList();
+      showToast(
+        project.isMergeTarget
+          ? `"${proj.name}" marked with 3-circle icon (can receive + Project merges)`
+          : `Removed 3-circle mark from "${proj.name}"`,
+        'info'
+      );
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  async function resetProjectMergedStatus(proj, triggerBtn = null) {
+    if (!proj || !proj.id || !proj.mergedInto) return;
+    const confirmed = window.confirm(
+      `Clear merged indicator ("Merged into ${proj.mergedInto.projectName}") on "${proj.name}"?\nTimeline clips and media files remain untouched.`
+    );
+    if (!confirmed) return;
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+      await apiJson(`/api/projects/${encodeURIComponent(proj.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mergedInto: null }),
+      });
+      if (state.project?.id === proj.id) {
+        state.project.mergedInto = null;
+      }
+      await refreshProjectsModalList();
+      showToast(`Cleared merged indicator on "${proj.name}"`, 'info');
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  function closeMergeProjectModal() {
+    state.pendingMergeSourceProject = null;
+    el.mergeProjectModal?.classList.add('hidden');
+  }
+
+  function openMergeProjectModal(sourceProj) {
+    if (!sourceProj || !sourceProj.id) return;
+    if (sourceProj.isMergeTarget) {
+      showToast('Marked (3-circle) projects cannot be added to other projects. Remove the 3-circle mark first.', 'warn');
+      return;
+    }
+    state.pendingMergeSourceProject = sourceProj;
+    if (el.mergeProjectModalTitle) {
+      el.mergeProjectModalTitle.textContent = `Add "${sourceProj.name}" to Project`;
+    }
+    if (el.mergeProjectSourceSummary) {
+      const clipLabel = sourceProj.clipCount === 1 ? 'clip' : 'clips';
+      el.mergeProjectSourceSummary.textContent = `Select a marked (3-circle) project to append "${sourceProj.name}" (${formatDurationShort(sourceProj.durationSec)}, ${sourceProj.clipCount} ${clipLabel}) to the end of its timeline. "${sourceProj.name}" will remain unchanged.`;
+    }
+    if (el.mergeTargetList) {
+      const targets = (state.projectsList || []).filter(
+        (p) => p && p.id !== sourceProj.id && Boolean(p.isMergeTarget)
+      );
+      el.mergeTargetList.innerHTML = '';
+      if (targets.length === 0) {
+        el.mergeTargetList.innerHTML =
+          '<div class="empty-hint">No 3-circle marked target projects available yet. Close this dialog and click the 3-circle icon on a destination project first.</div>';
+      } else {
+        for (const target of targets) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'merge-target-row';
+          const clipWord = target.clipCount === 1 ? 'clip' : 'clips';
+          const modDate = target.updatedAt ? new Date(target.updatedAt).toLocaleString() : 'Unknown';
+          btn.innerHTML = `
+            <div class="merge-target-info">
+              <strong>${escapeHtml(target.name)}</strong>
+              <span>Modified: ${escapeHtml(modDate)} • ${formatDurationShort(target.durationSec)} • ${target.clipCount} ${clipWord}</span>
+            </div>
+            <span class="btn btn-primary btn-sm">+ Add Here</span>
+          `;
+          btn.onclick = () => mergeProjectIntoTarget(sourceProj, target, btn);
+          el.mergeTargetList.appendChild(btn);
+        }
+      }
+    }
+    el.mergeProjectModal?.classList.remove('hidden');
+  }
+
+  async function mergeProjectIntoTarget(sourceProj, targetProj, triggerBtn = null) {
+    if (!sourceProj || !targetProj) return;
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+      if (
+        state.isDirty &&
+        state.project &&
+        (state.project.id === sourceProj.id || state.project.id === targetProj.id)
+      ) {
+        await flushProjectSaveNow();
+      }
+      const res = await apiJson(`/api/projects/${encodeURIComponent(sourceProj.id)}/merge-into`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetProjectId: targetProj.id }),
+      });
+      state.historyByProject.delete(targetProj.id);
+      closeMergeProjectModal();
+      el.projectsModal?.classList.add('hidden');
+      await loadProject(targetProj.id);
+      showToast(
+        `Added "${sourceProj.name}" to "${targetProj.name}" (${res.addedClipsCount} clips, +${res.addedSourcesCount} in-use sources)`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err.message || 'Failed to add project', 'error');
+      if (triggerBtn) triggerBtn.disabled = false;
     }
   }
 
@@ -1517,18 +1743,45 @@
     }
   }
 
+  function syncSourcesFilterButtons() {
+    if (el.sourcesUsageFilterGroup) {
+      el.sourcesUsageFilterGroup.querySelectorAll('[data-usage-filter]').forEach((btn) => {
+        btn.classList.toggle('active', (btn.dataset.usageFilter || 'all') === (state.sourcesUsageFilter || 'all'));
+      });
+    }
+    if (el.sourcesTypeFilterGroup) {
+      el.sourcesTypeFilterGroup.querySelectorAll('[data-type-filter]').forEach((btn) => {
+        btn.classList.toggle('active', (btn.dataset.typeFilter || 'all') === (state.sourcesTypeFilter || 'all'));
+      });
+    }
+  }
+
   function renderSourcesList() {
     if (!state.project) return;
     const sources = state.project.sources || [];
     const query = String(state.sourcesFilterText || '').trim().toLowerCase();
-    const filteredSources = query
-      ? sources.filter((s) => String(s.name || '').toLowerCase().includes(query))
-      : sources;
+    const usageFilter = state.sourcesUsageFilter || 'all';
+    const typeFilter = state.sourcesTypeFilter || 'all';
+    const hasActiveFilter = query.length > 0 || usageFilter !== 'all' || typeFilter !== 'all';
+
+    const filteredSources = sources.filter((s) => {
+      if (!s) return false;
+      if (query && !String(s.name || '').toLowerCase().includes(query)) return false;
+      if (typeFilter === 'video' && s.mediaType !== 'video') return false;
+      if (typeFilter === 'audio' && s.mediaType !== 'audio') return false;
+      if (usageFilter !== 'all') {
+        const used = isSourceUsedOnTimeline(s.id);
+        if (usageFilter === 'used' && !used) return false;
+        if (usageFilter === 'unused' && used) return false;
+      }
+      return true;
+    });
 
     if (el.sourcesSearchClearBtn) {
       el.sourcesSearchClearBtn.classList.toggle('hidden', query.length === 0);
     }
-    el.sourceCountPill.textContent = query
+    syncSourcesFilterButtons();
+    el.sourceCountPill.textContent = hasActiveFilter
       ? `${filteredSources.length}/${sources.length}`
       : String(sources.length);
     el.sourcesList.innerHTML = '';
@@ -1539,7 +1792,10 @@
     }
 
     if (filteredSources.length === 0) {
-      el.sourcesList.innerHTML = `<div class="empty-hint">No sources matching "${escapeHtml(state.sourcesFilterText.trim())}".</div>`;
+      const msg = query
+        ? `No sources matching "${escapeHtml(state.sourcesFilterText.trim())}" with current filters.`
+        : 'No sources matching the selected filters.';
+      el.sourcesList.innerHTML = `<div class="empty-hint">${msg}</div>`;
       return;
     }
 
@@ -4752,7 +5008,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.1.0').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.2.0').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -6243,6 +6499,39 @@
       };
     }
 
+    // Sources 3-Position Usage & Media Type Filters
+    if (el.sourcesUsageFilterGroup) {
+      el.sourcesUsageFilterGroup.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-usage-filter]');
+        if (!btn) return;
+        state.sourcesUsageFilter = btn.dataset.usageFilter || 'all';
+        syncSourcesFilterButtons();
+        renderSourcesList();
+      });
+    }
+    if (el.sourcesTypeFilterGroup) {
+      el.sourcesTypeFilterGroup.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-type-filter]');
+        if (!btn) return;
+        state.sourcesTypeFilter = btn.dataset.typeFilter || 'all';
+        syncSourcesFilterButtons();
+        renderSourcesList();
+      });
+    }
+
+    // Add to Project (Merge Target Picker Modal)
+    if (el.closeMergeProjectModalBtn) {
+      el.closeMergeProjectModalBtn.onclick = closeMergeProjectModal;
+    }
+    if (el.cancelMergeProjectBtn) {
+      el.cancelMergeProjectBtn.onclick = closeMergeProjectModal;
+    }
+    if (el.mergeProjectModal) {
+      el.mergeProjectModal.addEventListener('mousedown', (e) => {
+        if (e.target === el.mergeProjectModal) closeMergeProjectModal();
+      });
+    }
+
     // Audio Track Mute Toggles (A1 / A2 / A3)
     if (el.trackBtnA1) {
       el.trackBtnA1.onclick = () => toggleTrackMute('track2');
@@ -6374,6 +6663,11 @@
           showFullscreenHudTemporarily();
         }
         return; // Ignore timeline editing hotkeys while in full screen
+      }
+
+      if (e.key === 'Escape' && el.mergeProjectModal && !el.mergeProjectModal.classList.contains('hidden')) {
+        closeMergeProjectModal();
+        return;
       }
 
       if (e.key === 'Escape' && el.changelogModal && !el.changelogModal.classList.contains('hidden')) {

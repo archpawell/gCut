@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261206b" />
+  <link rel="stylesheet" href="/styles.css?v=20261206c" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -28,7 +28,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.1.0</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.2.0</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -127,6 +127,20 @@
           <button id="sourcesSearchClearBtn" type="button" class="sources-search-clear hidden" title="Clear filter" aria-label="Clear filter">
             <span class="material-symbols-rounded">close</span>
           </button>
+        </div>
+
+        <!-- Sources Usage & Media Type Filters -->
+        <div class="sources-filters-bar">
+          <div id="sourcesUsageFilterGroup" class="sources-seg-group" role="group" aria-label="Filter sources by usage">
+            <button type="button" class="sources-seg-btn active" data-usage-filter="all">All</button>
+            <button type="button" class="sources-seg-btn" data-usage-filter="used">Used</button>
+            <button type="button" class="sources-seg-btn" data-usage-filter="unused">Unused</button>
+          </div>
+          <div id="sourcesTypeFilterGroup" class="sources-seg-group" role="group" aria-label="Filter sources by media type">
+            <button type="button" class="sources-seg-btn active" data-type-filter="all">ALL</button>
+            <button type="button" class="sources-seg-btn" data-type-filter="video">VID</button>
+            <button type="button" class="sources-seg-btn" data-type-filter="audio">AUD</button>
+          </div>
         </div>
 
         <!-- Finder Drag-and-Drop Dropzone -->
@@ -985,6 +999,29 @@
     </div>
   </div>
 
+  <!-- Modal 9B: Add Project to Marked (3-Circle) Target Project -->
+  <div id="mergeProjectModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="mergeProjectModalTitle">
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <div class="modal-title-row">
+          <span class="material-symbols-rounded" style="color:var(--accent-blue)">playlist_add</span>
+          <h3 id="mergeProjectModalTitle">Add to Project</h3>
+        </div>
+        <button id="closeMergeProjectModalBtn" type="button" class="icon-btn icon-btn-sm" title="Close">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p id="mergeProjectSourceSummary" class="drop-action-summary"></p>
+        <div id="mergeTargetList" class="merge-target-list"></div>
+      </div>
+      <div class="modal-footer">
+        <span>Only projects marked with the 3-circle icon appear below</span>
+        <button id="cancelMergeProjectBtn" type="button" class="btn btn-outlined">Cancel</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal 10: Version History & Changelog -->
   <div id="changelogModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="changelogModalTitle">
     <div class="modal-card modal-lg">
@@ -992,7 +1029,7 @@
         <div class="modal-title-row">
           <span class="material-symbols-rounded" style="color:var(--accent-blue)">history_edu</span>
           <h3 id="changelogModalTitle">gCut Changelog</h3>
-          <span id="changelogCurrentPill" class="version-pill">v1.1.0</span>
+          <span id="changelogCurrentPill" class="version-pill">v1.2.0</span>
         </div>
         <button id="closeChangelogModalBtn" type="button" class="icon-btn icon-btn-sm" title="Close">
           <span class="material-symbols-rounded">close</span>
@@ -1043,6 +1080,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261206b"></script>
+  <script src="/app.js?v=20261206c"></script>
 </body>
 </html>

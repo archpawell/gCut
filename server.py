@@ -59,7 +59,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.1.0',
+        'version': '1.2.0',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -68,7 +68,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.1.0').lstrip('vV').strip() or '1.1.0'
+                ver = str(data.get('version') or '1.2.0').lstrip('vV').strip() or '1.2.0'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -545,6 +545,36 @@ def normalize_track_muted(raw):
     return {tk: bool(src.get(tk)) for tk in AUDIO_TRACK_KEYS}
 
 
+def normalize_merged_into(raw):
+    if not isinstance(raw, dict):
+        return None
+    pid = raw.get('projectId')
+    if not isinstance(pid, str) or not pid.strip():
+        return None
+    pname = str(raw.get('projectName') or 'Untitled Project').strip() or 'Untitled Project'
+    return {
+        'projectId': pid.strip(),
+        'projectName': pname,
+        'mergedAt': str(raw.get('mergedAt') or ''),
+    }
+
+
+def compute_audio_max_end_frame(tracks):
+    if not isinstance(tracks, dict):
+        return 0
+    max_end = 0
+    for tk in AUDIO_TRACK_KEYS:
+        for c in (tracks.get(tk) if isinstance(tracks.get(tk), list) else []):
+            if not isinstance(c, dict):
+                continue
+            start_f = max(0, js_round(to_number(c.get('timelineStartFrame'), 0)))
+            in_f = max(0, js_round(to_number(c.get('inFrame'), 0)))
+            out_f = js_round(to_number(c.get('outFrame'), in_f + 1))
+            dur_f = max(1, out_f - in_f)
+            max_end = max(max_end, start_f + dur_f)
+    return max_end
+
+
 def normalize_project_data(project):
     if not isinstance(project, dict):
         return project
@@ -572,6 +602,8 @@ def normalize_project_data(project):
         tracks[tk] = tracks.get(tk) if isinstance(tracks.get(tk), list) else []
 
     project['trackMuted'] = normalize_track_muted(project.get('trackMuted'))
+    project['mergedInto'] = normalize_merged_into(project.get('mergedInto'))
+    project['isMergeTarget'] = False if project['mergedInto'] else bool(project.get('isMergeTarget'))
 
     raw_trans = project.get('transitions')
     norm_trans = []
@@ -605,6 +637,8 @@ def make_default_project(project_id, name):
         'snapEnabled': True,
         'rippleSyncAudio': False,
         'trackMuted': {'track2': False, 'track3': False, 'track4': False},
+        'isMergeTarget': False,
+        'mergedInto': None,
         'sources': [],
         'tracks': {
             'track1': [],
@@ -1863,6 +1897,7 @@ def _run_extract_audio_worker(job_id, paths_obj, source_path, target_name, targe
 
 RE_PROJECT_ROOT = re.compile(r'^/api/projects/([^/]+)$')
 RE_PROJECT_DUPLICATE = re.compile(r'^/api/projects/([^/]+)/duplicate$')
+RE_PROJECT_MERGE_INTO = re.compile(r'^/api/projects/([^/]+)/merge-into$')
 RE_PROJECT_EXPORT_ZIP = re.compile(r'^/api/projects/([^/]+)/export-zip$')
 RE_PROJECT_SOURCES_UPLOAD = re.compile(r'^/api/projects/([^/]+)/sources/upload$')
 RE_PROJECT_SOURCES_LINK = re.compile(r'^/api/projects/([^/]+)/sources/link$')
@@ -2154,6 +2189,10 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         m = RE_PROJECT_DUPLICATE.match(req_path)
         if m:
             return self._handle_duplicate_project(urllib.parse.unquote(m.group(1)))
+
+        m = RE_PROJECT_MERGE_INTO.match(req_path)
+        if m:
+            return self._handle_merge_into_project(urllib.parse.unquote(m.group(1)))
 
         m = RE_PROJECT_SOURCES_UPLOAD.match(req_path)
         if m:
@@ -2556,6 +2595,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                         clip_count = len(t1) + len(t2) + len(t3) + len(t4)
                         total_frames = compute_track1_duration_frames(t1, project.get('transitions') or [])
                         sources = project.get('sources') if isinstance(project.get('sources'), list) else []
+                        merged_into = normalize_merged_into(project.get('mergedInto'))
                         proj_list.append({
                             'id': project.get('id') or entry.name,
                             'name': project.get('name') or 'Untitled Project',
@@ -2564,6 +2604,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                             'clipCount': clip_count,
                             'sourceCount': len(sources),
                             'durationSec': round(total_frames / float(FPS), 2),
+                            'isMergeTarget': False if merged_into else bool(project.get('isMergeTarget')),
+                            'mergedInto': merged_into,
                         })
                     except Exception:
                         # Skip malformed directory
@@ -2674,15 +2716,40 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 self._drain_request_body()
                 return self.send_json(404, {'error': 'Project not found'})
             body = self.read_json_body()
-            new_name = str(body.get('name') or '').strip()
-            if not new_name:
-                return self.send_json(400, {'error': 'Project name is required'})
+            if not isinstance(body, dict):
+                body = {}
+            has_name = 'name' in body
+            has_target = 'isMergeTarget' in body
+            has_merged = 'mergedInto' in body
+            if not has_name and not has_target and not has_merged:
+                return self.send_json(400, {'error': 'No valid fields provided to update'})
+
+            new_name = None
+            if has_name:
+                new_name = str(body.get('name') or '').strip()
+                if not new_name:
+                    return self.send_json(400, {'error': 'Project name is required'})
+            if has_target and not isinstance(body.get('isMergeTarget'), bool):
+                return self.send_json(400, {'error': 'isMergeTarget must be a boolean'})
+            if has_merged and body.get('mergedInto') is not None:
+                return self.send_json(400, {'error': 'mergedInto can only be cleared with null'})
+
             with project_write_lock:
                 project = read_project_json(paths_obj)
                 if not project:
                     return self.send_json(404, {'error': 'Project not found'})
-                project['name'] = new_name
-                project['updatedAt'] = iso_now()
+                normalize_project_data(project)
+                if has_merged and body.get('mergedInto') is None:
+                    project['mergedInto'] = None
+                if has_target:
+                    if body['isMergeTarget'] and project.get('mergedInto'):
+                        return self.send_json(400, {'error': 'Clear merged status before marking as a 3-circle target project'})
+                    project['isMergeTarget'] = bool(body['isMergeTarget'])
+                if has_name:
+                    project['name'] = new_name
+                    project['updatedAt'] = iso_now()
+                normalize_project_data(project)
+                verify_project_sources(project)
                 write_project_json_atomic(paths_obj, project)
                 return self.send_json(200, {'project': project})
         except Exception as exc:
@@ -2727,6 +2794,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             cloned['name'] = '{} (Copy)'.format(orig_project.get('name') or 'Untitled')
             cloned['createdAt'] = now
             cloned['updatedAt'] = now
+            cloned['isMergeTarget'] = False
+            cloned['mergedInto'] = None
 
             old_sources_prefix = os.path.abspath(src_paths['sourcesDir']) + os.sep
             old_cache_url = '/api/projects/{}/cache/'.format(src_paths['id'])
@@ -2747,9 +2816,197 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 new_sources.append(updated_src)
             cloned['sources'] = new_sources
 
+            normalize_project_data(cloned)
             verify_project_sources(cloned)
             write_project_json_atomic(dest_paths, cloned)
             return self.send_json(201, {'project': cloned})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_merge_into_project(self, src_id):
+        src_paths = get_project_paths(src_id)
+        if not src_paths:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid source project id'})
+        try:
+            body = self.read_json_body()
+            if not isinstance(body, dict):
+                body = {}
+            target_id = body.get('targetProjectId')
+            dst_paths = get_project_paths(target_id)
+            if not dst_paths:
+                return self.send_json(400, {'error': 'Invalid target project id'})
+            if src_paths['id'] == dst_paths['id']:
+                return self.send_json(400, {'error': 'Cannot add a project into itself'})
+
+            with project_write_lock:
+                src_proj = read_project_json(src_paths)
+                if not src_proj:
+                    return self.send_json(404, {'error': 'Source project not found'})
+                dst_proj = read_project_json(dst_paths)
+                if not dst_proj:
+                    return self.send_json(404, {'error': 'Target project not found'})
+
+                normalize_project_data(src_proj)
+                normalize_project_data(dst_proj)
+
+                if src_proj.get('isMergeTarget'):
+                    return self.send_json(400, {
+                        'error': 'Marked (3-circle) projects cannot be added to another project. Remove the 3-circle mark first.'
+                    })
+                if not dst_proj.get('isMergeTarget'):
+                    return self.send_json(400, {
+                        'error': 'Target project must be marked with the 3-circle icon first.'
+                    })
+
+                src_tracks = src_proj.get('tracks') or {}
+                src_clip_total = sum(len(src_tracks.get(tk) or []) for tk in ALL_TRACK_KEYS)
+                if src_clip_total == 0:
+                    return self.send_json(400, {'error': 'Source project has no timeline clips to add.'})
+
+                ensure_project_dirs(dst_paths)
+
+                dst_tracks = dst_proj['tracks']
+                dst_video_frames = compute_track1_duration_frames(
+                    dst_tracks.get('track1') or [],
+                    dst_proj.get('transitions') or [],
+                )
+                if dst_video_frames > 0 or len(src_tracks.get('track1') or []) > 0:
+                    offset_frames = dst_video_frames
+                else:
+                    offset_frames = compute_audio_max_end_frame(dst_tracks)
+
+                used_ids = collect_used_source_ids(src_proj)
+                old_sources_prefix = os.path.abspath(src_paths['sourcesDir']) + os.sep
+                source_id_map = {}
+
+                for src in (src_proj.get('sources') or []):
+                    if not isinstance(src, dict):
+                        continue
+                    old_sid = src.get('id')
+                    if not old_sid or old_sid not in used_ids:
+                        continue
+                    new_sid = generate_id('src', 6)
+                    source_id_map[old_sid] = new_sid
+
+                    new_src = copy.deepcopy(src)
+                    new_src['id'] = new_sid
+
+                    raw_path = str(new_src.get('path') or '')
+                    is_local_copy = bool(
+                        raw_path
+                        and os.path.isfile(raw_path)
+                        and (
+                            os.path.abspath(raw_path).startswith(old_sources_prefix)
+                            or new_src.get('storageType') == 'copied'
+                        )
+                    )
+                    if is_local_copy:
+                        dest_file = get_unique_dest_path(dst_paths['sourcesDir'], os.path.basename(raw_path))
+                        try:
+                            os.link(raw_path, dest_file)
+                        except OSError:
+                            shutil.copy2(raw_path, dest_file)
+                        new_src['path'] = dest_file
+                        new_src['storageType'] = 'copied'
+                        new_src['missing'] = False
+
+                    for url_key in ('thumbnailUrl', 'peaksUrl'):
+                        raw_url = new_src.get(url_key)
+                        if isinstance(raw_url, str) and raw_url:
+                            cf = os.path.basename(urllib.parse.unquote(raw_url.split('?', 1)[0]))
+                            src_cache_file = os.path.join(src_paths['cacheDir'], cf) if cf else ''
+                            if src_cache_file and os.path.isfile(src_cache_file):
+                                raw_dst_cache = cf.replace(old_sid, new_sid) if old_sid in cf else '{}_{}'.format(new_sid, cf)
+                                dst_cache_path = get_unique_dest_path(dst_paths['cacheDir'], raw_dst_cache)
+                                shutil.copy2(src_cache_file, dst_cache_path)
+                                new_src[url_key] = '/api/projects/{}/cache/{}'.format(
+                                    dst_paths['id'],
+                                    urllib.parse.quote(os.path.basename(dst_cache_path)),
+                                )
+                            else:
+                                new_src[url_key] = None
+
+                    dst_proj['sources'].append(new_src)
+
+                clip_id_map = {}
+                added_clips_count = 0
+
+                for clip in (src_tracks.get('track1') or []):
+                    if not isinstance(clip, dict):
+                        continue
+                    old_cid = clip.get('id')
+                    new_cid = generate_id('clip', 6)
+                    if isinstance(old_cid, str) and old_cid:
+                        clip_id_map[old_cid] = new_cid
+                    new_clip = copy.deepcopy(clip)
+                    new_clip['id'] = new_cid
+                    old_sid = new_clip.get('sourceId')
+                    if old_sid in source_id_map:
+                        new_clip['sourceId'] = source_id_map[old_sid]
+                    dst_tracks['track1'].append(new_clip)
+                    added_clips_count += 1
+
+                for tk in AUDIO_TRACK_KEYS:
+                    for clip in (src_tracks.get(tk) or []):
+                        if not isinstance(clip, dict):
+                            continue
+                        old_cid = clip.get('id')
+                        new_cid = generate_id('clip', 6)
+                        if isinstance(old_cid, str) and old_cid:
+                            clip_id_map[old_cid] = new_cid
+                        new_clip = copy.deepcopy(clip)
+                        new_clip['id'] = new_cid
+                        old_sid = new_clip.get('sourceId')
+                        if old_sid in source_id_map:
+                            new_clip['sourceId'] = source_id_map[old_sid]
+                        orig_start = max(0, js_round(to_number(new_clip.get('timelineStartFrame'), 0)))
+                        new_clip['timelineStartFrame'] = orig_start + offset_frames
+                        dst_tracks[tk].append(new_clip)
+                        added_clips_count += 1
+
+                for trans in (src_proj.get('transitions') or []):
+                    if not isinstance(trans, dict):
+                        continue
+                    f_id = clip_id_map.get(trans.get('fromClipId'))
+                    t_id = clip_id_map.get(trans.get('toClipId'))
+                    if f_id and t_id:
+                        new_trans = copy.deepcopy(trans)
+                        new_trans['fromClipId'] = f_id
+                        new_trans['toClipId'] = t_id
+                        dst_proj['transitions'].append(new_trans)
+
+                resolved_t1 = resolve_track1_layout_and_transitions(
+                    dst_tracks['track1'],
+                    dst_proj.get('transitions') or [],
+                )
+                for idx_c, r_clip in enumerate(resolved_t1.get('clips') or []):
+                    if idx_c < len(dst_tracks['track1']) and isinstance(dst_tracks['track1'][idx_c], dict):
+                        dst_tracks['track1'][idx_c]['timelineStartFrame'] = r_clip.get('timelineStartFrame', 0)
+
+                dst_proj['updatedAt'] = iso_now()
+                normalize_project_data(dst_proj)
+                verify_project_sources(dst_proj)
+                write_project_json_atomic(dst_paths, dst_proj)
+
+                src_proj['mergedInto'] = {
+                    'projectId': dst_paths['id'],
+                    'projectName': dst_proj.get('name') or 'Untitled Project',
+                    'mergedAt': iso_now(),
+                }
+                src_proj['isMergeTarget'] = False
+                normalize_project_data(src_proj)
+                verify_project_sources(src_proj)
+                write_project_json_atomic(src_paths, src_proj)
+
+                return self.send_json(200, {
+                    'ok': True,
+                    'targetProject': dst_proj,
+                    'sourceProject': src_proj,
+                    'addedSourcesCount': len(source_id_map),
+                    'addedClipsCount': added_clips_count,
+                    'offsetFrames': offset_frames,
+                })
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
 

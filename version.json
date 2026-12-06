@@ -1,11 +1,22 @@
 {
-  "version": "1.1.0",
+  "version": "1.2.0",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.2.0",
+      "type": "minor",
+      "date": "2026-12-06",
+      "title": "Projects Hub Redesign, Merge Projects (+ Project) & Sources Multi-Filter",
+      "changes": [
+        "Redesigned Projects Hub cards into a clean 3-line layout: clickable project name on line 1, Modified / length / clip count on line 2, and all action buttons on line 3 (with Export ZIP renamed to Export)",
+        "Added + Project merge workflow with a 3-circle merge-target toggle icon: only 3-circle marked projects can receive merged timelines, 3-circle projects cannot be added to other projects until unmarked, in-use assets & shifted timeline clips are appended without altering the source project, target project opens automatically after merge, and the source project displays the Merged icon in place of the 3-circle toggle",
+        "Added dual 3-position Sources filter selectors below the filename search bar (All | Used | Unused and ALL | VID | AUD) combinable simultaneously with filename search"
+      ]
+    },
     {
       "version": "1.1.0",
       "type": "minor",

@@ -334,6 +334,36 @@ function normalizeTrackMuted(raw) {
   };
 }
 
+function normalizeMergedInto(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const pid = typeof raw.projectId === 'string' ? raw.projectId.trim() : '';
+  if (!pid) return null;
+  const pname = String(raw.projectName || 'Untitled Project').trim() || 'Untitled Project';
+  return {
+    projectId: pid,
+    projectName: pname,
+    mergedAt: String(raw.mergedAt || ''),
+  };
+}
+
+function computeAudioMaxEndFrame(tracks) {
+  if (!tracks || typeof tracks !== 'object') return 0;
+  let maxEnd = 0;
+  for (const tk of AUDIO_TRACK_KEYS) {
+    const list = Array.isArray(tracks[tk]) ? tracks[tk] : [];
+    for (const c of list) {
+      if (!c || typeof c !== 'object') continue;
+      const startF = Math.max(0, Math.round(Number(c.timelineStartFrame) || 0));
+      const inF = Math.max(0, Math.round(Number(c.inFrame) || 0));
+      const rawOut = Number(c.outFrame);
+      const outF = Number.isFinite(rawOut) && rawOut > 0 ? Math.round(rawOut) : inF + 1;
+      const durF = Math.max(1, outF - inF);
+      maxEnd = Math.max(maxEnd, startF + durF);
+    }
+  }
+  return maxEnd;
+}
+
 function normalizeProjectData(project) {
   if (!project || typeof project !== 'object') return project;
   if (!project.tracks || typeof project.tracks !== 'object') {
@@ -356,6 +386,8 @@ function normalizeProjectData(project) {
     project.tracks[tk] = Array.isArray(project.tracks[tk]) ? project.tracks[tk] : [];
   }
   project.trackMuted = normalizeTrackMuted(project.trackMuted);
+  project.mergedInto = normalizeMergedInto(project.mergedInto);
+  project.isMergeTarget = project.mergedInto ? false : Boolean(project.isMergeTarget);
   project.transitions = Array.isArray(project.transitions)
     ? project.transitions.filter(
         (t) =>
@@ -385,6 +417,8 @@ function makeDefaultProject(id, name) {
     snapEnabled: true,
     rippleSyncAudio: false,
     trackMuted: { track2: false, track3: false, track4: false },
+    isMergeTarget: false,
+    mergedInto: null,
     sources: [],
     tracks: {
       track1: [],
@@ -667,7 +701,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.1.0',
+    version: '1.2.0',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -675,7 +709,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.1.0').replace(/^v/i, '').trim() || '1.1.0';
+        const version = String(data.version || '1.2.0').replace(/^v/i, '').trim() || '1.2.0';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -1268,6 +1302,7 @@ app.get('/api/projects', (_req, res) => {
           (Array.isArray(tracks.track3) ? tracks.track3.length : 0) +
           (Array.isArray(tracks.track4) ? tracks.track4.length : 0);
         const totalFrames = computeTrack1DurationFrames(tracks.track1 || [], project.transitions || []);
+        const mergedInto = normalizeMergedInto(project.mergedInto);
         list.push({
           id: project.id || entry.name,
           name: project.name || 'Untitled Project',
@@ -1276,6 +1311,8 @@ app.get('/api/projects', (_req, res) => {
           clipCount,
           sourceCount: Array.isArray(project.sources) ? project.sources.length : 0,
           durationSec: Number((totalFrames / FPS).toFixed(2)),
+          isMergeTarget: mergedInto ? false : Boolean(project.isMergeTarget),
+          mergedInto,
         });
       } catch {
         // Skip malformed directory
@@ -1596,10 +1633,40 @@ app.patch('/api/projects/:id', (req, res) => {
   try {
     const project = readProjectJson(pathsObj);
     if (!project) return res.status(404).json({ error: 'Project not found' });
-    const newName = (req.body?.name || '').trim();
-    if (!newName) return res.status(400).json({ error: 'Project name is required' });
-    project.name = newName;
-    project.updatedAt = new Date().toISOString();
+    normalizeProjectData(project);
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const hasName = Object.prototype.hasOwnProperty.call(body, 'name');
+    const hasTarget = Object.prototype.hasOwnProperty.call(body, 'isMergeTarget');
+    const hasMerged = Object.prototype.hasOwnProperty.call(body, 'mergedInto');
+
+    if (!hasName && !hasTarget && !hasMerged) {
+      return res.status(400).json({ error: 'No valid fields provided to update' });
+    }
+    if (hasName) {
+      const newName = String(body.name || '').trim();
+      if (!newName) return res.status(400).json({ error: 'Project name is required' });
+      project.name = newName;
+      project.updatedAt = new Date().toISOString();
+    }
+    if (hasMerged) {
+      if (body.mergedInto !== null) {
+        return res.status(400).json({ error: 'mergedInto can only be cleared with null' });
+      }
+      project.mergedInto = null;
+    }
+    if (hasTarget) {
+      if (typeof body.isMergeTarget !== 'boolean') {
+        return res.status(400).json({ error: 'isMergeTarget must be a boolean' });
+      }
+      if (body.isMergeTarget && project.mergedInto) {
+        return res.status(400).json({ error: 'Clear merged status before marking as a 3-circle target project' });
+      }
+      project.isMergeTarget = body.isMergeTarget;
+    }
+
+    normalizeProjectData(project);
+    verifyProjectSources(project);
     writeProjectJsonAtomic(pathsObj, project);
     res.json({ project });
   } catch (err) {
@@ -1649,6 +1716,8 @@ app.post('/api/projects/:id/duplicate', (req, res) => {
     cloned.name = `${origProject.name || 'Untitled'} (Copy)`;
     cloned.createdAt = now;
     cloned.updatedAt = now;
+    cloned.isMergeTarget = false;
+    cloned.mergedInto = null;
 
     const oldSourcesPrefix = path.resolve(srcPaths.sourcesDir) + path.sep;
     cloned.sources = (cloned.sources || []).map((src) => {
@@ -1675,9 +1744,190 @@ app.post('/api/projects/:id/duplicate', (req, res) => {
       return updatedSrc;
     });
 
+    normalizeProjectData(cloned);
     verifyProjectSources(cloned);
     writeProjectJsonAtomic(destPaths, cloned);
     res.status(201).json({ project: cloned });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/projects/:id/merge-into', (req, res) => {
+  const srcPaths = getProjectPaths(req.params.id);
+  if (!srcPaths) return res.status(400).json({ error: 'Invalid source project id' });
+
+  const targetId = req.body && typeof req.body === 'object' ? req.body.targetProjectId : null;
+  const dstPaths = getProjectPaths(targetId);
+  if (!dstPaths) return res.status(400).json({ error: 'Invalid target project id' });
+  if (srcPaths.id === dstPaths.id) {
+    return res.status(400).json({ error: 'Cannot add a project into itself' });
+  }
+
+  try {
+    const srcProj = readProjectJson(srcPaths);
+    if (!srcProj) return res.status(404).json({ error: 'Source project not found' });
+    const dstProj = readProjectJson(dstPaths);
+    if (!dstProj) return res.status(404).json({ error: 'Target project not found' });
+
+    normalizeProjectData(srcProj);
+    normalizeProjectData(dstProj);
+
+    if (srcProj.isMergeTarget) {
+      return res.status(400).json({
+        error: 'Marked (3-circle) projects cannot be added to another project. Remove the 3-circle mark first.',
+      });
+    }
+    if (!dstProj.isMergeTarget) {
+      return res.status(400).json({
+        error: 'Target project must be marked with the 3-circle icon first.',
+      });
+    }
+
+    const srcTracks = srcProj.tracks || {};
+    const srcClipTotal = ALL_TRACK_KEYS.reduce(
+      (sum, tk) => sum + (Array.isArray(srcTracks[tk]) ? srcTracks[tk].length : 0),
+      0
+    );
+    if (srcClipTotal === 0) {
+      return res.status(400).json({ error: 'Source project has no timeline clips to add.' });
+    }
+
+    ensureProjectDirs(dstPaths);
+
+    const dstTracks = dstProj.tracks;
+    const dstVideoFrames = computeTrack1DurationFrames(dstTracks.track1 || [], dstProj.transitions || []);
+    const offsetFrames =
+      dstVideoFrames > 0 || (Array.isArray(srcTracks.track1) && srcTracks.track1.length > 0)
+        ? dstVideoFrames
+        : computeAudioMaxEndFrame(dstTracks);
+
+    const usedIds = collectUsedSourceIds(srcProj);
+    const oldSourcesPrefix = path.resolve(srcPaths.sourcesDir) + path.sep;
+    const sourceIdMap = new Map();
+
+    for (const src of srcProj.sources || []) {
+      if (!src || !src.id || !usedIds.has(src.id)) continue;
+      const oldSid = src.id;
+      const newSid = `src_${crypto.randomBytes(6).toString('hex')}`;
+      sourceIdMap.set(oldSid, newSid);
+
+      const newSrc = JSON.parse(JSON.stringify(src));
+      newSrc.id = newSid;
+
+      const rawPath = String(newSrc.path || '');
+      const isLocalCopy =
+        Boolean(rawPath) &&
+        fs.existsSync(rawPath) &&
+        (path.resolve(rawPath).startsWith(oldSourcesPrefix) || newSrc.storageType === 'copied');
+      if (isLocalCopy) {
+        const destFile = getUniqueDestPath(dstPaths.sourcesDir, path.basename(rawPath));
+        try {
+          fs.linkSync(rawPath, destFile);
+        } catch {
+          fs.copyFileSync(rawPath, destFile);
+        }
+        newSrc.path = destFile;
+        newSrc.storageType = 'copied';
+        newSrc.missing = false;
+      }
+
+      for (const urlKey of ['thumbnailUrl', 'peaksUrl']) {
+        const rawUrl = newSrc[urlKey];
+        if (typeof rawUrl === 'string' && rawUrl) {
+          let cf = '';
+          try {
+            cf = path.basename(decodeURIComponent(rawUrl.split('?')[0]));
+          } catch {
+            cf = path.basename(rawUrl.split('?')[0]);
+          }
+          const srcCacheFile = cf ? path.join(srcPaths.cacheDir, cf) : '';
+          if (srcCacheFile && fs.existsSync(srcCacheFile) && fs.statSync(srcCacheFile).isFile()) {
+            const rawDstCache = cf.includes(oldSid) ? cf.replace(oldSid, newSid) : `${newSid}_${cf}`;
+            const dstCachePath = getUniqueDestPath(dstPaths.cacheDir, rawDstCache);
+            fs.copyFileSync(srcCacheFile, dstCachePath);
+            newSrc[urlKey] = `/api/projects/${dstPaths.id}/cache/${encodeURIComponent(path.basename(dstCachePath))}`;
+          } else {
+            newSrc[urlKey] = null;
+          }
+        }
+      }
+
+      dstProj.sources.push(newSrc);
+    }
+
+    const clipIdMap = new Map();
+    let addedClipsCount = 0;
+
+    for (const clip of srcTracks.track1 || []) {
+      if (!clip || typeof clip !== 'object') continue;
+      const newCid = `clip_${crypto.randomBytes(6).toString('hex')}`;
+      if (typeof clip.id === 'string' && clip.id) clipIdMap.set(clip.id, newCid);
+      const newClip = JSON.parse(JSON.stringify(clip));
+      newClip.id = newCid;
+      if (sourceIdMap.has(newClip.sourceId)) newClip.sourceId = sourceIdMap.get(newClip.sourceId);
+      dstTracks.track1.push(newClip);
+      addedClipsCount += 1;
+    }
+
+    for (const tk of AUDIO_TRACK_KEYS) {
+      for (const clip of srcTracks[tk] || []) {
+        if (!clip || typeof clip !== 'object') continue;
+        const newCid = `clip_${crypto.randomBytes(6).toString('hex')}`;
+        if (typeof clip.id === 'string' && clip.id) clipIdMap.set(clip.id, newCid);
+        const newClip = JSON.parse(JSON.stringify(clip));
+        newClip.id = newCid;
+        if (sourceIdMap.has(newClip.sourceId)) newClip.sourceId = sourceIdMap.get(newClip.sourceId);
+        const origStart = Math.max(0, Math.round(Number(newClip.timelineStartFrame) || 0));
+        newClip.timelineStartFrame = origStart + offsetFrames;
+        dstTracks[tk].push(newClip);
+        addedClipsCount += 1;
+      }
+    }
+
+    for (const trans of srcProj.transitions || []) {
+      if (!trans || typeof trans !== 'object') continue;
+      const fId = clipIdMap.get(trans.fromClipId);
+      const tId = clipIdMap.get(trans.toClipId);
+      if (fId && tId) {
+        const newTrans = JSON.parse(JSON.stringify(trans));
+        newTrans.fromClipId = fId;
+        newTrans.toClipId = tId;
+        dstProj.transitions.push(newTrans);
+      }
+    }
+
+    const resolvedT1 = resolveTrack1LayoutAndTransitions(dstTracks.track1, dstProj.transitions || []);
+    resolvedT1.clips.forEach((rc, idxC) => {
+      if (dstTracks.track1[idxC] && typeof dstTracks.track1[idxC] === 'object') {
+        dstTracks.track1[idxC].timelineStartFrame = rc.timelineStartFrame || 0;
+      }
+    });
+
+    const now = new Date().toISOString();
+    dstProj.updatedAt = now;
+    normalizeProjectData(dstProj);
+    verifyProjectSources(dstProj);
+    writeProjectJsonAtomic(dstPaths, dstProj);
+
+    srcProj.mergedInto = {
+      projectId: dstPaths.id,
+      projectName: dstProj.name || 'Untitled Project',
+      mergedAt: now,
+    };
+    srcProj.isMergeTarget = false;
+    normalizeProjectData(srcProj);
+    verifyProjectSources(srcProj);
+    writeProjectJsonAtomic(srcPaths, srcProj);
+
+    res.json({
+      ok: true,
+      targetProject: dstProj,
+      sourceProject: srcProj,
+      addedSourcesCount: sourceIdMap.size,
+      addedClipsCount,
+      offsetFrames,
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
