@@ -4765,7 +4765,7 @@
       nodeEntry.audioEl.removeAttribute('src');
       nodeEntry.audioEl.load();
       nodeEntry.sourceNode.disconnect();
-      for (const k of ['splitter', 'merger', 'normalGain', 'swapGain', 'gainNode']) {
+      for (const k of ['upmix', 'splitter', 'merger', 'normalGain', 'swapGain', 'gainNode']) {
         try {
           nodeEntry[k]?.disconnect();
         } catch {
@@ -4888,15 +4888,17 @@
           normalGain.gain.value = 1;
           const swapGain = state.audioCtx.createGain();
           swapGain.gain.value = 0;
+          const upmix = state.audioCtx.createGain();
+          upmix.channelCount = 2;
+          upmix.channelCountMode = 'explicit';
+          upmix.channelInterpretation = 'speakers';
           const splitter = state.audioCtx.createChannelSplitter(2);
-          splitter.channelCount = 2;
-          splitter.channelCountMode = 'explicit';
-          splitter.channelInterpretation = 'speakers';
           const merger = state.audioCtx.createChannelMerger(2);
           const gainNode = state.audioCtx.createGain();
           sourceNode.connect(normalGain);
           normalGain.connect(gainNode);
-          sourceNode.connect(splitter);
+          sourceNode.connect(upmix);
+          upmix.connect(splitter);
           splitter.connect(merger, 0, 1);
           splitter.connect(merger, 1, 0);
           merger.connect(swapGain);
@@ -4907,6 +4909,7 @@
             sourceId: src.id,
             audioEl,
             sourceNode,
+            upmix,
             splitter,
             merger,
             normalGain,
@@ -5461,7 +5464,7 @@
                 bufSrc.buffer = revBuf;
                 bufSrc.playbackRate.value = clipSpeed;
                 bufSrc.connect(entry.normalGain);
-                bufSrc.connect(entry.splitter);
+                bufSrc.connect(entry.upmix);
                 bufSrc.start(now, revOffset, Math.min(revBuf.duration - revOffset, remainingSrcSec));
                 const rec = {
                   node: bufSrc,
