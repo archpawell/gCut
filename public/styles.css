@@ -1437,9 +1437,11 @@ code {
   position: absolute;
   top: 0;
   bottom: 0;
+  left: 0;
   width: 2px;
   z-index: 20;
   pointer-events: none;
+  will-change: transform;
 }
 
 .playhead-cap {

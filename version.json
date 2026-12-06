@@ -1,11 +1,23 @@
 {
-  "version": "1.2.2",
+  "version": "1.2.3",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.2.3",
+      "type": "tiny",
+      "date": "2026-12-06",
+      "title": "Playback FPS & Smoothness Optimization",
+      "changes": [
+        "Windowed the audio pool around the playhead (-1.5s to +4.0s) and skipped unchanged Web Audio automation calls so long multi-clip projects no longer saturate localhost sockets or queue redundant audio events",
+        "Relaxed mid-playback video/audio drift resync thresholds (with gentle playbackRate nudging on video) to eliminate continuous keyframe seek-stutter loops",
+        "Dirty-checked video color filters, SVG RGB matrices (skipped when RGB is zeroed), mirror transforms, fade overlays, and preview badges, and paused background timeline end-frame decoding during playback",
+        "Switched timeline playhead updates to GPU translate3d (skipped in fullscreen) and bypassed hidden VU meter redraws in fullscreen while reusing VU typed-array and gradient buffers"
+      ]
+    },
     {
       "version": "1.2.2",
       "type": "tiny",

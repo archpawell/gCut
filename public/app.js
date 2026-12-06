@@ -10,6 +10,8 @@
   const AUDIO_TRACK_KEYS = ['track0', 'track2', 'track3', 'track4'];
   const ALL_TRACK_KEYS = ['track1', 'track0', 'track2', 'track3', 'track4'];
   const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+  const AUDIO_POOL_BEHIND_SEC = 1.5;
+  const AUDIO_POOL_AHEAD_SEC = 4.0;
   const THREE_CIRCLES_SVG =
     '<svg class="project-svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">' +
     '<circle cx="12" cy="7.6" r="5" />' +
@@ -32,14 +34,14 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.2.2',
+      version: '1.2.3',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
       hwSupport: { h264_videotoolbox: false, hevc_videotoolbox: false },
       downloadsDir: '',
     },
-    appVersion: '1.2.2',
+    appVersion: '1.2.3',
     changelog: [],
     updateInfo: null,
     updateCheckTimer: null,
@@ -68,15 +70,22 @@
     videoNodesReady: false,
     videoGainA: null,
     videoGainB: null,
-    audioNodePool: new Map(), // clipId -> { clipId, sourceId, audioEl, sourceNode, splitter, merger, normalGain, swapGain, gainNode }
+    audioNodePool: new Map(), // clipId -> { clipId, sourceId, audioEl, sourceNode, upmix, splitter, merger, normalGain, swapGain, gainNode, lastMirrored, lastGain, lastPlaybackRate }
     reversedAudioBuffers: new Map(), // sourceId -> { status, buffer }
     reversedActiveSources: new Map(), // clipId -> { node, startedAtAudio, startOffsetSec, playbackRate }
+    lastAudioPoolSyncSec: null,
+    slotGainCache: { A: null, B: null },
+    lastFadeOverlayKey: null,
+    lastPreviewBadgeText: null,
+    lastUiPlayheadFrame: null,
+    lastUiPxPerFrame: null,
+    lastUiTotalFrames: null,
 
     // Dual video playback state
     activeVideoSlot: 'A',
     slotState: {
-      A: { clipId: null, sourceId: null, preseekedSec: null, pendingSeekSec: null },
-      B: { clipId: null, sourceId: null, preseekedSec: null, pendingSeekSec: null },
+      A: { clipId: null, sourceId: null, preseekedSec: null, pendingSeekSec: null, transformStr: '', filterStr: '', svgValuesStr: '' },
+      B: { clipId: null, sourceId: null, preseekedSec: null, pendingSeekSec: null, transformStr: '', filterStr: '', svgValuesStr: '' },
     },
     playStartAudioTime: 0,
     playStartTimelineSec: 0,
@@ -3715,12 +3724,30 @@
     }
   }
 
-  function updatePlayheadUI() {
+  function updatePlayheadUI(force = false) {
+    const totalFrames = getTotalProjectFrames();
+    if (
+      !force &&
+      state.lastUiPlayheadFrame === state.playheadFrame &&
+      state.lastUiPxPerFrame === state.pxPerFrame &&
+      state.lastUiTotalFrames === totalFrames
+    ) {
+      return;
+    }
     const x = state.playheadFrame * state.pxPerFrame;
-    el.playheadEl.style.left = `${x}px`;
-    el.currentTimecode.textContent = framesToTimecode(state.playheadFrame);
-    el.frameCounterBadge.textContent = `Frame ${state.playheadFrame}`;
-    el.totalTimecode.textContent = framesToTimecode(getTotalProjectFrames());
+    if (force || state.lastUiPlayheadFrame !== state.playheadFrame || state.lastUiPxPerFrame !== state.pxPerFrame) {
+      el.playheadEl.style.transform = `translate3d(${x}px, 0, 0)`;
+    }
+    if (force || state.lastUiPlayheadFrame !== state.playheadFrame) {
+      el.currentTimecode.textContent = framesToTimecode(state.playheadFrame);
+      el.frameCounterBadge.textContent = `Frame ${state.playheadFrame}`;
+    }
+    if (force || state.lastUiTotalFrames !== totalFrames) {
+      el.totalTimecode.textContent = framesToTimecode(totalFrames);
+    }
+    state.lastUiPlayheadFrame = state.playheadFrame;
+    state.lastUiPxPerFrame = state.pxPerFrame;
+    state.lastUiTotalFrames = totalFrames;
   }
 
   // -------------------------------------------------------------------------
@@ -3791,9 +3818,13 @@
   }
 
   async function drainClipFrameQueue() {
-    if (clipFrameBusy) return;
+    if (clipFrameBusy || state.isPlaying) return;
     clipFrameBusy = true;
     while (clipFrameQueue.length) {
+      if (state.isPlaying) {
+        clipFrameBusy = false;
+        return;
+      }
       const job = clipFrameQueue.shift();
       if (clipFrameCache.has(job.key)) {
         job.cbs.forEach((cb) => cb(clipFrameCache.get(job.key)));
@@ -4657,6 +4688,7 @@
         const entry = state.audioNodePool.get(clip.id);
         if (entry) {
           if (!entry.audioEl.paused) entry.audioEl.pause();
+          entry.lastGain = 0;
           if (state.audioCtx) {
             entry.gainNode.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.01);
           }
@@ -4931,6 +4963,7 @@
 
   function updateSlotSvgMatrix(slot, clip) {
     const playerKey = String(slot || 'A').toLowerCase() === 'b' ? 'b' : 'a';
+    const slotKey = playerKey === 'b' ? 'B' : 'A';
     const matrixEl = playerKey === 'b' ? el.clipRgbMatrixB : el.clipRgbMatrixA;
     if (!matrixEl) return;
     const red = clip ? clampColorGrade(clip.red) : 0;
@@ -4939,15 +4972,15 @@
     const rGain = Math.max(0, 1 + red / 100);
     const gGain = Math.max(0, 1 + green / 100);
     const bGain = Math.max(0, 1 + blue / 100);
-    matrixEl.setAttribute(
-      'values',
-      `${rGain} 0 0 0 0  0 ${gGain} 0 0 0  0 0 ${bGain} 0 0  0 0 0 1 0`
-    );
+    const valuesStr = `${rGain} 0 0 0 0  0 ${gGain} 0 0 0  0 0 ${bGain} 0 0  0 0 0 1 0`;
+    if (state.slotState[slotKey].svgValuesStr !== valuesStr) {
+      state.slotState[slotKey].svgValuesStr = valuesStr;
+      matrixEl.setAttribute('values', valuesStr);
+    }
   }
 
   function buildClipCssFilter(clip, slot = 'A') {
     const playerKey = String(slot || 'A').toLowerCase() === 'b' ? 'b' : 'a';
-    updateSlotSvgMatrix(slot, clip);
     if (!clip || isClipColorDefault(clip)) return '';
     const exposure = clampColorGrade(clip.exposure);
     const saturation = clampColorGrade(clip.saturation);
@@ -4956,23 +4989,47 @@
     const expGain = Math.max(0.05, 1 + exposure / 100);
     const satGain = Math.max(0, 1 + saturation / 100);
     const conGain = Math.max(0, 1 + contrast / 100);
-    return `brightness(${expGain}) contrast(${conGain}) saturate(${satGain}) hue-rotate(${hue}deg) url(#clip-rgb-filter-${playerKey})`;
+    const needsRgbSvg =
+      clampColorGrade(clip.red) !== 0 || clampColorGrade(clip.green) !== 0 || clampColorGrade(clip.blue) !== 0;
+    let cssFilter = `brightness(${expGain}) contrast(${conGain}) saturate(${satGain}) hue-rotate(${hue}deg)`;
+    if (needsRgbSvg) {
+      updateSlotSvgMatrix(slot, clip);
+      cssFilter += ` url(#clip-rgb-filter-${playerKey})`;
+    }
+    return cssFilter;
   }
 
   function applyLiveColorFilterToActiveSlots(clip) {
     if (!clip) return;
     if (state.slotState.A.clipId === clip.id) {
-      el.videoPlayerA.style.filter = buildClipCssFilter(clip, 'A');
+      const nextFilter = buildClipCssFilter(clip, 'A');
+      if (state.slotState.A.filterStr !== nextFilter) {
+        state.slotState.A.filterStr = nextFilter;
+        el.videoPlayerA.style.filter = nextFilter;
+      }
     }
     if (state.slotState.B.clipId === clip.id) {
-      el.videoPlayerB.style.filter = buildClipCssFilter(clip, 'B');
+      const nextFilter = buildClipCssFilter(clip, 'B');
+      if (state.slotState.B.filterStr !== nextFilter) {
+        state.slotState.B.filterStr = nextFilter;
+        el.videoPlayerB.style.filter = nextFilter;
+      }
     }
   }
 
   function applyVideoSlotMirror(slot, clip) {
     const player = slot === 'A' ? el.videoPlayerA : el.videoPlayerB;
-    player.style.transform = clip && clip.mirrored ? 'scaleX(-1)' : '';
-    player.style.filter = buildClipCssFilter(clip, slot);
+    const st = state.slotState[slot];
+    const nextTransform = clip && clip.mirrored ? 'scaleX(-1)' : '';
+    const nextFilter = buildClipCssFilter(clip, slot);
+    if (st.transformStr !== nextTransform) {
+      st.transformStr = nextTransform;
+      player.style.transform = nextTransform;
+    }
+    if (st.filterStr !== nextFilter) {
+      st.filterStr = nextFilter;
+      player.style.filter = nextFilter;
+    }
   }
 
   function releaseAllMediaBuffers() {
@@ -4984,6 +5041,10 @@
     state.sourcePreviewPlaying = false;
     state.sourcePreviewScrubbing = false;
     state.sourcePreviewWasPlaying = false;
+    state.lastAudioPoolSyncSec = null;
+    state.slotGainCache = { A: null, B: null };
+    state.lastFadeOverlayKey = null;
+    state.lastPreviewBadgeText = null;
     if (el.sourceProgressBarWrap) el.sourceProgressBarWrap.classList.add('hidden');
     el.previewClipBadge?.classList.remove('source-mode');
     updateSourcesPreviewHighlight();
@@ -5012,22 +5073,43 @@
       player.style.filter = '';
       updateSlotSvgMatrix(slot, null);
       player.classList.remove('blending');
-      state.slotState[slot] = { clipId: null, sourceId: null, preseekedSec: null, pendingSeekSec: null };
+      state.slotState[slot] = {
+        clipId: null,
+        sourceId: null,
+        preseekedSec: null,
+        pendingSeekSec: null,
+        transformStr: '',
+        filterStr: '',
+        svgValuesStr: '',
+      };
     }
     if (el.previewTransitionOverlay) {
       el.previewTransitionOverlay.style.opacity = '0';
     }
   }
 
-  function syncAudioPool() {
+  function syncAudioPool(centerSec = null) {
     if (!state.project) return;
+    const refSec = typeof centerSec === 'number' && Number.isFinite(centerSec) ? centerSec : state.playheadFrame / FPS;
+    const winStart = refSec - AUDIO_POOL_BEHIND_SEC;
+    const winEnd = refSec + AUDIO_POOL_AHEAD_SEC;
     const activeClipIds = new Set();
 
     for (const tk of AUDIO_TRACK_KEYS) {
       for (const clip of state.project.tracks[tk] || []) {
         const src = getSourceById(clip.sourceId);
         if (!src || src.missing || !src.hasAudio) continue;
+        const startSec = (clip.timelineStartFrame || 0) / FPS;
+        const durSec = getClipDurationFrames(clip, tk) / FPS;
+        const endSec = startSec + durSec;
+        if (endSec < winStart || startSec > winEnd) continue;
         activeClipIds.add(clip.id);
+
+        const existing = state.audioNodePool.get(clip.id);
+        if (existing && existing.sourceId !== src.id) {
+          releaseClipAudioNode(existing);
+          state.audioNodePool.delete(clip.id);
+        }
 
         if (!state.audioNodePool.has(clip.id) && state.audioCtx) {
           const audioEl = new Audio();
@@ -5046,6 +5128,7 @@
           const splitter = state.audioCtx.createChannelSplitter(2);
           const merger = state.audioCtx.createChannelMerger(2);
           const gainNode = state.audioCtx.createGain();
+          gainNode.gain.value = 0;
           sourceNode.connect(normalGain);
           normalGain.connect(gainNode);
           sourceNode.connect(upmix);
@@ -5066,6 +5149,9 @@
             normalGain,
             swapGain,
             gainNode,
+            lastMirrored: null,
+            lastGain: 0,
+            lastPlaybackRate: 1,
           });
         }
         if (clip.reversed && state.audioCtx) ensureReversedAudioBuffer(src.id);
@@ -5078,6 +5164,7 @@
         state.audioNodePool.delete(clipId);
       }
     }
+    state.lastAudioPoolSyncSec = refSec;
   }
 
   function computeEnvelopeGain(clip, elapsedInClipSec, clipDurSec) {
@@ -5128,7 +5215,15 @@
         player.style.transform = '';
         player.style.filter = '';
         updateSlotSvgMatrix(slot, null);
-        state.slotState[slot] = { clipId: null, sourceId: null, preseekedSec: null, pendingSeekSec: null };
+        state.slotState[slot] = {
+          clipId: null,
+          sourceId: null,
+          preseekedSec: null,
+          pendingSeekSec: null,
+          transformStr: '',
+          filterStr: '',
+          svgValuesStr: '',
+        };
       }
       return player;
     }
@@ -5226,12 +5321,32 @@
 
   function applyFadeOverlay(fadeInfo) {
     if (!el.previewTransitionOverlay) return;
+    const key = fadeInfo ? `${fadeInfo.color}|${fadeInfo.opacity}` : 'none';
+    if (state.lastFadeOverlayKey === key) return;
+    state.lastFadeOverlayKey = key;
     if (!fadeInfo) {
       el.previewTransitionOverlay.style.opacity = '0';
       return;
     }
     el.previewTransitionOverlay.style.background = fadeInfo.color;
     el.previewTransitionOverlay.style.opacity = String(fadeInfo.opacity);
+  }
+
+  function setSlotVideoGain(slot, targetGain, tc = 0.015) {
+    const gainParam = slot === 'A' ? state.videoGainA?.gain : state.videoGainB?.gain;
+    if (!gainParam || !state.audioCtx) return;
+    if (state.slotGainCache[slot] !== null && Math.abs(state.slotGainCache[slot] - targetGain) <= 0.002) {
+      return;
+    }
+    state.slotGainCache[slot] = targetGain;
+    gainParam.setTargetAtTime(targetGain, state.audioCtx.currentTime, tc);
+  }
+
+  function setPreviewClipBadge(text) {
+    if (!el.previewClipBadge || state.lastPreviewBadgeText === text) return;
+    state.lastPreviewBadgeText = text;
+    el.previewClipBadge.textContent = text;
+    el.previewClipBadge.classList.remove('hidden');
   }
 
   function getSlotPairForTransform(clipA) {
@@ -5257,6 +5372,7 @@
 
   function showBlackScreenPreview() {
     el.previewEmptyOverlay.classList.add('hidden');
+    state.lastPreviewBadgeText = null;
     el.previewClipBadge.classList.add('hidden');
     clearBlendAndOverlay();
     el.videoPlayerA.classList.remove('active', 'blending');
@@ -5264,8 +5380,8 @@
     el.videoPlayerA.pause();
     el.videoPlayerB.pause();
     if (state.audioCtx) {
-      if (state.videoGainA) state.videoGainA.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.008);
-      if (state.videoGainB) state.videoGainB.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.008);
+      setSlotVideoGain('A', 0, 0.008);
+      setSlotVideoGain('B', 0, 0.008);
     }
     if (el.previewStage) {
       el.previewStage.style.background = '#000000';
@@ -5283,6 +5399,7 @@
 
     if (t1.length === 0 && !hasAudio) {
       el.previewEmptyOverlay.classList.remove('hidden');
+      state.lastPreviewBadgeText = null;
       el.previewClipBadge.classList.add('hidden');
       if (el.previewStage) el.previewStage.style.background = '';
       clearBlendAndOverlay();
@@ -5334,8 +5451,7 @@
       seekVideoSlot(slotA, getSourceSecForClipFrame(clipA, clampedFrame));
       seekVideoSlot(slotB, getSourceSecForClipFrame(clipB, clampedFrame));
 
-      el.previewClipBadge.textContent = `${srcA?.name || 'Clip A'} ⟷ ${srcB?.name || 'Clip B'} • 50/50 Transform`;
-      el.previewClipBadge.classList.remove('hidden');
+      setPreviewClipBadge(`${srcA?.name || 'Clip A'} ⟷ ${srcB?.name || 'Clip B'} • 50/50 Transform`);
       if (state.lastRenderedColorClipId !== clipA.id) renderColorGradingPanel();
       return;
     }
@@ -5351,8 +5467,7 @@
       const nextPlayer = setVideoSlotSource(nextSlot, fadeInfo.clipB);
       nextPlayer.pause();
       seekVideoSlot(nextSlot, fadeInfo.clipB.reversed ? fadeInfo.clipB.outFrame / FPS : fadeInfo.clipB.inFrame / FPS);
-      el.previewClipBadge.textContent = fadeInfo.color === '#FFFFFF' ? 'Fade White (Center)' : 'Fade Black (Center)';
-      el.previewClipBadge.classList.remove('hidden');
+      setPreviewClipBadge(fadeInfo.color === '#FFFFFF' ? 'Fade White (Center)' : 'Fade Black (Center)');
       return;
     }
 
@@ -5380,8 +5495,7 @@
       state.slotState[inactiveSlot].preseekedSec = nextStartSrc;
     }
 
-    el.previewClipBadge.textContent = formatClipBadgeText(clip, src);
-    el.previewClipBadge.classList.remove('hidden');
+    setPreviewClipBadge(formatClipBadgeText(clip, src));
     if (state.lastRenderedColorClipId !== clip.id) renderColorGradingPanel();
   }
 
@@ -5396,14 +5510,20 @@
     if (totalFrames === 0 || timelineSec >= totalSec) {
       state.playheadFrame = Math.max(0, totalFrames);
       clearBlendAndOverlay();
-      updatePlayheadUI();
+      updatePlayheadUI(true);
       stopPlayback();
       return;
     }
 
+    if (state.lastAudioPoolSyncSec === null || Math.abs(timelineSec - state.lastAudioPoolSyncSec) >= 0.75) {
+      syncAudioPool(timelineSec);
+    }
+
     const frame = Math.min(Math.max(0, totalFrames - 1), Math.floor(timelineSec * FPS));
     state.playheadFrame = frame;
-    updatePlayheadUI();
+    if (!state.fullscreenActive) {
+      updatePlayheadUI();
+    }
 
     const fadeInfo = getActiveFadeOverlayAtFrame(frame);
     applyFadeOverlay(fadeInfo);
@@ -5447,22 +5567,19 @@
         }
       }
 
-      const gainA = slotA === 'A' ? state.videoGainA : state.videoGainB;
-      const gainB = slotB === 'A' ? state.videoGainA : state.videoGainB;
-      if (gainB) gainB.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.008);
+      setSlotVideoGain(slotB, 0, 0.008);
       if (hasLinkedA0Clip(clipA.id)) playerA.muted = true;
-      if (gainA && (!srcA || !srcA.hasAudio || clipA.reversed || hasLinkedA0Clip(clipA.id))) {
-        gainA.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.01);
+      if (!srcA || !srcA.hasAudio || clipA.reversed || hasLinkedA0Clip(clipA.id)) {
+        setSlotVideoGain(slotA, 0, 0.01);
       }
 
-      el.previewClipBadge.textContent = `${srcA?.name || 'Clip A'} ⟷ ${srcB?.name || 'Clip B'} • 50/50 Transform`;
-      el.previewClipBadge.classList.remove('hidden');
+      setPreviewClipBadge(`${srcA?.name || 'Clip A'} ⟷ ${srcB?.name || 'Clip B'} • 50/50 Transform`);
     } else if (fadeInfo && fadeInfo.isCenter) {
       if (el.previewStage) el.previewStage.style.background = '';
       el.videoPlayerA.classList.remove('blending');
       el.videoPlayerB.classList.remove('blending');
-      if (state.videoGainA) state.videoGainA.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.008);
-      if (state.videoGainB) state.videoGainB.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.008);
+      setSlotVideoGain('A', 0, 0.008);
+      setSlotVideoGain('B', 0, 0.008);
       el.videoPlayerA.pause();
       el.videoPlayerB.pause();
 
@@ -5476,8 +5593,7 @@
         state.slotState[nextSlot].preseekedSec = nextStartSrc;
       }
 
-      el.previewClipBadge.textContent = fadeInfo.color === '#FFFFFF' ? 'Fade White (Center)' : 'Fade Black (Center)';
-      el.previewClipBadge.classList.remove('hidden');
+      setPreviewClipBadge(fadeInfo.color === '#FFFFFF' ? 'Fade White (Center)' : 'Fade Black (Center)');
     } else {
       el.videoPlayerA.classList.remove('blending');
       el.videoPlayerB.classList.remove('blending');
@@ -5501,9 +5617,8 @@
         }
 
         const activePlayer = setVideoSlotSource(state.activeVideoSlot, clip);
-        const activeGain = state.activeVideoSlot === 'A' ? state.videoGainA : state.videoGainB;
-        const inactiveGain = state.activeVideoSlot === 'A' ? state.videoGainB : state.videoGainA;
-        if (inactiveGain) inactiveGain.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.008);
+        const inactiveGainSlot = state.activeVideoSlot === 'A' ? 'B' : 'A';
+        setSlotVideoGain(inactiveGainSlot, 0, 0.008);
 
         const speed = Number(clip.speed) > 0 ? Number(clip.speed) : 1;
         const elapsedInClip = Math.max(0, timelineSec - startSec);
@@ -5512,27 +5627,45 @@
         if (clip.reversed) {
           if (!activePlayer.paused) activePlayer.pause();
           activePlayer.muted = true;
-          if (activeGain) activeGain.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.01);
+          setSlotVideoGain(state.activeVideoSlot, 0, 0.01);
           const targetSrcSec = Math.max(clip.inFrame / FPS, clip.outFrame / FPS - elapsedInClip * speed);
           if (!activePlayer.seeking && Math.abs(activePlayer.currentTime - targetSrcSec) >= 0.5 / FPS) {
             activePlayer.currentTime = targetSrcSec;
           }
         } else {
           const hasAudio = Boolean(src && src.hasAudio && !hasLinkedA0Clip(clip.id));
-          activePlayer.muted = !hasAudio;
-          if (activeGain) {
-            const g = hasAudio ? computeEnvelopeGain(clip, elapsedInClip, durSec) : 0;
-            activeGain.gain.setTargetAtTime(g, state.audioCtx.currentTime, 0.015);
-          }
-          activePlayer.playbackRate = speed;
-          activePlayer.preservesPitch = true;
+          if (activePlayer.muted === hasAudio) activePlayer.muted = !hasAudio;
+          const g = hasAudio ? computeEnvelopeGain(clip, elapsedInClip, durSec) : 0;
+          setSlotVideoGain(state.activeVideoSlot, g, 0.015);
 
           const targetSrcSec = Math.min(clip.outFrame / FPS, clip.inFrame / FPS + elapsedInClip * speed);
-          if (activePlayer.paused && activePlayer.readyState >= 2) {
-            activePlayer.play().catch(() => {});
-          }
-          if (!activePlayer.seeking && Math.abs(activePlayer.currentTime - targetSrcSec) > 1 / FPS) {
-            activePlayer.currentTime = targetSrcSec;
+          if (activePlayer.paused) {
+            if (activePlayer.readyState >= 2) {
+              if (!activePlayer.seeking && Math.abs(activePlayer.currentTime - targetSrcSec) > 0.06) {
+                activePlayer.currentTime = targetSrcSec;
+              }
+              activePlayer.playbackRate = speed;
+              activePlayer.preservesPitch = true;
+              activePlayer.play().catch(() => {});
+            }
+          } else if (!activePlayer.seeking) {
+            const drift = activePlayer.currentTime - targetSrcSec;
+            if (Math.abs(drift) > 0.25) {
+              activePlayer.currentTime = targetSrcSec;
+              if (Math.abs(activePlayer.playbackRate - speed) > 0.002) {
+                activePlayer.playbackRate = speed;
+                activePlayer.preservesPitch = true;
+              }
+            } else if (Math.abs(drift) > 0.06) {
+              const targetRate = speed * Math.max(0.95, Math.min(1.05, 1 - drift * 0.5));
+              if (Math.abs(activePlayer.playbackRate - targetRate) > 0.002) {
+                activePlayer.playbackRate = targetRate;
+                activePlayer.preservesPitch = true;
+              }
+            } else if (Math.abs(activePlayer.playbackRate - speed) > 0.002) {
+              activePlayer.playbackRate = speed;
+              activePlayer.preservesPitch = true;
+            }
           }
         }
 
@@ -5558,8 +5691,7 @@
         }
 
         if (src) {
-          el.previewClipBadge.textContent = formatClipBadgeText(clip, src);
-          el.previewClipBadge.classList.remove('hidden');
+          setPreviewClipBadge(formatClipBadgeText(clip, src));
         }
         if (state.lastRenderedColorClipId !== clip.id) {
           renderColorGradingPanel();
@@ -5569,7 +5701,8 @@
       }
     }
 
-    // 2. Audio 1-3 Streaming Audio Node Pool Sync (honoring per-track mute buttons A1/A2/A3)
+    // 2. Windowed Audio Node Pool Sync (honoring per-track & per-clip mute)
+    const audioNow = state.audioCtx.currentTime;
     const mutedMap = state.project.trackMuted || {};
     for (const tk of AUDIO_TRACK_KEYS) {
       const trackIsMuted = Boolean(mutedMap[tk]);
@@ -5583,26 +5716,31 @@
         const isClipMuted = trackIsMuted || Boolean(clip.muted);
         const clipSpeed = Number(clip.speed) > 0 ? Number(clip.speed) : 1;
         const mirrored = Boolean(clip.mirrored);
-        entry.normalGain.gain.setTargetAtTime(mirrored ? 0 : 1, state.audioCtx.currentTime, 0.005);
-        entry.swapGain.gain.setTargetAtTime(mirrored ? 1 : 0, state.audioCtx.currentTime, 0.005);
+        if (entry.lastMirrored !== mirrored) {
+          entry.lastMirrored = mirrored;
+          entry.normalGain.gain.setTargetAtTime(mirrored ? 0 : 1, audioNow, 0.005);
+          entry.swapGain.gain.setTargetAtTime(mirrored ? 1 : 0, audioNow, 0.005);
+        }
 
         if (!isClipMuted && timelineSec >= startSec && timelineSec < endSec) {
           const elapsedInClip = timelineSec - startSec;
           const g = computeEnvelopeGain(clip, elapsedInClip, durSec);
-          gainNode.gain.setTargetAtTime(g, state.audioCtx.currentTime, 0.015);
+          if (Math.abs(g - entry.lastGain) > 0.002) {
+            entry.lastGain = g;
+            gainNode.gain.setTargetAtTime(g, audioNow, 0.015);
+          }
           if (clip.reversed) {
             if (!audioEl.paused) audioEl.pause();
             const revBuf = state.reversedAudioBuffers.get(clip.sourceId);
             if (!revBuf) {
               ensureReversedAudioBuffer(clip.sourceId);
             } else {
-              const now = state.audioCtx.currentTime;
               const srcSec = clip.outFrame / FPS - elapsedInClip * clipSpeed;
               const revOffset = Math.max(0, Math.min(revBuf.duration - 0.005, revBuf.duration - srcSec));
               const remainingSrcSec = Math.max(0.01, (clip.outFrame - clip.inFrame) / FPS - elapsedInClip * clipSpeed);
               const active = state.reversedActiveSources.get(clip.id);
               const predicted = active
-                ? active.startedRevOffset + (now - active.startedAudioCtxTime) * active.speed
+                ? active.startedRevOffset + (audioNow - active.startedAudioCtxTime) * active.speed
                 : 0;
               if (
                 !active ||
@@ -5616,11 +5754,11 @@
                 bufSrc.playbackRate.value = clipSpeed;
                 bufSrc.connect(entry.normalGain);
                 bufSrc.connect(entry.upmix);
-                bufSrc.start(now, revOffset, Math.min(revBuf.duration - revOffset, remainingSrcSec));
+                bufSrc.start(audioNow, revOffset, Math.min(revBuf.duration - revOffset, remainingSrcSec));
                 const rec = {
                   node: bufSrc,
                   sourceId: clip.sourceId,
-                  startedAudioCtxTime: now,
+                  startedAudioCtxTime: audioNow,
                   startedRevOffset: revOffset,
                   speed: clipSpeed,
                 };
@@ -5635,21 +5773,27 @@
           } else {
             stopReversedAudioSource(clip.id);
             const targetSrcSec = clip.inFrame / FPS + elapsedInClip * clipSpeed;
-            audioEl.playbackRate = clipSpeed;
-            audioEl.preservesPitch = true;
+            if (Math.abs(entry.lastPlaybackRate - clipSpeed) > 0.002) {
+              entry.lastPlaybackRate = clipSpeed;
+              audioEl.playbackRate = clipSpeed;
+              audioEl.preservesPitch = true;
+            }
             if (audioEl.paused && audioEl.readyState >= 2) {
-              if (Math.abs(audioEl.currentTime - targetSrcSec) > 0.04) {
+              if (Math.abs(audioEl.currentTime - targetSrcSec) > 0.05) {
                 audioEl.currentTime = targetSrcSec;
               }
               audioEl.play().catch(() => {});
-            } else if (!audioEl.seeking && Math.abs(audioEl.currentTime - targetSrcSec) > 1 / FPS) {
+            } else if (!audioEl.paused && !audioEl.seeking && Math.abs(audioEl.currentTime - targetSrcSec) > 0.15) {
               audioEl.currentTime = targetSrcSec;
             }
           }
         } else {
           if (!audioEl.paused) audioEl.pause();
           stopReversedAudioSource(clip.id);
-          gainNode.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.01);
+          if (Math.abs(entry.lastGain) > 0.002) {
+            entry.lastGain = 0;
+            gainNode.gain.setTargetAtTime(0, audioNow, 0.01);
+          }
         }
       }
     }
@@ -5703,10 +5847,13 @@
     updateFullscreenHudPlayIcon();
     if (active) {
       showFullscreenHudTemporarily();
-    } else if (state.fullscreenHudTimer) {
-      clearTimeout(state.fullscreenHudTimer);
-      state.fullscreenHudTimer = null;
-      el.fullscreenHud?.classList.remove('hud-idle');
+    } else {
+      if (state.fullscreenHudTimer) {
+        clearTimeout(state.fullscreenHudTimer);
+        state.fullscreenHudTimer = null;
+        el.fullscreenHud?.classList.remove('hud-idle');
+      }
+      updatePlayheadUI(true);
     }
   }
 
@@ -5800,7 +5947,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.2.2').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.2.3').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -5983,7 +6130,7 @@
     player.preservesPitch = true;
     player.muted = !src.hasAudio;
     if (state.videoGainA && state.audioCtx) {
-      state.videoGainA.gain.setTargetAtTime(src.hasAudio ? 1.0 : 0, state.audioCtx.currentTime, 0.01);
+      setSlotVideoGain('A', src.hasAudio ? 1.0 : 0, 0.01);
     }
 
     if (player.readyState >= 1) {
@@ -5994,9 +6141,8 @@
     }
 
     el.previewEmptyOverlay.classList.add('hidden');
-    el.previewClipBadge.textContent = `SOURCE • ${src.name}`;
     el.previewClipBadge.classList.add('source-mode');
-    el.previewClipBadge.classList.remove('hidden');
+    setPreviewClipBadge(`SOURCE • ${src.name}`);
     if (el.sourceProgressBarWrap) el.sourceProgressBarWrap.classList.remove('hidden');
 
     el.playPauseIcon.textContent = 'pause';
@@ -6073,11 +6219,10 @@
     }
 
     ensureAudioContext();
-    syncAudioPool();
-
     if (state.playheadFrame >= totalFrames) {
       state.playheadFrame = 0;
     }
+    syncAudioPool(state.playheadFrame / FPS);
     el.previewEmptyOverlay.classList.add('hidden');
 
     state.isPlaying = true;
@@ -6106,7 +6251,9 @@
     for (const cid of Array.from(state.reversedActiveSources.keys())) {
       stopReversedAudioSource(cid);
     }
+    updatePlayheadUI(true);
     drawVuMeter(true);
+    if (clipFrameQueue.length > 0) drainClipFrameQueue();
   }
 
   function togglePlayback() {
@@ -6129,7 +6276,13 @@
     syncPreviewAtCurrentFrame();
   }
 
+  let vuBufL = null;
+  let vuBufR = null;
+  let vuBarGrad = null;
+  let vuBarGradH = 0;
+
   function drawVuMeter(zeroOut = false) {
+    if (!zeroOut && state.fullscreenActive) return;
     const canvas = el.vuMeterCanvas;
     const ctx = canvas.getContext('2d');
     const w = canvas.width;
@@ -6143,8 +6296,13 @@
     let levelR = 0;
 
     if (!zeroOut && state.analyserL && state.analyserR) {
-      const calcPeak = (analyser) => {
-        const buf = new Float32Array(analyser.fftSize);
+      if (!vuBufL || vuBufL.length !== state.analyserL.fftSize) {
+        vuBufL = new Float32Array(state.analyserL.fftSize);
+      }
+      if (!vuBufR || vuBufR.length !== state.analyserR.fftSize) {
+        vuBufR = new Float32Array(state.analyserR.fftSize);
+      }
+      const calcPeak = (analyser, buf) => {
         analyser.getFloatTimeDomainData(buf);
         let peak = 0;
         for (let i = 0; i < buf.length; i += 1) {
@@ -6153,20 +6311,24 @@
         }
         return Math.min(1, peak);
       };
-      levelL = calcPeak(state.analyserL);
-      levelR = calcPeak(state.analyserR);
+      levelL = calcPeak(state.analyserL, vuBufL);
+      levelR = calcPeak(state.analyserR, vuBufR);
+    }
+
+    if (!vuBarGrad || vuBarGradH !== h) {
+      vuBarGradH = h;
+      vuBarGrad = ctx.createLinearGradient(0, h, 0, 0);
+      vuBarGrad.addColorStop(0.0, '#1E8E3E');
+      vuBarGrad.addColorStop(0.7, '#F9AB00');
+      vuBarGrad.addColorStop(0.95, '#D93025');
     }
 
     const drawBar = (x, barW, level) => {
-      const grad = ctx.createLinearGradient(0, h, 0, 0);
-      grad.addColorStop(0.0, '#1E8E3E');
-      grad.addColorStop(0.7, '#F9AB00');
-      grad.addColorStop(0.95, '#D93025');
       ctx.fillStyle = '#1E2226';
       ctx.fillRect(x, 6, barW, h - 12);
 
       const fillH = Math.round((h - 12) * level);
-      ctx.fillStyle = grad;
+      ctx.fillStyle = vuBarGrad;
       ctx.fillRect(x, h - 6 - fillH, barW, fillH);
     };
 
@@ -7097,6 +7259,7 @@
       const entry = state.audioNodePool.get(clipId);
       if (entry) {
         if (!entry.audioEl.paused) entry.audioEl.pause();
+        entry.lastGain = 0;
         if (state.audioCtx) entry.gainNode.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.01);
       }
     };
