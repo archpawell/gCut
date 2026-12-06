@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import zipfile
 
 # ---------------------------------------------------------------------------
 # Configuration & Paths
@@ -37,10 +38,17 @@ MAX_PNG_CONVERT_BATCH = 50
 MAX_JSON_BODY_BYTES = 25 * 1024 * 1024
 ALLOWED_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.wav', '.mp3', '.m4a'}
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.mkv'}
+AUDIO_TRACK_KEYS = ('track2', 'track3', 'track4')
+ALL_TRACK_KEYS = ('track1', 'track2', 'track3', 'track4')
 ALLOWED_TRACK_TRANSITIONS = {'transform', 'fade_black', 'fade_white'}
-ALLOWED_EXPORT_RESOLUTIONS = {'1920x1080', '1280x720', '3840x2160'}
+ALLOWED_EXPORT_RESOLUTIONS = {'1920x1080', '1280x720', '2560x1440', '3840x2160'}
 ALLOWED_AUDIO_BITRATES = {'128k', '192k', '256k', '320k'}
+ZIP_STORED_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.m4a', '.mp3', '.jpg', '.jpeg', '.png', '.webp'}
 GITHUB_REPO_URL = 'https://github.com/archpawell/gCut.git'
+
+project_write_lock = threading.Lock()
+audio_extract_jobs_lock = threading.Lock()
+audio_extract_jobs = {}
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PUBLIC_DIR = os.path.join(APP_DIR, 'public')
@@ -455,7 +463,7 @@ def normalize_project_data(project):
     if not isinstance(project, dict):
         return project
     if not isinstance(project.get('tracks'), dict):
-        project['tracks'] = {'track1': [], 'track2': [], 'track3': []}
+        project['tracks'] = {'track1': [], 'track2': [], 'track3': [], 'track4': []}
     tracks = project['tracks']
     raw_t1 = tracks.get('track1')
     norm_t1 = []
@@ -474,8 +482,8 @@ def normalize_project_data(project):
             })
             norm_t1.append(clip)
     tracks['track1'] = norm_t1
-    tracks['track2'] = tracks.get('track2') if isinstance(tracks.get('track2'), list) else []
-    tracks['track3'] = tracks.get('track3') if isinstance(tracks.get('track3'), list) else []
+    for tk in AUDIO_TRACK_KEYS:
+        tracks[tk] = tracks.get(tk) if isinstance(tracks.get(tk), list) else []
 
     raw_trans = project.get('transitions')
     norm_trans = []
@@ -513,9 +521,28 @@ def make_default_project(project_id, name):
             'track1': [],
             'track2': [],
             'track3': [],
+            'track4': [],
         },
         'transitions': [],
     }
+
+
+def collect_used_source_ids(project):
+    used_ids = set()
+    tracks = project.get('tracks') if isinstance(project.get('tracks'), dict) else {}
+    for tk in ALL_TRACK_KEYS:
+        clips = tracks.get(tk) if isinstance(tracks.get(tk), list) else []
+        for clip in clips:
+            if isinstance(clip, dict) and clip.get('sourceId'):
+                used_ids.add(clip['sourceId'])
+    return used_ids
+
+
+def get_extracted_m4a_name(video_name):
+    leaf = os.path.basename(video_name or 'audio')
+    stem, _ = os.path.splitext(leaf)
+    clean_stem = sanitize_filename_component(stem).strip() or 'audio'
+    return clean_stem + '.m4a'
 
 
 def has_allowed_extension(filename):
@@ -701,10 +728,14 @@ def parse_multipart_stream(rfile, content_type, content_length, file_factory, ex
                     raise ValueError('Unexpected EOF reading multipart headers')
 
             field_name, original_name = _parse_content_disposition(hdr_block)
+            if isinstance(expected_field, (tuple, list, set)):
+                field_matches = field_name in expected_field
+            else:
+                field_matches = field_name == expected_field
             accept_file = (
                 original_name is not None
                 and original_name != ''
-                and field_name == expected_field
+                and field_matches
             )
 
             dest_path = None
@@ -1124,6 +1155,7 @@ def build_export_pipeline(project, paths_obj, options):
     res_map = {
         '1920x1080': {'w': 1920, 'h': 1080, 'tag': '1080p'},
         '1280x720': {'w': 1280, 'h': 720, 'tag': '720p'},
+        '2560x1440': {'w': 2560, 'h': 1440, 'tag': '2k'},
         '3840x2160': {'w': 3840, 'h': 2160, 'tag': '4k'},
     }
     res_spec = res_map.get(str(options.get('resolution') or '1920x1080'), res_map['1920x1080'])
@@ -1134,6 +1166,7 @@ def build_export_pipeline(project, paths_obj, options):
     track1 = tracks.get('track1') if isinstance(tracks.get('track1'), list) else []
     track2 = tracks.get('track2') if isinstance(tracks.get('track2'), list) else []
     track3 = tracks.get('track3') if isinstance(tracks.get('track3'), list) else []
+    track4 = tracks.get('track4') if isinstance(tracks.get('track4'), list) else []
 
     if len(track1) == 0:
         raise ValueError('Track 1 must contain at least one video clip to export.')
@@ -1179,7 +1212,7 @@ def build_export_pipeline(project, paths_obj, options):
                 'fadeOutSec': max(0.0, to_number(clip.get('fadeOutSec'), 0.0)),
             })
 
-    for track_list in (track2, track3):
+    for track_list in (track2, track3, track4):
         for clip in track_list:
             if not isinstance(clip, dict):
                 continue
@@ -1635,20 +1668,121 @@ def _run_export_worker(job_id, plan):
                 pass
 
 
+def _run_extract_audio_worker(job_id, paths_obj, source_path, target_name, target_path):
+    tmp_path = os.path.join(
+        paths_obj['sourcesDir'],
+        '.tmp_extract_{}_{}.m4a'.format(os.getpid(), secrets.token_hex(4)),
+    )
+    try:
+        ensure_project_dirs(paths_obj)
+        if not os.path.isfile(target_path):
+            args = [
+                ffmpeg_path,
+                '-y',
+                '-hide_banner',
+                '-loglevel', 'error',
+                '-i', source_path,
+                '-vn',
+                '-c:a', 'aac',
+                '-b:a', '192k',
+                '-ar', str(SAMPLE_RATE),
+                '-ac', '2',
+                '-movflags', '+faststart',
+                tmp_path,
+            ]
+            res = subprocess.run(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=300,
+                check=False,
+            )
+            if res.returncode != 0 or not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) == 0:
+                err_msg = (res.stderr.decode('utf-8', errors='replace') or '').strip()
+                raise RuntimeError(err_msg or 'FFmpeg exited with code {}'.format(res.returncode))
+            os.replace(tmp_path, target_path)
+
+        src_obj = inspect_and_cache_source(
+            paths_obj,
+            paths_obj['id'],
+            target_path,
+            target_name,
+            'copied',
+        )
+
+        final_src = src_obj
+        reused_flag = False
+        with project_write_lock:
+            project = read_project_json(paths_obj)
+            if not project:
+                raise RuntimeError('Project not found while finishing audio extraction')
+            if not isinstance(project.get('sources'), list):
+                project['sources'] = []
+            existing = next(
+                (
+                    s for s in project['sources']
+                    if isinstance(s, dict)
+                    and str(s.get('name') or '').lower() == target_name.lower()
+                    and s.get('path')
+                    and os.path.isfile(str(s.get('path')))
+                ),
+                None,
+            )
+            if existing:
+                final_src = existing
+                reused_flag = True
+                if src_obj.get('id') and src_obj['id'] != existing.get('id') and os.path.isdir(paths_obj['cacheDir']):
+                    for entry in os.listdir(paths_obj['cacheDir']):
+                        if entry.startswith(src_obj['id'] + '.') or entry.startswith(src_obj['id'] + '_'):
+                            try:
+                                os.unlink(os.path.join(paths_obj['cacheDir'], entry))
+                            except Exception:
+                                pass
+            else:
+                project['sources'].append(src_obj)
+                project['updatedAt'] = iso_now()
+                write_project_json_atomic(paths_obj, project)
+
+        with audio_extract_jobs_lock:
+            job = audio_extract_jobs.get(job_id)
+            if job is not None:
+                job['status'] = 'completed'
+                job['reused'] = reused_flag
+                job['source'] = final_src
+                job['completedAt'] = iso_now()
+    except Exception as exc:
+        with audio_extract_jobs_lock:
+            job = audio_extract_jobs.get(job_id)
+            if job is not None:
+                job['status'] = 'failed'
+                job['error'] = str(exc) or 'Audio extraction failed'
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+
+
 # ---------------------------------------------------------------------------
 # HTTP Request Handler & Server
 # ---------------------------------------------------------------------------
 
 RE_PROJECT_ROOT = re.compile(r'^/api/projects/([^/]+)$')
 RE_PROJECT_DUPLICATE = re.compile(r'^/api/projects/([^/]+)/duplicate$')
+RE_PROJECT_EXPORT_ZIP = re.compile(r'^/api/projects/([^/]+)/export-zip$')
 RE_PROJECT_SOURCES_UPLOAD = re.compile(r'^/api/projects/([^/]+)/sources/upload$')
 RE_PROJECT_SOURCES_LINK = re.compile(r'^/api/projects/([^/]+)/sources/link$')
 RE_PROJECT_VERIFY_SOURCES = re.compile(r'^/api/projects/([^/]+)/verify-sources$')
 RE_PROJECT_RELINK = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/relink$')
+RE_PROJECT_EXTRACT_AUDIO = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/extract-audio$')
+RE_PROJECT_EXTRACT_AUDIO_JOB = re.compile(r'^/api/projects/([^/]+)/extract-audio/([^/]+)$')
 RE_PROJECT_MEDIA_DELETE = re.compile(r'^/api/projects/([^/]+)/media/([^/]+)$')
 RE_PROJECT_STREAM = re.compile(r'^/api/projects/([^/]+)/stream/([^/]+)$')
 RE_PROJECT_CACHE = re.compile(r'^/api/projects/([^/]+)/cache/([^/]+)$')
 RE_PROJECT_EXPORT = re.compile(r'^/api/projects/([^/]+)/export$')
+RE_PROJECT_EXPORTS_LIST = re.compile(r'^/api/projects/([^/]+)/exports$')
 RE_PROJECT_EXPORT_FILE = re.compile(r'^/api/projects/([^/]+)/exports/file/([^/]+)$')
 RE_PROJECT_EXPORT_JOB = re.compile(r'^/api/projects/([^/]+)/exports/([^/]+)$')
 RE_PNG_DOWNLOAD = re.compile(r'^/api/tools/png1080/download/([^/]+)$')
@@ -1851,6 +1985,11 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             filename = urllib.parse.unquote(m.group(2))
             return self._handle_download_export(proj_id, filename, head_only=head_only)
 
+        m = RE_PROJECT_EXPORTS_LIST.match(req_path)
+        if m:
+            proj_id = urllib.parse.unquote(m.group(1))
+            return self._handle_list_exports(proj_id, head_only=head_only)
+
         m = RE_PROJECT_EXPORT_JOB.match(req_path)
         if m:
             proj_id = urllib.parse.unquote(m.group(1))
@@ -1859,6 +1998,21 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 job = copy.deepcopy(export_jobs.get(job_id))
             if not job or job.get('projectId') != proj_id:
                 return self.send_json(404, {'error': 'Export job not found'}, head_only=head_only)
+            return self.send_json(200, {'job': job}, head_only=head_only)
+
+        m = RE_PROJECT_EXPORT_ZIP.match(req_path)
+        if m:
+            proj_id = urllib.parse.unquote(m.group(1))
+            return self._handle_export_project_zip(proj_id, head_only=head_only)
+
+        m = RE_PROJECT_EXTRACT_AUDIO_JOB.match(req_path)
+        if m:
+            proj_id = urllib.parse.unquote(m.group(1))
+            job_id = urllib.parse.unquote(m.group(2))
+            with audio_extract_jobs_lock:
+                job = copy.deepcopy(audio_extract_jobs.get(job_id))
+            if not job or job.get('projectId') != proj_id:
+                return self.send_json(404, {'error': 'Audio extraction job not found'}, head_only=head_only)
             return self.send_json(200, {'job': job}, head_only=head_only)
 
         m = RE_PROJECT_ROOT.match(req_path)
@@ -1893,6 +2047,9 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         if req_path == '/api/projects':
             return self._handle_create_project()
 
+        if req_path == '/api/projects/import-zip':
+            return self._handle_import_project_zip()
+
         m = RE_PROJECT_DUPLICATE.match(req_path)
         if m:
             return self._handle_duplicate_project(urllib.parse.unquote(m.group(1)))
@@ -1912,6 +2069,13 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         m = RE_PROJECT_RELINK.match(req_path)
         if m:
             return self._handle_relink_source(
+                urllib.parse.unquote(m.group(1)),
+                urllib.parse.unquote(m.group(2)),
+            )
+
+        m = RE_PROJECT_EXTRACT_AUDIO.match(req_path)
+        if m:
+            return self._handle_extract_audio(
                 urllib.parse.unquote(m.group(1)),
                 urllib.parse.unquote(m.group(2)),
             )
@@ -1947,6 +2111,12 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 urllib.parse.unquote(m.group(1)),
                 urllib.parse.unquote(m.group(2)),
                 query,
+            )
+        m = RE_PROJECT_EXPORT_FILE.match(req_path)
+        if m:
+            return self._handle_delete_export_file(
+                urllib.parse.unquote(m.group(1)),
+                urllib.parse.unquote(m.group(2)),
             )
         m = RE_PROJECT_ROOT.match(req_path)
         if m:
@@ -2281,7 +2451,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                         t1 = tracks.get('track1') if isinstance(tracks.get('track1'), list) else []
                         t2 = tracks.get('track2') if isinstance(tracks.get('track2'), list) else []
                         t3 = tracks.get('track3') if isinstance(tracks.get('track3'), list) else []
-                        clip_count = len(t1) + len(t2) + len(t3)
+                        t4 = tracks.get('track4') if isinstance(tracks.get('track4'), list) else []
+                        clip_count = len(t1) + len(t2) + len(t3) + len(t4)
                         total_frames = compute_track1_duration_frames(t1, project.get('transitions') or [])
                         sources = project.get('sources') if isinstance(project.get('sources'), list) else []
                         proj_list.append({
@@ -2335,50 +2506,55 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             self._drain_request_body()
             return self.send_json(400, {'error': 'Invalid project id'})
         try:
-            existing = read_project_json(paths_obj)
-            if not existing:
+            if not os.path.isfile(paths_obj['jsonFile']):
                 self._drain_request_body()
                 return self.send_json(404, {'error': 'Project not found'})
             payload = self.read_json_body()
             if not isinstance(payload, dict):
                 payload = {}
 
-            p_name = payload.get('name')
-            merged = dict(existing)
-            merged['name'] = p_name.strip() if isinstance(p_name, str) and p_name.strip() else existing.get('name')
-            merged['snapEnabled'] = (
-                payload['snapEnabled']
-                if isinstance(payload.get('snapEnabled'), bool)
-                else existing.get('snapEnabled')
-            )
-            merged['rippleSyncAudio'] = (
-                payload['rippleSyncAudio']
-                if isinstance(payload.get('rippleSyncAudio'), bool)
-                else existing.get('rippleSyncAudio')
-            )
-            merged['sources'] = payload['sources'] if isinstance(payload.get('sources'), list) else existing.get('sources')
+            with project_write_lock:
+                existing = read_project_json(paths_obj)
+                if not existing:
+                    return self.send_json(404, {'error': 'Project not found'})
 
-            p_tracks = payload.get('tracks')
-            if isinstance(p_tracks, dict):
-                merged['tracks'] = {
-                    'track1': p_tracks['track1'] if isinstance(p_tracks.get('track1'), list) else [],
-                    'track2': p_tracks['track2'] if isinstance(p_tracks.get('track2'), list) else [],
-                    'track3': p_tracks['track3'] if isinstance(p_tracks.get('track3'), list) else [],
-                }
-            else:
-                merged['tracks'] = existing.get('tracks')
+                p_name = payload.get('name')
+                merged = dict(existing)
+                merged['name'] = p_name.strip() if isinstance(p_name, str) and p_name.strip() else existing.get('name')
+                merged['snapEnabled'] = (
+                    payload['snapEnabled']
+                    if isinstance(payload.get('snapEnabled'), bool)
+                    else existing.get('snapEnabled')
+                )
+                merged['rippleSyncAudio'] = (
+                    payload['rippleSyncAudio']
+                    if isinstance(payload.get('rippleSyncAudio'), bool)
+                    else existing.get('rippleSyncAudio')
+                )
+                merged['sources'] = payload['sources'] if isinstance(payload.get('sources'), list) else existing.get('sources')
 
-            merged['transitions'] = (
-                payload['transitions']
-                if isinstance(payload.get('transitions'), list)
-                else (existing.get('transitions') or [])
-            )
-            merged['updatedAt'] = iso_now()
+                p_tracks = payload.get('tracks')
+                if isinstance(p_tracks, dict):
+                    merged['tracks'] = {
+                        'track1': p_tracks['track1'] if isinstance(p_tracks.get('track1'), list) else [],
+                        'track2': p_tracks['track2'] if isinstance(p_tracks.get('track2'), list) else [],
+                        'track3': p_tracks['track3'] if isinstance(p_tracks.get('track3'), list) else [],
+                        'track4': p_tracks['track4'] if isinstance(p_tracks.get('track4'), list) else [],
+                    }
+                else:
+                    merged['tracks'] = existing.get('tracks')
 
-            updated = normalize_project_data(merged)
-            verify_project_sources(updated)
-            write_project_json_atomic(paths_obj, updated)
-            return self.send_json(200, {'project': updated})
+                merged['transitions'] = (
+                    payload['transitions']
+                    if isinstance(payload.get('transitions'), list)
+                    else (existing.get('transitions') or [])
+                )
+                merged['updatedAt'] = iso_now()
+
+                updated = normalize_project_data(merged)
+                verify_project_sources(updated)
+                write_project_json_atomic(paths_obj, updated)
+                return self.send_json(200, {'project': updated})
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
 
@@ -2388,18 +2564,21 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             self._drain_request_body()
             return self.send_json(400, {'error': 'Invalid project id'})
         try:
-            project = read_project_json(paths_obj)
-            if not project:
+            if not os.path.isfile(paths_obj['jsonFile']):
                 self._drain_request_body()
                 return self.send_json(404, {'error': 'Project not found'})
             body = self.read_json_body()
             new_name = str(body.get('name') or '').strip()
             if not new_name:
                 return self.send_json(400, {'error': 'Project name is required'})
-            project['name'] = new_name
-            project['updatedAt'] = iso_now()
-            write_project_json_atomic(paths_obj, project)
-            return self.send_json(200, {'project': project})
+            with project_write_lock:
+                project = read_project_json(paths_obj)
+                if not project:
+                    return self.send_json(404, {'error': 'Project not found'})
+                project['name'] = new_name
+                project['updatedAt'] = iso_now()
+                write_project_json_atomic(paths_obj, project)
+                return self.send_json(200, {'project': project})
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
 
@@ -2467,6 +2646,37 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             return self.send_json(201, {'project': cloned})
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
+
+    def _commit_added_sources(self, paths_obj, fallback_project, added, skipped):
+        sources_dir_real = os.path.realpath(paths_obj['sourcesDir'])
+        with project_write_lock:
+            fresh_project = read_project_json(paths_obj) or fallback_project
+            if not isinstance(fresh_project.get('sources'), list):
+                fresh_project['sources'] = []
+            fresh_names = {str(s.get('name') or '').lower() for s in fresh_project['sources']}
+            final_added = []
+            for src_item in added:
+                nm_lower = str(src_item.get('name') or '').lower()
+                if nm_lower in fresh_names:
+                    src_path = src_item.get('path')
+                    if (
+                        src_item.get('storageType') == 'copied'
+                        and src_path
+                        and os.path.realpath(str(src_path)).startswith(sources_dir_real + os.sep)
+                        and os.path.exists(str(src_path))
+                    ):
+                        try:
+                            os.unlink(str(src_path))
+                        except Exception:
+                            pass
+                    skipped.append(src_item.get('name'))
+                else:
+                    fresh_project['sources'].append(src_item)
+                    fresh_names.add(nm_lower)
+                    final_added.append(src_item)
+            fresh_project['updatedAt'] = iso_now()
+            write_project_json_atomic(paths_obj, fresh_project)
+            return final_added, fresh_project
 
     def _handle_sources_upload(self, proj_id):
         paths_obj = get_project_paths(proj_id)
@@ -2568,8 +2778,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                         os.unlink(f['path'])
                     errors.append('Failed to inspect {}: {}'.format(f['originalname'], exc))
 
-            project['updatedAt'] = iso_now()
-            write_project_json_atomic(paths_obj, project)
+            added, project = self._commit_added_sources(paths_obj, project, added, skipped)
             return self.send_json(200, {
                 'added': added,
                 'skipped': skipped,
@@ -2640,8 +2849,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     errors.append('Failed to inspect {}: {}'.format(base_name, exc))
 
-            project['updatedAt'] = iso_now()
-            write_project_json_atomic(paths_obj, project)
+            added, project = self._commit_added_sources(paths_obj, project, added, skipped)
             return self.send_json(200, {
                 'added': added,
                 'skipped': skipped,
@@ -2706,10 +2914,16 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 new_storage,
                 existing.get('id'),
             )
-            sources_list[idx] = updated_source
-            project['updatedAt'] = iso_now()
-            write_project_json_atomic(paths_obj, project)
-            return self.send_json(200, {'source': updated_source, 'sources': project['sources']})
+            with project_write_lock:
+                fresh_project = read_project_json(paths_obj) or project
+                fresh_sources = fresh_project.get('sources') if isinstance(fresh_project.get('sources'), list) else []
+                fresh_idx = next((i for i, s in enumerate(fresh_sources) if s.get('id') == source_id), -1)
+                if fresh_idx == -1:
+                    return self.send_json(404, {'error': 'Source not found in project'})
+                fresh_sources[fresh_idx] = updated_source
+                fresh_project['updatedAt'] = iso_now()
+                write_project_json_atomic(paths_obj, fresh_project)
+                return self.send_json(200, {'source': updated_source, 'sources': fresh_project['sources']})
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
 
@@ -2719,89 +2933,84 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             return self.send_json(400, {'error': 'Invalid project id'})
 
         try:
-            project = read_project_json(paths_obj)
-            if not project:
-                return self.send_json(404, {'error': 'Project not found'})
+            with project_write_lock:
+                project = read_project_json(paths_obj)
+                if not project:
+                    return self.send_json(404, {'error': 'Project not found'})
 
-            requested_name = os.path.basename(raw_filename or '')
-            requested_source_id = (query.get('sourceId') or [None])[0]
-            if not requested_name and not requested_source_id:
-                return self.send_json(400, {'error': 'Filename is required'})
+                requested_name = os.path.basename(raw_filename or '')
+                requested_source_id = (query.get('sourceId') or [None])[0]
+                if not requested_name and not requested_source_id:
+                    return self.send_json(400, {'error': 'Filename is required'})
 
-            sources_list = project.get('sources') if isinstance(project.get('sources'), list) else []
-            target_lower = requested_name.lower()
-            idx = -1
-            if requested_source_id:
-                idx = next((i for i, s in enumerate(sources_list) if s.get('id') == requested_source_id), -1)
-            if idx == -1 and target_lower:
-                idx = next((i for i, s in enumerate(sources_list) if str(s.get('name') or '').lower() == target_lower), -1)
-            if idx == -1:
-                return self.send_json(404, {'error': 'Media file not found: {}'.format(requested_name)})
+                sources_list = project.get('sources') if isinstance(project.get('sources'), list) else []
+                target_lower = requested_name.lower()
+                idx = -1
+                if requested_source_id:
+                    idx = next((i for i, s in enumerate(sources_list) if s.get('id') == requested_source_id), -1)
+                if idx == -1 and target_lower:
+                    idx = next((i for i, s in enumerate(sources_list) if str(s.get('name') or '').lower() == target_lower), -1)
+                if idx == -1:
+                    return self.send_json(404, {'error': 'Media file not found: {}'.format(requested_name)})
 
-            target_source = sources_list[idx]
+                target_source = sources_list[idx]
 
-            # Check timeline usage across all tracks
-            used_ids = set()
-            tracks = project.get('tracks') if isinstance(project.get('tracks'), dict) else {}
-            for tk in ('track1', 'track2', 'track3'):
-                clips = tracks.get(tk) if isinstance(tracks.get(tk), list) else []
-                for clip in clips:
-                    if isinstance(clip, dict) and clip.get('sourceId'):
-                        used_ids.add(clip['sourceId'])
-            if target_source.get('id') in used_ids:
-                return self.send_json(409, {
-                    'error': 'Delete clips from timeline before deleting source file.',
-                })
+                # Check timeline usage across all tracks (Video Track + Audio 1..3)
+                used_ids = collect_used_source_ids(project)
+                if target_source.get('id') in used_ids:
+                    return self.send_json(409, {
+                        'error': 'Delete clips from timeline before deleting source file.',
+                    })
 
-            project_root_resolved = os.path.abspath(paths_obj['root'])
-            candidate_files = set()
-            if target_source.get('path'):
-                resolved_src = os.path.abspath(str(target_source['path']))
-                if resolved_src.startswith(project_root_resolved + os.sep):
-                    candidate_files.add(resolved_src)
-            if target_source.get('name'):
-                candidate_files.add(os.path.join(paths_obj['sourcesDir'], os.path.basename(target_source['name'])))
-                candidate_files.add(os.path.join(paths_obj['root'], 'media', os.path.basename(target_source['name'])))
-            if target_source.get('path') and target_source.get('origin') == 'copied':
-                candidate_files.add(os.path.join(paths_obj['sourcesDir'], os.path.basename(str(target_source['path']))))
+                project_root_resolved = os.path.abspath(paths_obj['root'])
+                candidate_files = set()
+                if target_source.get('path'):
+                    resolved_src = os.path.abspath(str(target_source['path']))
+                    if resolved_src.startswith(project_root_resolved + os.sep):
+                        candidate_files.add(resolved_src)
+                if target_source.get('name'):
+                    candidate_files.add(os.path.join(paths_obj['sourcesDir'], os.path.basename(target_source['name'])))
+                    candidate_files.add(os.path.join(paths_obj['root'], 'media', os.path.basename(target_source['name'])))
+                if target_source.get('path') and target_source.get('origin') == 'copied':
+                    candidate_files.add(os.path.join(paths_obj['sourcesDir'], os.path.basename(str(target_source['path']))))
 
-            other_paths = {
-                os.path.abspath(str(s['path']))
-                for s_idx, s in enumerate(sources_list)
-                if s_idx != idx and s.get('path')
-            }
+                other_paths = {
+                    os.path.abspath(str(s['path']))
+                    for s_idx, s in enumerate(sources_list)
+                    if s_idx != idx and s.get('path')
+                }
 
-            for file_to_delete in candidate_files:
-                resolved_del = os.path.abspath(file_to_delete)
-                if (
-                    resolved_del.startswith(project_root_resolved + os.sep)
-                    and resolved_del not in other_paths
-                    and os.path.exists(resolved_del)
-                ):
+                for file_to_delete in candidate_files:
+                    resolved_del = os.path.abspath(file_to_delete)
+                    if (
+                        resolved_del.startswith(project_root_resolved + os.sep)
+                        and resolved_del not in other_paths
+                        and os.path.exists(resolved_del)
+                    ):
+                        try:
+                            os.unlink(resolved_del)
+                        except Exception:
+                            pass
+
+                if os.path.isdir(paths_obj['cacheDir']) and target_source.get('id'):
                     try:
-                        os.unlink(resolved_del)
+                        for entry in os.listdir(paths_obj['cacheDir']):
+                            if entry.startswith(target_source['id']):
+                                cache_file = os.path.join(paths_obj['cacheDir'], entry)
+                                if os.path.isfile(cache_file):
+                                    os.unlink(cache_file)
                     except Exception:
                         pass
 
-            if os.path.isdir(paths_obj['cacheDir']) and target_source.get('id'):
-                try:
-                    for entry in os.listdir(paths_obj['cacheDir']):
-                        if entry.startswith(target_source['id']):
-                            cache_file = os.path.join(paths_obj['cacheDir'], entry)
-                            if os.path.isfile(cache_file):
-                                os.unlink(cache_file)
-                except Exception:
-                    pass
-
-            sources_list.pop(idx)
-            project['sources'] = sources_list
-            project['updatedAt'] = iso_now()
-            write_project_json_atomic(paths_obj, project)
-            return self.send_json(200, {
-                'ok': True,
-                'deletedId': target_source.get('id'),
-                'sources': project['sources'],
-            })
+                sources_list.pop(idx)
+                project['sources'] = sources_list
+                project['updatedAt'] = iso_now()
+                write_project_json_atomic(paths_obj, project)
+                return self.send_json(200, {
+                    'ok': True,
+                    'deletedId': target_source.get('id'),
+                    'sources': project['sources'],
+                })
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
 
@@ -2967,6 +3176,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         if not paths_obj:
             return self.send_text(400, 'Invalid project id', head_only=head_only)
         safe_name = os.path.basename(filename or '')
+        if not safe_name or safe_name.startswith('.'):
+            return self.send_text(400, 'Invalid filename', head_only=head_only)
         file_path = os.path.join(paths_obj['exportsDir'], safe_name)
         if not os.path.isfile(file_path):
             return self.send_text(404, 'Exported file not found', head_only=head_only)
@@ -2976,6 +3187,514 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             download_name=safe_name,
             head_only=head_only,
         )
+
+    def _handle_list_exports(self, proj_id, head_only=False):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            return self.send_json(400, {'error': 'Invalid project id'}, head_only=head_only)
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'}, head_only=head_only)
+
+            exports_dir = paths_obj['exportsDir']
+            items = []
+            if os.path.isdir(exports_dir):
+                with os.scandir(exports_dir) as it:
+                    for entry in it:
+                        if entry.name.startswith('.'):
+                            continue
+                        if not entry.name.lower().endswith('.mp4'):
+                            continue
+                        try:
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            items.append({
+                                'filename': entry.name,
+                                'size': st.st_size,
+                                'mtimeMs': st.st_mtime * 1000.0,
+                                'createdAt': iso_from_ts(st.st_mtime),
+                                'downloadUrl': '/api/projects/{}/exports/file/{}'.format(
+                                    paths_obj['id'], urllib.parse.quote(entry.name)
+                                ),
+                            })
+                        except Exception:
+                            pass
+            items.sort(key=lambda x: (-x['mtimeMs'], x['filename'].lower()))
+            return self.send_json(200, {
+                'exports': items,
+                'exportsDir': exports_dir,
+            }, head_only=head_only)
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)}, head_only=head_only)
+
+    def _handle_delete_export_file(self, proj_id, filename):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            return self.send_json(400, {'error': 'Invalid project id'})
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+
+            safe_name = os.path.basename(filename or '')
+            if not safe_name or safe_name.startswith('.') or not safe_name.lower().endswith('.mp4'):
+                return self.send_json(400, {'error': 'Invalid exported filename'})
+
+            exports_real = os.path.realpath(paths_obj['exportsDir'])
+            target_real = os.path.realpath(os.path.join(exports_real, safe_name))
+            if not target_real.startswith(exports_real + os.sep):
+                return self.send_json(400, {'error': 'Invalid export path'})
+            if not os.path.isfile(target_real):
+                return self.send_json(404, {'error': 'Exported file not found'})
+
+            with export_jobs_lock:
+                is_running = any(
+                    j.get('projectId') == paths_obj['id']
+                    and j.get('status') == 'running'
+                    and j.get('filename') == safe_name
+                    for j in export_jobs.values()
+                )
+            if is_running:
+                return self.send_json(409, {'error': 'Cannot delete file while export is still running'})
+
+            os.unlink(target_real)
+            return self.send_json(200, {'ok': True, 'deleted': safe_name})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_export_project_zip(self, proj_id, head_only=False):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            return self.send_json(400, {'error': 'Invalid project id'}, head_only=head_only)
+
+        tmp_zip_path = None
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'}, head_only=head_only)
+
+            normalize_project_data(project)
+            used_ids = collect_used_source_ids(project)
+            all_sources = project.get('sources') if isinstance(project.get('sources'), list) else []
+            used_sources = [s for s in all_sources if isinstance(s, dict) and s.get('id') in used_ids]
+            excluded_unused_count = max(0, len(all_sources) - len(used_sources))
+
+            export_project = copy.deepcopy(project)
+            export_sources = []
+            used_arc_names = set()
+            added_cache_files = set()
+
+            tmp_zip_path = os.path.join(
+                tempfile.gettempdir(),
+                'gcut_export_{}_{}.zip'.format(paths_obj['id'], secrets.token_hex(4)),
+            )
+
+            with zipfile.ZipFile(tmp_zip_path, 'w', allowZip64=True) as zf:
+                for src in used_sources:
+                    src_copy = copy.deepcopy(src)
+                    raw_leaf = os.path.basename(
+                        src_copy.get('name') or src_copy.get('path') or (str(src_copy.get('id') or 'media') + '.bin')
+                    )
+                    stem, ext = os.path.splitext(raw_leaf)
+                    clean_stem = sanitize_filename_component(stem).strip() or 'media'
+                    clean_ext = sanitize_filename_component(ext)
+                    candidate = clean_stem + clean_ext
+                    counter = 1
+                    while candidate.lower() in used_arc_names:
+                        candidate = '{}_{}{}'.format(clean_stem, counter, clean_ext)
+                        counter += 1
+                    used_arc_names.add(candidate.lower())
+
+                    src_path = src_copy.get('path')
+                    if src_path and os.path.isfile(str(src_path)):
+                        comp = zipfile.ZIP_STORED if clean_ext.lower() in ZIP_STORED_EXTENSIONS else zipfile.ZIP_DEFLATED
+                        zf.write(str(src_path), arcname='sources/' + candidate, compress_type=comp)
+                        src_copy['missing'] = False
+                    else:
+                        src_copy['missing'] = True
+
+                    src_copy['storageType'] = 'copied'
+                    src_copy['bundlePath'] = 'sources/' + candidate
+                    src_copy['path'] = 'sources/' + candidate
+
+                    cache_names = set()
+                    for url_key in ('thumbnailUrl', 'peaksUrl'):
+                        u = src_copy.get(url_key)
+                        if u and isinstance(u, str):
+                            cf = os.path.basename(u.split('?', 1)[0].replace('\\', '/'))
+                            if cf:
+                                cache_names.add(cf)
+                    src_id = src_copy.get('id')
+                    if src_id and os.path.isdir(paths_obj['cacheDir']):
+                        try:
+                            for entry in os.listdir(paths_obj['cacheDir']):
+                                if entry.startswith(src_id + '.') or entry.startswith(src_id + '_'):
+                                    cache_names.add(entry)
+                        except Exception:
+                            pass
+
+                    for cf_name in sorted(cache_names):
+                        if cf_name in added_cache_files:
+                            continue
+                        cf_path = os.path.join(paths_obj['cacheDir'], cf_name)
+                        if os.path.isfile(cf_path):
+                            comp = zipfile.ZIP_STORED if cf_name.lower().endswith(('.jpg', '.jpeg', '.png')) else zipfile.ZIP_DEFLATED
+                            zf.write(cf_path, arcname='cache/' + cf_name, compress_type=comp)
+                            added_cache_files.add(cf_name)
+
+                    export_sources.append(src_copy)
+
+                export_project['sources'] = export_sources
+                zf.writestr(
+                    'project.json',
+                    json.dumps(export_project, indent=2, ensure_ascii=False).encode('utf-8'),
+                    compress_type=zipfile.ZIP_DEFLATED,
+                )
+                manifest = {
+                    'format': 'gcut-project-bundle',
+                    'version': 1,
+                    'exportedAt': iso_now(),
+                    'inUseOnly': True,
+                    'exportedSourcesCount': len(export_sources),
+                    'excludedUnusedSourcesCount': excluded_unused_count,
+                    'excludesRenderedExports': True,
+                }
+                zf.writestr(
+                    'gcut_bundle.json',
+                    json.dumps(manifest, indent=2, ensure_ascii=False).encode('utf-8'),
+                    compress_type=zipfile.ZIP_DEFLATED,
+                )
+
+            proj_slug = sanitize_filename_component(project.get('name') or 'gcut_project').strip() or 'gcut_project'
+            dl_name = proj_slug + '_gcut_project.zip'
+            return self.send_file_response(
+                tmp_zip_path,
+                content_type='application/zip',
+                no_store=True,
+                download_name=dl_name,
+                head_only=head_only,
+            )
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)}, head_only=head_only)
+        finally:
+            if tmp_zip_path and os.path.exists(tmp_zip_path):
+                try:
+                    os.unlink(tmp_zip_path)
+                except Exception:
+                    pass
+
+    def _safe_zip_rel_parts(self, rel_posix):
+        cleaned = (rel_posix or '').replace('\\', '/').strip('/')
+        if not cleaned:
+            return None
+        parts = cleaned.split('/')
+        if any(p in ('', '.', '..') or '\x00' in p for p in parts):
+            return None
+        return parts
+
+    def _handle_import_project_zip(self):
+        uploaded_files = []
+        dest_paths = None
+
+        def cleanup_tmp():
+            for f in uploaded_files:
+                try:
+                    if f.get('path') and os.path.exists(f['path']):
+                        os.unlink(f['path'])
+                except Exception:
+                    pass
+
+        try:
+            content_type = self.headers.get('Content-Type', '')
+            content_length = int(self.headers.get('Content-Length', '0') or '0')
+            tmp_upload_dir = os.path.join(tempfile.gettempdir(), 'gcut_zip_imports')
+            os.makedirs(tmp_upload_dir, exist_ok=True)
+
+            def file_factory(original_name):
+                tmp_name = '{}_{}.zip'.format(int(time.time() * 1000), secrets.token_hex(4))
+                dest = os.path.join(tmp_upload_dir, tmp_name)
+                return dest, open(dest, 'wb')
+
+            uploaded_files = parse_multipart_stream(
+                self.rfile, content_type, content_length, file_factory, expected_field=('file', 'files')
+            )
+            if len(uploaded_files) == 0:
+                return self.send_json(400, {'error': 'No ZIP archive uploaded'})
+
+            zip_path = uploaded_files[0].get('path')
+            if not zip_path or not os.path.isfile(zip_path) or not zipfile.is_zipfile(zip_path):
+                return self.send_json(400, {'error': 'Uploaded file is not a valid ZIP archive'})
+
+            with zipfile.ZipFile(zip_path, 'r') as zf:
+                infos = [
+                    info for info in zf.infolist()
+                    if not info.is_dir()
+                    and not info.filename.replace('\\', '/').startswith('__MACOSX/')
+                    and '/._' not in info.filename.replace('\\', '/')
+                    and not os.path.basename(info.filename.replace('\\', '/')).startswith('._')
+                ]
+
+                proj_entry = None
+                prefix = ''
+                for info in infos:
+                    norm = info.filename.replace('\\', '/').lstrip('./')
+                    if norm == 'project.json':
+                        proj_entry = info
+                        prefix = ''
+                        break
+                if proj_entry is None:
+                    candidates = []
+                    for info in infos:
+                        norm = info.filename.replace('\\', '/').lstrip('./')
+                        if '/' in norm and norm.endswith('/project.json') and norm.count('/') == 1:
+                            candidates.append((norm, info))
+                    if candidates:
+                        candidates.sort(key=lambda x: len(x[0]))
+                        norm, proj_entry = candidates[0]
+                        prefix = norm[:-len('project.json')]
+
+                if proj_entry is None:
+                    return self.send_json(400, {'error': 'Invalid gCut archive: project.json not found'})
+
+                raw_proj_bytes = zf.read(proj_entry)
+                try:
+                    project = json.loads(raw_proj_bytes.decode('utf-8'))
+                except Exception:
+                    return self.send_json(400, {'error': 'Invalid project.json inside ZIP archive'})
+                if not isinstance(project, dict):
+                    return self.send_json(400, {'error': 'Invalid project format inside ZIP archive'})
+
+                new_id = generate_project_id()
+                dest_paths = get_project_paths(new_id)
+                ensure_project_dirs(dest_paths)
+                sources_real = os.path.realpath(dest_paths['sourcesDir'])
+                cache_real = os.path.realpath(dest_paths['cacheDir'])
+
+                for info in infos:
+                    # Reject symlinks inside ZIP archives
+                    mode = (info.external_attr >> 16) & 0o170000
+                    if mode == 0o120000:
+                        continue
+                    norm = info.filename.replace('\\', '/').lstrip('./')
+                    if prefix and not norm.startswith(prefix):
+                        continue
+                    rel = norm[len(prefix):] if prefix else norm
+                    if rel.startswith('sources/'):
+                        parts = self._safe_zip_rel_parts(rel[len('sources/'):])
+                        if not parts:
+                            continue
+                        target_base = sources_real
+                        out_path = os.path.realpath(os.path.join(target_base, *parts))
+                    elif rel.startswith('cache/'):
+                        parts = self._safe_zip_rel_parts(rel[len('cache/'):])
+                        if not parts:
+                            continue
+                        target_base = cache_real
+                        out_path = os.path.realpath(os.path.join(target_base, *parts))
+                    else:
+                        continue
+
+                    if not out_path.startswith(target_base + os.sep):
+                        raise ValueError('Unsafe path inside ZIP archive: {}'.format(rel))
+                    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                    with zf.open(info, 'r') as src_fh, open(out_path, 'wb') as out_fh:
+                        shutil.copyfileobj(src_fh, out_fh, length=65536)
+
+                now = iso_now()
+                project['id'] = new_id
+                project['name'] = str(project.get('name') or '').strip() or 'Imported Project'
+                project['createdAt'] = project.get('createdAt') or now
+                project['updatedAt'] = now
+
+                norm_sources = []
+                for src in (project.get('sources') or []):
+                    if not isinstance(src, dict):
+                        continue
+                    s_copy = dict(src)
+                    bundle_rel = s_copy.pop('bundlePath', None)
+                    rel_parts = None
+                    if isinstance(bundle_rel, str):
+                        b_norm = bundle_rel.replace('\\', '/').lstrip('./')
+                        if b_norm.startswith('sources/'):
+                            rel_parts = self._safe_zip_rel_parts(b_norm[len('sources/'):])
+                    if rel_parts is None and isinstance(s_copy.get('path'), str):
+                        p_norm = s_copy['path'].replace('\\', '/').lstrip('./')
+                        if p_norm.startswith('sources/'):
+                            rel_parts = self._safe_zip_rel_parts(p_norm[len('sources/'):])
+                        elif '/sources/' in p_norm:
+                            after = p_norm.split('/sources/')[-1]
+                            rel_parts = self._safe_zip_rel_parts(after)
+                        else:
+                            leaf = os.path.basename(p_norm)
+                            rel_parts = self._safe_zip_rel_parts(leaf) if leaf else None
+                    if rel_parts is None and s_copy.get('name'):
+                        leaf = sanitize_filename_component(os.path.basename(str(s_copy['name'])))
+                        rel_parts = self._safe_zip_rel_parts(leaf) if leaf else None
+
+                    if rel_parts:
+                        mapped_path = os.path.join(dest_paths['sourcesDir'], *rel_parts)
+                        if not os.path.isfile(mapped_path):
+                            leaf_fallback = os.path.join(dest_paths['sourcesDir'], os.path.basename(rel_parts[-1]))
+                            if os.path.isfile(leaf_fallback):
+                                mapped_path = leaf_fallback
+                        s_copy['path'] = mapped_path
+                    else:
+                        s_copy['path'] = ''
+                    s_copy['storageType'] = 'copied'
+
+                    for url_key in ('thumbnailUrl', 'peaksUrl'):
+                        raw_url = s_copy.get(url_key)
+                        if raw_url and isinstance(raw_url, str):
+                            leaf = os.path.basename(raw_url.split('?', 1)[0].replace('\\', '/'))
+                            if leaf and os.path.isfile(os.path.join(dest_paths['cacheDir'], leaf)):
+                                s_copy[url_key] = '/api/projects/{}/cache/{}'.format(
+                                    new_id, urllib.parse.quote(leaf)
+                                )
+                            else:
+                                s_copy[url_key] = None
+                    norm_sources.append(s_copy)
+
+                project['sources'] = norm_sources
+                normalize_project_data(project)
+                verify_project_sources(project)
+                write_project_json_atomic(dest_paths, project)
+                dest_paths = None  # Commit succeeded; preserve extracted directory
+                return self.send_json(201, {'project': project})
+        except ValueError as exc:
+            if dest_paths and os.path.exists(dest_paths['root']):
+                shutil.rmtree(dest_paths['root'], ignore_errors=True)
+            return self.send_json(400, {'error': str(exc)})
+        except Exception as exc:
+            if dest_paths and os.path.exists(dest_paths['root']):
+                shutil.rmtree(dest_paths['root'], ignore_errors=True)
+            return self.send_json(500, {'error': str(exc)})
+        finally:
+            cleanup_tmp()
+
+    def _handle_extract_audio(self, proj_id, source_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+        self._drain_request_body()
+
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+            sources_list = project.get('sources') if isinstance(project.get('sources'), list) else []
+            source = next((s for s in sources_list if s.get('id') == source_id), None)
+            if not source:
+                return self.send_json(404, {'error': 'Source not found in project'})
+            if not source.get('hasAudio'):
+                return self.send_json(400, {'error': 'Selected video has no audio stream'})
+            src_path = source.get('path')
+            if not src_path or not os.path.isfile(str(src_path)):
+                return self.send_json(404, {'error': 'Source video file is missing on disk'})
+
+            target_name = get_extracted_m4a_name(source.get('name') or src_path)
+
+            # 1. Reuse if matching .m4a is already in project sources and exists on disk
+            existing = next(
+                (
+                    s for s in sources_list
+                    if isinstance(s, dict)
+                    and str(s.get('name') or '').lower() == target_name.lower()
+                    and s.get('path')
+                    and os.path.isfile(str(s.get('path')))
+                ),
+                None,
+            )
+            if existing:
+                return self.send_json(200, {
+                    'status': 'completed',
+                    'reused': True,
+                    'source': existing,
+                    'sources': sources_list,
+                })
+
+            # 2. If a background extraction for the same project + target file is already running, return it
+            with audio_extract_jobs_lock:
+                running_job = next(
+                    (
+                        copy.deepcopy(j) for j in audio_extract_jobs.values()
+                        if j.get('projectId') == paths_obj['id']
+                        and j.get('status') == 'running'
+                        and str(j.get('targetName') or '').lower() == target_name.lower()
+                    ),
+                    None,
+                )
+            if running_job:
+                return self.send_json(202, {'job': running_job})
+
+            ensure_project_dirs(paths_obj)
+            target_path = os.path.join(paths_obj['sourcesDir'], target_name)
+
+            # 3. If .m4a file already exists in project sources/ on disk, inspect & register without re-encoding
+            if os.path.isfile(target_path) and os.path.getsize(target_path) > 0:
+                if not ffprobe_path:
+                    return self.send_json(400, {'error': 'FFprobe not found. Install via: brew install ffmpeg'})
+                src_obj = inspect_and_cache_source(
+                    paths_obj, paths_obj['id'], target_path, target_name, 'copied'
+                )
+                with project_write_lock:
+                    fresh_project = read_project_json(paths_obj) or project
+                    if not isinstance(fresh_project.get('sources'), list):
+                        fresh_project['sources'] = []
+                    dup = next(
+                        (
+                            s for s in fresh_project['sources']
+                            if isinstance(s, dict)
+                            and str(s.get('name') or '').lower() == target_name.lower()
+                            and s.get('path')
+                            and os.path.isfile(str(s.get('path')))
+                        ),
+                        None,
+                    )
+                    if dup:
+                        src_obj = dup
+                    else:
+                        fresh_project['sources'].append(src_obj)
+                        fresh_project['updatedAt'] = iso_now()
+                        write_project_json_atomic(paths_obj, fresh_project)
+                    return self.send_json(200, {
+                        'status': 'completed',
+                        'reused': True,
+                        'source': src_obj,
+                        'sources': fresh_project['sources'],
+                    })
+
+            # 4. Require FFmpeg + FFprobe for background extraction
+            if not ffmpeg_path or not ffprobe_path:
+                return self.send_json(400, {'error': 'FFmpeg or FFprobe not found. Install via: brew install ffmpeg'})
+
+            job_id = generate_id('aud', 6)
+            job = {
+                'id': job_id,
+                'projectId': paths_obj['id'],
+                'sourceId': source_id,
+                'targetName': target_name,
+                'status': 'running',
+                'reused': False,
+                'source': None,
+                'error': None,
+                'startedAt': iso_now(),
+            }
+            with audio_extract_jobs_lock:
+                audio_extract_jobs[job_id] = job
+                job_copy = copy.deepcopy(job)
+
+            t = threading.Thread(
+                target=_run_extract_audio_worker,
+                args=(job_id, paths_obj, src_path, target_name, target_path),
+                daemon=True,
+            )
+            t.start()
+            return self.send_json(202, {'job': job_copy})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
 
 
 class GCutHTTPServer(ThreadingHTTPServer):

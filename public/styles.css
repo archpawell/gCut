@@ -17,6 +17,8 @@
   --accent-amber-soft: rgba(249, 171, 0, 0.16);
   --accent-red: #D93025;
   --accent-red-soft: rgba(217, 48, 37, 0.12);
+  --accent-purple: #9334E6;
+  --accent-purple-soft: rgba(147, 52, 230, 0.14);
 
   --on-accent: #FFFFFF;
   --stage-bg: #0D0E10;
@@ -42,6 +44,8 @@
   --accent-amber-soft: rgba(253, 214, 99, 0.16);
   --accent-red: #F28B82;
   --accent-red-soft: rgba(242, 139, 130, 0.16);
+  --accent-purple: #C58AF9;
+  --accent-purple-soft: rgba(197, 138, 249, 0.16);
 
   --on-accent: #131314;
   --stage-bg: #08080A;
@@ -797,6 +801,11 @@ code {
   color: var(--accent-amber);
 }
 
+.track-pill.a3 {
+  background: var(--accent-purple-soft);
+  color: var(--accent-purple);
+}
+
 .inspector-title {
   font-size: 13px;
   max-width: 180px;
@@ -854,10 +863,10 @@ code {
   color: var(--text-secondary);
 }
 
-/* 3-Track Timeline Section */
+/* 4-Track Timeline Section (Video Track + 3 Compact 50%-Height Audio Tracks) */
 .timeline-section {
-  height: 300px;
-  min-height: 250px;
+  height: 276px;
+  min-height: 266px;
   background: var(--bg-surface);
   display: flex;
   flex-direction: column;
@@ -936,6 +945,21 @@ code {
   gap: 9px;
 }
 
+.track-header-a1,
+.track-header-a2,
+.track-header-a3 {
+  height: 38px;
+}
+
+.track-header-a1 .track-badge,
+.track-header-a2 .track-badge,
+.track-header-a3 .track-badge {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  font-size: 10.5px;
+}
+
 .track-badge {
   width: 28px;
   height: 28px;
@@ -960,6 +984,11 @@ code {
 .badge-a2 {
   background: var(--accent-amber-soft);
   color: var(--accent-amber);
+}
+
+.badge-a3 {
+  background: var(--accent-purple-soft);
+  color: var(--accent-purple);
 }
 
 .track-header-meta {
@@ -1005,6 +1034,12 @@ code {
   position: relative;
 }
 
+.track-lane-a1,
+.track-lane-a2,
+.track-lane-a3 {
+  height: 38px;
+}
+
 .track-lane.drag-target {
   background: var(--accent-blue-soft);
 }
@@ -1041,6 +1076,29 @@ code {
   border-color: var(--accent-blue);
 }
 
+.tl-clip.a1,
+.tl-clip.a2,
+.tl-clip.a3 {
+  top: 3px;
+  height: 32px;
+  padding: 2px 6px;
+  border-radius: 7px;
+}
+
+.tl-clip.a1 .tl-clip-title,
+.tl-clip.a2 .tl-clip-title,
+.tl-clip.a3 .tl-clip-title {
+  font-size: 10.5px;
+  line-height: 1.15;
+}
+
+.tl-clip.a1 .tl-clip-footer,
+.tl-clip.a2 .tl-clip-footer,
+.tl-clip.a3 .tl-clip-footer {
+  font-size: 9.5px;
+  line-height: 1.05;
+}
+
 .tl-clip.a1 {
   background: var(--accent-green-soft);
   border-color: var(--accent-green);
@@ -1049,6 +1107,11 @@ code {
 .tl-clip.a2 {
   background: var(--accent-amber-soft);
   border-color: var(--accent-amber);
+}
+
+.tl-clip.a3 {
+  background: var(--accent-purple-soft);
+  border-color: var(--accent-purple);
 }
 
 .tl-clip:hover {
@@ -2522,4 +2585,199 @@ body.is-fullscreen .color-grading-panel {
   height: 100%;
   border: none;
   display: block;
+}
+
+/* Source Preview Progress Scrubber */
+.source-progress-wrap {
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  flex-shrink: 0;
+}
+
+.source-progress-badge {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue);
+  flex-shrink: 0;
+}
+
+.source-progress-time {
+  font-family: "Google Sans Mono", ui-monospace, monospace;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  min-width: 78px;
+  flex-shrink: 0;
+}
+
+.source-progress-slider {
+  flex: 1;
+  min-width: 0;
+  height: 6px;
+  border-radius: 999px;
+  appearance: none;
+  -webkit-appearance: none;
+  background: linear-gradient(
+    to right,
+    var(--accent-blue) 0%,
+    var(--accent-blue) var(--progress-pct, 0%),
+    var(--bg-elevated) var(--progress-pct, 0%),
+    var(--bg-elevated) 100%
+  );
+  outline: none;
+  cursor: pointer;
+}
+
+.source-progress-slider::-webkit-slider-thumb {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--accent-blue);
+  border: 2px solid var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+}
+
+.source-progress-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--accent-blue);
+  border: 2px solid var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+}
+
+/* Projects Hub ZIP Export / Import Bar */
+.projects-zip-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.projects-zip-hint {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+/* Export History Modal & Button */
+.export-history-btn .material-symbols-rounded {
+  font-size: 16px;
+}
+
+.export-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 8px;
+  background: var(--bg-canvas);
+}
+
+.export-history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.export-history-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.export-history-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.export-history-meta {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.export-history-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Attached Audio Removal Warning List */
+.attached-audio-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 8px;
+  background: var(--bg-canvas);
+}
+
+.attached-audio-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+}
+
+.attached-audio-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.attached-audio-name {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.attached-audio-time {
+  font-family: "Google Sans Mono", ui-monospace, monospace;
+  font-size: 11px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.source-badge-extracting {
+  background: var(--accent-amber-soft);
+  color: var(--accent-amber);
+  border: 1px solid rgba(249, 171, 0, 0.35);
 }

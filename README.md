@@ -22,7 +22,8 @@ Double-click **`start.command`** in macOS Finder (or run `./start.command` in Te
 ## Isolated Multi-Project Workspace
 
 All projects live under `~/Documents/MontageStudio/projects/<project_id>/`:
-- `project.json` — Non-destructive timeline metadata (24 fps, `inFrame`, `outFrame`, `speed`, `reversed`, `mirrored`, color grading, transitions, `volume`, `fadeInSec`, `fadeOutSec`).
-- `sources/` — Media dropped directly from Finder (duplicated projects create zero-copy APFS hardlinks).
+- `project.json` — Non-destructive timeline metadata (24 fps, Video Track + Audio 1–3, `inFrame`, `outFrame`, `speed`, `reversed`, `mirrored`, color grading, transitions, `volume`, `fadeInSec`, `fadeOutSec`).
+- `sources/` — Media dropped from Finder, extracted `.m4a` audio tracks, and ZIP-imported assets (duplicated projects create zero-copy APFS hardlinks).
 - `cache/` — Generated thumbnails and compact 800-sample JSON waveform peaks.
-- `exports/` — Final rendered MP4 deliverables (720p / 1080p / 4K, H.264 / H.265, 24 fps, 48 kHz stereo AAC).
+- `exports/` — Final rendered MP4 deliverables (720p / 1080p / 2K `2560×1440` / 4K, H.264 / H.265, 24 fps, 48 kHz stereo AAC), browsable and removable from **History**.
+- **Project ZIP Share** — Export/Import portable `.zip` bundles from **Projects Hub** containing `project.json`, `cache/`, and only **in-use** timeline assets (excluding rendered `exports/*.mp4`).

@@ -15,6 +15,8 @@ const SAMPLE_RATE = 48000;
 const MAX_IMPORT_BATCH = 10;
 const ALLOWED_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.wav', '.mp3', '.m4a']);
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv']);
+const AUDIO_TRACK_KEYS = ['track2', 'track3', 'track4'];
+const ALL_TRACK_KEYS = ['track1', 'track2', 'track3', 'track4'];
 
 const MONTAGE_ROOT = path.join(os.homedir(), 'Documents', 'MontageStudio');
 const PROJECTS_ROOT = path.join(MONTAGE_ROOT, 'projects');
@@ -322,7 +324,7 @@ function resolveTrack1LayoutAndTransitions(track1, rawTransitions) {
 function normalizeProjectData(project) {
   if (!project || typeof project !== 'object') return project;
   if (!project.tracks || typeof project.tracks !== 'object') {
-    project.tracks = { track1: [], track2: [], track3: [] };
+    project.tracks = { track1: [], track2: [], track3: [], track4: [] };
   }
   project.tracks.track1 = Array.isArray(project.tracks.track1)
     ? project.tracks.track1.map((c) => ({
@@ -337,8 +339,9 @@ function normalizeProjectData(project) {
         blue: clampColorGrade(c.blue),
       }))
     : [];
-  project.tracks.track2 = Array.isArray(project.tracks.track2) ? project.tracks.track2 : [];
-  project.tracks.track3 = Array.isArray(project.tracks.track3) ? project.tracks.track3 : [];
+  for (const tk of AUDIO_TRACK_KEYS) {
+    project.tracks[tk] = Array.isArray(project.tracks[tk]) ? project.tracks[tk] : [];
+  }
   project.transitions = Array.isArray(project.transitions)
     ? project.transitions.filter(
         (t) =>
@@ -372,9 +375,29 @@ function makeDefaultProject(id, name) {
       track1: [],
       track2: [],
       track3: [],
+      track4: [],
     },
     transitions: [],
   };
+}
+
+function collectUsedSourceIds(project) {
+  const usedIds = new Set();
+  const tracks = project?.tracks || {};
+  for (const tk of ALL_TRACK_KEYS) {
+    const clips = Array.isArray(tracks[tk]) ? tracks[tk] : [];
+    for (const clip of clips) {
+      if (clip && clip.sourceId) usedIds.add(clip.sourceId);
+    }
+  }
+  return usedIds;
+}
+
+function getExtractedM4aName(videoName) {
+  const leaf = path.basename(videoName || 'audio');
+  const ext = path.extname(leaf);
+  const stem = path.basename(leaf, ext).replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim() || 'audio';
+  return `${stem}.m4a`;
 }
 
 function hasAllowedExtension(filename) {
@@ -1083,7 +1106,8 @@ app.get('/api/projects', (_req, res) => {
         const clipCount =
           (Array.isArray(tracks.track1) ? tracks.track1.length : 0) +
           (Array.isArray(tracks.track2) ? tracks.track2.length : 0) +
-          (Array.isArray(tracks.track3) ? tracks.track3.length : 0);
+          (Array.isArray(tracks.track3) ? tracks.track3.length : 0) +
+          (Array.isArray(tracks.track4) ? tracks.track4.length : 0);
         const totalFrames = computeTrack1DurationFrames(tracks.track1 || [], project.transitions || []);
         list.push({
           id: project.id || entry.name,
@@ -1120,6 +1144,245 @@ app.post('/api/projects', (req, res) => {
   }
 });
 
+const zipImportStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    const dir = path.join(os.tmpdir(), 'gcut_zip_imports');
+    fs.mkdirSync(dir, { recursive: true });
+    cb(null, dir);
+  },
+  filename: (_req, _file, cb) => {
+    cb(null, `${Date.now()}_${crypto.randomBytes(4).toString('hex')}.zip`);
+  },
+});
+const zipImportUpload = multer({ storage: zipImportStorage });
+
+app.post('/api/projects/import-zip', zipImportUpload.any(), async (req, res) => {
+  const uploaded = req.files && req.files[0];
+  const tmpZipPath = uploaded?.path;
+  const unpackDir = path.join(os.tmpdir(), `gcut_unpack_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`);
+  let createdProjectRoot = null;
+  const cleanup = () => {
+    try { if (tmpZipPath && fs.existsSync(tmpZipPath)) fs.unlinkSync(tmpZipPath); } catch {}
+    try { if (fs.existsSync(unpackDir)) fs.rmSync(unpackDir, { recursive: true, force: true }); } catch {}
+  };
+
+  if (!tmpZipPath || !fs.existsSync(tmpZipPath)) {
+    cleanup();
+    return res.status(400).json({ error: 'No ZIP archive uploaded' });
+  }
+
+  try {
+    const listRes = await runExecFile('/usr/bin/unzip', ['-Z', '-1', tmpZipPath], { timeout: 60000 });
+    const entries = listRes.stdout.split(/\r?\n/).filter(Boolean);
+    for (const rawName of entries) {
+      const norm = rawName.replace(/\\/g, '/');
+      if (norm.startsWith('/') || norm.split('/').includes('..')) {
+        cleanup();
+        return res.status(400).json({ error: `Unsafe path inside ZIP archive: ${rawName}` });
+      }
+    }
+
+    fs.mkdirSync(unpackDir, { recursive: true });
+    await runExecFile('/usr/bin/unzip', ['-q', '-o', tmpZipPath, '-d', unpackDir], { timeout: 180000 });
+
+    let baseDir = unpackDir;
+    if (!fs.existsSync(path.join(baseDir, 'project.json'))) {
+      const topDirs = fs.readdirSync(unpackDir, { withFileTypes: true }).filter(
+        (d) => d.isDirectory() && d.name !== '__MACOSX' && !d.name.startsWith('.')
+      );
+      const subCand = topDirs.find((d) => fs.existsSync(path.join(unpackDir, d.name, 'project.json')));
+      if (subCand) baseDir = path.join(unpackDir, subCand.name);
+    }
+
+    const projJsonPath = path.join(baseDir, 'project.json');
+    if (!fs.existsSync(projJsonPath)) {
+      cleanup();
+      return res.status(400).json({ error: 'Invalid gCut archive: project.json not found' });
+    }
+
+    const project = JSON.parse(fs.readFileSync(projJsonPath, 'utf8'));
+    if (!project || typeof project !== 'object') {
+      cleanup();
+      return res.status(400).json({ error: 'Invalid project.json inside ZIP archive' });
+    }
+
+    const newId = `proj_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const destPaths = getProjectPaths(newId);
+    ensureProjectDirs(destPaths);
+    createdProjectRoot = destPaths.root;
+
+    const copyRegularFilesOnly = (srcRoot, dstRoot) => {
+      if (!fs.existsSync(srcRoot)) return;
+      fs.mkdirSync(dstRoot, { recursive: true });
+      for (const entry of fs.readdirSync(srcRoot, { withFileTypes: true })) {
+        if (entry.name.startsWith('._')) continue;
+        const sPath = path.join(srcRoot, entry.name);
+        const dPath = path.join(dstRoot, entry.name);
+        const lst = fs.lstatSync(sPath);
+        if (lst.isSymbolicLink()) continue;
+        if (lst.isDirectory()) copyRegularFilesOnly(sPath, dPath);
+        else if (lst.isFile()) fs.copyFileSync(sPath, dPath);
+      }
+    };
+
+    copyRegularFilesOnly(path.join(baseDir, 'sources'), destPaths.sourcesDir);
+    copyRegularFilesOnly(path.join(baseDir, 'cache'), destPaths.cacheDir);
+
+    const now = new Date().toISOString();
+    project.id = newId;
+    project.name = String(project.name || '').trim() || 'Imported Project';
+    project.createdAt = project.createdAt || now;
+    project.updatedAt = now;
+
+    project.sources = (Array.isArray(project.sources) ? project.sources : []).map((src) => {
+      const sCopy = { ...src };
+      const bundlePath = typeof sCopy.bundlePath === 'string' ? sCopy.bundlePath : null;
+      delete sCopy.bundlePath;
+      let leaf = '';
+      if (bundlePath && bundlePath.replace(/\\/g, '/').startsWith('sources/')) {
+        leaf = bundlePath.replace(/\\/g, '/').slice('sources/'.length);
+      } else if (typeof sCopy.path === 'string' && sCopy.path.includes('/sources/')) {
+        leaf = sCopy.path.replace(/\\/g, '/').split('/sources/').pop();
+      } else if (sCopy.path) {
+        leaf = path.basename(String(sCopy.path));
+      } else if (sCopy.name) {
+        leaf = path.basename(String(sCopy.name));
+      }
+      const resolvedSrc = leaf ? path.resolve(destPaths.sourcesDir, leaf) : '';
+      const sourcesReal = path.resolve(destPaths.sourcesDir);
+      if (resolvedSrc && resolvedSrc.startsWith(sourcesReal + path.sep) && fs.existsSync(resolvedSrc)) {
+        sCopy.path = resolvedSrc;
+      } else {
+        const fb = leaf ? path.join(destPaths.sourcesDir, path.basename(leaf)) : '';
+        sCopy.path = fb && fs.existsSync(fb) ? fb : '';
+      }
+      sCopy.storageType = 'copied';
+      for (const uk of ['thumbnailUrl', 'peaksUrl']) {
+        if (typeof sCopy[uk] === 'string' && sCopy[uk]) {
+          const cf = path.basename(sCopy[uk].split('?')[0].replace(/\\/g, '/'));
+          sCopy[uk] = cf && fs.existsSync(path.join(destPaths.cacheDir, cf))
+            ? `/api/projects/${newId}/cache/${encodeURIComponent(cf)}`
+            : null;
+        }
+      }
+      return sCopy;
+    });
+
+    normalizeProjectData(project);
+    verifyProjectSources(project);
+    writeProjectJsonAtomic(destPaths, project);
+    createdProjectRoot = null;
+    cleanup();
+    res.status(201).json({ project });
+  } catch (err) {
+    if (createdProjectRoot && fs.existsSync(createdProjectRoot)) {
+      try { fs.rmSync(createdProjectRoot, { recursive: true, force: true }); } catch {}
+    }
+    cleanup();
+    res.status(500).json({ error: err.message || 'Failed to import project ZIP' });
+  }
+});
+
+app.get('/api/projects/:id/export-zip', async (req, res) => {
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj) return res.status(400).json({ error: 'Invalid project id' });
+
+  const stagingDir = path.join(os.tmpdir(), `gcut_stage_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`);
+  const tmpZipPath = path.join(os.tmpdir(), `gcut_export_${pathsObj.id}_${crypto.randomBytes(4).toString('hex')}.zip`);
+  const cleanup = () => {
+    try { if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
+    try { if (fs.existsSync(tmpZipPath)) fs.unlinkSync(tmpZipPath); } catch {}
+  };
+
+  try {
+    const project = readProjectJson(pathsObj);
+    if (!project) {
+      cleanup();
+      return res.status(404).json({ error: 'Project not found' });
+    }
+    normalizeProjectData(project);
+    const usedIds = collectUsedSourceIds(project);
+    const allSources = Array.isArray(project.sources) ? project.sources : [];
+    const usedSources = allSources.filter((s) => s && usedIds.has(s.id));
+
+    const stageSources = path.join(stagingDir, 'sources');
+    const stageCache = path.join(stagingDir, 'cache');
+    fs.mkdirSync(stageSources, { recursive: true });
+    fs.mkdirSync(stageCache, { recursive: true });
+
+    const exportProject = JSON.parse(JSON.stringify(project));
+    const usedArcNames = new Set();
+    const addedCache = new Set();
+
+    exportProject.sources = usedSources.map((src) => {
+      const sCopy = JSON.parse(JSON.stringify(src));
+      const rawLeaf = path.basename(sCopy.name || sCopy.path || `${sCopy.id || 'media'}.bin`);
+      const ext = path.extname(rawLeaf);
+      const stem = path.basename(rawLeaf, ext).replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim() || 'media';
+      let cand = `${stem}${ext}`;
+      let counter = 1;
+      while (usedArcNames.has(cand.toLowerCase())) {
+        cand = `${stem}_${counter}${ext}`;
+        counter += 1;
+      }
+      usedArcNames.add(cand.toLowerCase());
+
+      if (sCopy.path && fs.existsSync(sCopy.path) && fs.statSync(sCopy.path).isFile()) {
+        fs.copyFileSync(sCopy.path, path.join(stageSources, cand));
+        sCopy.missing = false;
+      } else {
+        sCopy.missing = true;
+      }
+      sCopy.storageType = 'copied';
+      sCopy.bundlePath = `sources/${cand}`;
+      sCopy.path = `sources/${cand}`;
+
+      const cacheNames = new Set();
+      for (const uk of ['thumbnailUrl', 'peaksUrl']) {
+        if (sCopy[uk]) cacheNames.add(path.basename(String(sCopy[uk]).split('?')[0]));
+      }
+      if (sCopy.id && fs.existsSync(pathsObj.cacheDir)) {
+        for (const entry of fs.readdirSync(pathsObj.cacheDir)) {
+          if (entry.startsWith(`${sCopy.id}.`) || entry.startsWith(`${sCopy.id}_`)) {
+            cacheNames.add(entry);
+          }
+        }
+      }
+      for (const cf of cacheNames) {
+        if (!cf || addedCache.has(cf)) continue;
+        const cfSrc = path.join(pathsObj.cacheDir, cf);
+        if (fs.existsSync(cfSrc) && fs.statSync(cfSrc).isFile()) {
+          fs.copyFileSync(cfSrc, path.join(stageCache, cf));
+          addedCache.add(cf);
+        }
+      }
+      return sCopy;
+    });
+
+    fs.writeFileSync(path.join(stagingDir, 'project.json'), JSON.stringify(exportProject, null, 2), 'utf8');
+    fs.writeFileSync(
+      path.join(stagingDir, 'gcut_bundle.json'),
+      JSON.stringify({
+        format: 'gcut-project-bundle',
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        inUseOnly: true,
+        exportedSourcesCount: exportProject.sources.length,
+        excludedUnusedSourcesCount: Math.max(0, allSources.length - usedSources.length),
+        excludesRenderedExports: true,
+      }, null, 2),
+      'utf8'
+    );
+
+    await runExecFile('/usr/bin/zip', ['-q', '-r', tmpZipPath, 'sources', 'cache', 'project.json', 'gcut_bundle.json'], { cwd: stagingDir, timeout: 180000 });
+    const projSlug = String(project.name || 'gcut_project').replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim() || 'gcut_project';
+    res.download(tmpZipPath, `${projSlug}_gcut_project.zip`, () => cleanup());
+  } catch (err) {
+    cleanup();
+    res.status(500).json({ error: err.message || 'Failed to export project ZIP' });
+  }
+});
+
 app.get('/api/projects/:id', (req, res) => {
   const pathsObj = getProjectPaths(req.params.id);
   if (!pathsObj) return res.status(400).json({ error: 'Invalid project id' });
@@ -1152,6 +1415,7 @@ app.put('/api/projects/:id', (req, res) => {
         track1: Array.isArray(payload.tracks.track1) ? payload.tracks.track1 : [],
         track2: Array.isArray(payload.tracks.track2) ? payload.tracks.track2 : [],
         track3: Array.isArray(payload.tracks.track3) ? payload.tracks.track3 : [],
+        track4: Array.isArray(payload.tracks.track4) ? payload.tracks.track4 : [],
       } : existing.tracks,
       transitions: Array.isArray(payload.transitions) ? payload.transitions : (existing.transitions || []),
       updatedAt: new Date().toISOString(),
@@ -1502,6 +1766,142 @@ app.post('/api/projects/:id/sources/:sourceId/relink', async (req, res) => {
   }
 });
 
+const audioExtractJobs = new Map();
+
+app.post('/api/projects/:id/sources/:sourceId/extract-audio', async (req, res) => {
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj) return res.status(400).json({ error: 'Invalid project id' });
+
+  try {
+    const project = readProjectJson(pathsObj);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    const sourcesList = Array.isArray(project.sources) ? project.sources : [];
+    const source = sourcesList.find((s) => s.id === req.params.sourceId);
+    if (!source) return res.status(404).json({ error: 'Source not found in project' });
+    if (!source.hasAudio) return res.status(400).json({ error: 'Selected video has no audio stream' });
+    if (!source.path || !fs.existsSync(source.path)) {
+      return res.status(404).json({ error: 'Source video file is missing on disk' });
+    }
+
+    const targetName = getExtractedM4aName(source.name || source.path);
+    const existing = sourcesList.find(
+      (s) => s && String(s.name || '').toLowerCase() === targetName.toLowerCase() && s.path && fs.existsSync(s.path)
+    );
+    if (existing) {
+      return res.json({ status: 'completed', reused: true, source: existing, sources: sourcesList });
+    }
+
+    for (const j of audioExtractJobs.values()) {
+      if (j.projectId === pathsObj.id && j.status === 'running' && String(j.targetName || '').toLowerCase() === targetName.toLowerCase()) {
+        return res.status(202).json({ job: j });
+      }
+    }
+
+    ensureProjectDirs(pathsObj);
+    const targetPath = path.join(pathsObj.sourcesDir, targetName);
+
+    if (fs.existsSync(targetPath) && fs.statSync(targetPath).size > 0) {
+      if (!ffprobePath) {
+        return res.status(400).json({ error: 'FFprobe not found. Install via: brew install ffmpeg' });
+      }
+      const srcObj = await inspectAndCacheSource(pathsObj, pathsObj.id, targetPath, targetName, 'copied');
+      const fresh = readProjectJson(pathsObj) || project;
+      if (!Array.isArray(fresh.sources)) fresh.sources = [];
+      const dup = fresh.sources.find(
+        (s) => s && String(s.name || '').toLowerCase() === targetName.toLowerCase() && s.path && fs.existsSync(s.path)
+      );
+      let finalSrc = dup || srcObj;
+      if (!dup) {
+        fresh.sources.push(srcObj);
+        fresh.updatedAt = new Date().toISOString();
+        writeProjectJsonAtomic(pathsObj, fresh);
+      }
+      return res.json({ status: 'completed', reused: true, source: finalSrc, sources: fresh.sources });
+    }
+
+    if (!ffmpegPath || !ffprobePath) {
+      return res.status(400).json({ error: 'FFmpeg or FFprobe not found. Install via: brew install ffmpeg' });
+    }
+
+    const jobId = `aud_${crypto.randomBytes(6).toString('hex')}`;
+    const job = {
+      id: jobId,
+      projectId: pathsObj.id,
+      sourceId: req.params.sourceId,
+      targetName,
+      status: 'running',
+      reused: false,
+      source: null,
+      error: null,
+      startedAt: new Date().toISOString(),
+    };
+    audioExtractJobs.set(jobId, job);
+
+    const tmpPath = path.join(pathsObj.sourcesDir, `.tmp_extract_${process.pid}_${crypto.randomBytes(4).toString('hex')}.m4a`);
+    const args = [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-i', source.path,
+      '-vn', '-c:a', 'aac', '-b:a', '192k', '-ar', String(SAMPLE_RATE), '-ac', '2',
+      '-movflags', '+faststart',
+      tmpPath,
+    ];
+    const child = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderrTail = '';
+    child.stderr.on('data', (chunk) => {
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4000);
+    });
+    child.on('error', (err) => {
+      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+      job.status = 'failed';
+      job.error = err.message;
+    });
+    child.on('close', async (code) => {
+      try {
+        if (code !== 0 || !fs.existsSync(tmpPath) || fs.statSync(tmpPath).size === 0) {
+          throw new Error(stderrTail.trim() || `FFmpeg exited with code ${code}`);
+        }
+        fs.renameSync(tmpPath, targetPath);
+        const srcObj = await inspectAndCacheSource(pathsObj, pathsObj.id, targetPath, targetName, 'copied');
+        const fresh = readProjectJson(pathsObj) || project;
+        if (!Array.isArray(fresh.sources)) fresh.sources = [];
+        const dup = fresh.sources.find(
+          (s) => s && String(s.name || '').toLowerCase() === targetName.toLowerCase() && s.path && fs.existsSync(s.path)
+        );
+        let finalSrc = srcObj;
+        let reusedFlag = false;
+        if (dup) {
+          finalSrc = dup;
+          reusedFlag = true;
+        } else {
+          fresh.sources.push(srcObj);
+          fresh.updatedAt = new Date().toISOString();
+          writeProjectJsonAtomic(pathsObj, fresh);
+        }
+        job.status = 'completed';
+        job.reused = reusedFlag;
+        job.source = finalSrc;
+        job.completedAt = new Date().toISOString();
+      } catch (err) {
+        try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+        job.status = 'failed';
+        job.error = err.message || 'Audio extraction failed';
+      }
+    });
+
+    res.status(202).json({ job });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/projects/:id/extract-audio/:jobId', (req, res) => {
+  const job = audioExtractJobs.get(req.params.jobId);
+  if (!job || job.projectId !== req.params.id) {
+    return res.status(404).json({ error: 'Audio extraction job not found' });
+  }
+  res.json({ job });
+});
+
 app.delete('/api/projects/:id/media/:filename', (req, res) => {
   const pathsObj = getProjectPaths(req.params.id);
   if (!pathsObj) return res.status(400).json({ error: 'Invalid project id' });
@@ -1534,14 +1934,7 @@ app.delete('/api/projects/:id/media/:filename', (req, res) => {
     const targetSource = sourcesList[idx];
 
     // Re-verify across all tracks that this source is not referenced on the timeline
-    const usedIds = new Set();
-    const tracks = project.tracks || {};
-    for (const tk of ['track1', 'track2', 'track3']) {
-      const clips = Array.isArray(tracks[tk]) ? tracks[tk] : [];
-      for (const clip of clips) {
-        if (clip && clip.sourceId) usedIds.add(clip.sourceId);
-      }
-    }
+    const usedIds = collectUsedSourceIds(project);
     if (usedIds.has(targetSource.id)) {
       return res.status(409).json({
         error: 'Delete clips from timeline before deleting source file.',
@@ -1721,6 +2114,7 @@ function buildExportPipeline(project, pathsObj, options) {
   const RES_MAP = {
     '1920x1080': { w: 1920, h: 1080, tag: '1080p' },
     '1280x720': { w: 1280, h: 720, tag: '720p' },
+    '2560x1440': { w: 2560, h: 1440, tag: '2k' },
     '3840x2160': { w: 3840, h: 2160, tag: '4k' },
   };
   const resSpec = RES_MAP[String(options.resolution || '1920x1080')] || RES_MAP['1920x1080'];
@@ -1730,6 +2124,7 @@ function buildExportPipeline(project, pathsObj, options) {
   const track1 = Array.isArray(project.tracks?.track1) ? project.tracks.track1 : [];
   const track2 = Array.isArray(project.tracks?.track2) ? project.tracks.track2 : [];
   const track3 = Array.isArray(project.tracks?.track3) ? project.tracks.track3 : [];
+  const track4 = Array.isArray(project.tracks?.track4) ? project.tracks.track4 : [];
 
   if (track1.length === 0) {
     throw new Error('Track 1 must contain at least one video clip to export.');
@@ -1776,7 +2171,7 @@ function buildExportPipeline(project, pathsObj, options) {
     }
   }
 
-  for (const trackList of [track2, track3]) {
+  for (const trackList of [track2, track3, track4]) {
     for (const clip of trackList) {
       const startFrame = Math.max(0, Math.round(clip.timelineStartFrame || 0));
       if (startFrame >= totalTrack1Frames) continue;
@@ -2243,12 +2638,62 @@ app.post('/api/projects/:id/export', (req, res) => {
   }
 });
 
-app.get('/api/projects/:id/exports/:jobId', (req, res) => {
-  const job = exportJobs.get(req.params.jobId);
-  if (!job || job.projectId !== req.params.id) {
-    return res.status(404).json({ error: 'Export job not found' });
+app.get('/api/projects/:id/exports', (req, res) => {
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj) return res.status(400).json({ error: 'Invalid project id' });
+  try {
+    const project = readProjectJson(pathsObj);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    const items = [];
+    if (fs.existsSync(pathsObj.exportsDir)) {
+      for (const entry of fs.readdirSync(pathsObj.exportsDir, { withFileTypes: true })) {
+        if (entry.name.startsWith('.') || !entry.name.toLowerCase().endsWith('.mp4')) continue;
+        if (!entry.isFile()) continue;
+        const st = fs.statSync(path.join(pathsObj.exportsDir, entry.name));
+        items.push({
+          filename: entry.name,
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          createdAt: st.mtime.toISOString(),
+          downloadUrl: `/api/projects/${pathsObj.id}/exports/file/${encodeURIComponent(entry.name)}`,
+        });
+      }
+    }
+    items.sort((a, b) => (b.mtimeMs - a.mtimeMs) || a.filename.localeCompare(b.filename));
+    res.json({ exports: items, exportsDir: pathsObj.exportsDir });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
-  res.json({ job });
+});
+
+app.delete('/api/projects/:id/exports/file/:filename', (req, res) => {
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj) return res.status(400).json({ error: 'Invalid project id' });
+  try {
+    const project = readProjectJson(pathsObj);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    const safeName = path.basename(decodeURIComponent(String(req.params.filename || '')));
+    if (!safeName || safeName.startsWith('.') || !safeName.toLowerCase().endsWith('.mp4')) {
+      return res.status(400).json({ error: 'Invalid exported filename' });
+    }
+    const exportsReal = path.resolve(pathsObj.exportsDir);
+    const targetReal = path.resolve(exportsReal, safeName);
+    if (!targetReal.startsWith(exportsReal + path.sep)) {
+      return res.status(400).json({ error: 'Invalid export path' });
+    }
+    if (!fs.existsSync(targetReal) || !fs.statSync(targetReal).isFile()) {
+      return res.status(404).json({ error: 'Exported file not found' });
+    }
+    for (const j of exportJobs.values()) {
+      if (j.projectId === pathsObj.id && j.status === 'running' && j.filename === safeName) {
+        return res.status(409).json({ error: 'Cannot delete file while export is still running' });
+      }
+    }
+    fs.unlinkSync(targetReal);
+    res.json({ ok: true, deleted: safeName });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.get('/api/projects/:id/exports/file/:filename', (req, res) => {
@@ -2258,6 +2703,14 @@ app.get('/api/projects/:id/exports/file/:filename', (req, res) => {
   const filePath = path.join(pathsObj.exportsDir, safeName);
   if (!fs.existsSync(filePath)) return res.status(404).send('Exported file not found');
   res.download(filePath, safeName);
+});
+
+app.get('/api/projects/:id/exports/:jobId', (req, res) => {
+  const job = exportJobs.get(req.params.jobId);
+  if (!job || job.projectId !== req.params.id) {
+    return res.status(404).json({ error: 'Export job not found' });
+  }
+  res.json({ job });
 });
 
 // ---------------------------------------------------------------------------
