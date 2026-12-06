@@ -3733,15 +3733,25 @@
 
   function waitForVideoEvent(video, evt, ms = 8000) {
     return new Promise((resolve, reject) => {
-      const t = setTimeout(() => {
-        video.removeEventListener(evt, ok);
-        reject(new Error('timeout'));
-      }, ms);
-      const ok = () => {
+      const cleanup = () => {
         clearTimeout(t);
+        video.removeEventListener(evt, ok);
+        video.removeEventListener('error', onErr);
+      };
+      const ok = () => {
+        cleanup();
         resolve();
       };
+      const onErr = () => {
+        cleanup();
+        reject(new Error('video error'));
+      };
+      const t = setTimeout(() => {
+        cleanup();
+        reject(new Error('timeout'));
+      }, ms);
       video.addEventListener(evt, ok, { once: true });
+      video.addEventListener('error', onErr, { once: true });
     });
   }
 
@@ -3755,16 +3765,22 @@
     const v = clipFrameVideo;
     const url = `/api/projects/${projectId}/stream/${sourceId}`;
     if (v.dataset.url !== url) {
-      v.dataset.url = url;
-      const ready = waitForVideoEvent(v, 'loadedmetadata');
+      v.dataset.url = '';
+      const ready = waitForVideoEvent(v, 'loadeddata');
       v.src = url;
       await ready;
+      v.dataset.url = url;
     }
-    const dur = Number.isFinite(v.duration) ? v.duration : frame / FPS + 1;
-    const t = Math.max(0, Math.min(dur - 0.02, (frame + 0.25) / FPS));
-    const seeked = waitForVideoEvent(v, 'seeked');
-    v.currentTime = t;
-    await seeked;
+    const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : (frame + 1) / FPS;
+    const t = Math.max(0, Math.min(Math.max(0, dur - 0.02), (frame + 0.25) / FPS));
+    if (Math.abs(v.currentTime - t) > 0.001) {
+      const seeked = waitForVideoEvent(v, 'seeked');
+      v.currentTime = t;
+      await seeked;
+    }
+    if (v.readyState < 2) {
+      await waitForVideoEvent(v, 'loadeddata');
+    }
     const h = 120;
     const w = Math.max(1, Math.round((h * (v.videoWidth || 16)) / (v.videoHeight || 9)));
     const canvas = document.createElement('canvas');
@@ -3812,11 +3828,24 @@
   }
 
   function layoutClipEndFrame(clipEl, src, clip, widthPx) {
-    const h = clipEl.clientHeight;
+    const h = clipEl.clientHeight || 59;
+    const innerW = clipEl.clientWidth || Math.max(0, widthPx - 3);
     const ratio = src && src.width && src.height ? src.width / src.height : 16 / 9;
     const fw = h * ratio;
-    const remaining = widthPx - fw;
-    if (!(h > 0) || remaining < 2) return; // too short: cropped first frame only
+    const thumbImg = clipEl.querySelector('.tl-clip-thumb');
+    if (thumbImg) {
+      thumbImg.style.width = `${fw}px`;
+      thumbImg.style.objectFit = 'cover';
+      if (clip.mirrored) thumbImg.style.transform = 'scaleX(-1)';
+      if (clip.inFrame > 0 || clip.reversed) {
+        const firstFrame = clip.reversed ? Math.max(clip.inFrame, clip.outFrame - 1) : clip.inFrame;
+        requestClipFrame(src.id, firstFrame, (dataUrl) => {
+          thumbImg.src = dataUrl;
+        });
+      }
+    }
+    const remaining = innerW - fw;
+    if (!(h > 0) || remaining < 1) return; // too short: cropped first frame only
     const box = document.createElement('div');
     box.className = 'tl-clip-lastframe';
     box.style.width = `${Math.min(fw, remaining)}px`;
@@ -3824,6 +3853,8 @@
     img.alt = '';
     img.draggable = false;
     img.style.width = `${fw}px`;
+    img.style.objectFit = 'cover';
+    if (clip.mirrored) img.style.transform = 'scaleX(-1)';
     box.appendChild(img);
     clipEl.appendChild(box);
     const lastFrame = clip.reversed ? clip.inFrame : Math.max(clip.inFrame, clip.outFrame - 1);
@@ -4961,6 +4992,13 @@
       stopReversedAudioSource(cid);
     }
     state.reversedAudioBuffers.clear();
+    clipFrameQueue.length = 0;
+    if (clipFrameVideo) {
+      clipFrameVideo.pause();
+      clipFrameVideo.removeAttribute('src');
+      clipFrameVideo.dataset.url = '';
+      clipFrameVideo.load();
+    }
     for (const entry of state.audioNodePool.values()) {
       releaseClipAudioNode(entry);
     }
