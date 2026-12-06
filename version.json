@@ -1,11 +1,21 @@
 {
-  "version": "1.2.3",
+  "version": "1.2.4",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.2.4",
+      "type": "tiny",
+      "date": "2026-12-06",
+      "title": "Sources Ordering: Recently Added First",
+      "changes": [
+        "All Sources now sort recently-added-first across both unfiltered and filtered views so newly added clips, extracted audio, and merged assets always appear at the top of the list",
+        "Added addedAt timestamps on imported, linked, extracted, and merged sources while preserving original ordering on missing-file relink"
+      ]
+    },
     {
       "version": "1.2.3",
       "type": "tiny",

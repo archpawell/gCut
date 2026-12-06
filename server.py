@@ -60,7 +60,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.2.3',
+        'version': '1.2.4',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -69,7 +69,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.2.3').lstrip('vV').strip() or '1.2.3'
+                ver = str(data.get('version') or '1.2.4').lstrip('vV').strip() or '1.2.4'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -1177,6 +1177,7 @@ def inspect_and_cache_source(paths_obj, project_id, file_path, original_name, st
         'sampleRate': sample_rate,
         'channels': channels,
         'missing': False,
+        'addedAt': iso_now(),
         'thumbnailUrl': thumbnail_url,
         'peaksUrl': peaks_url,
     }
@@ -2984,6 +2985,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                             else:
                                 new_src[url_key] = None
 
+                    new_src['addedAt'] = iso_now()
                     dst_proj['sources'].append(new_src)
 
                 clip_id_map = {}
@@ -3337,6 +3339,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 new_storage,
                 existing.get('id'),
             )
+            if existing.get('addedAt'):
+                updated_source['addedAt'] = existing['addedAt']
             with project_write_lock:
                 fresh_project = read_project_json(paths_obj) or project
                 fresh_sources = fresh_project.get('sources') if isinstance(fresh_project.get('sources'), list) else []

@@ -720,6 +720,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
     sampleRate,
     channels,
     missing: false,
+    addedAt: new Date().toISOString(),
     thumbnailUrl,
     peaksUrl,
   };
@@ -731,7 +732,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.2.3',
+    version: '1.2.4',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -739,7 +740,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.2.3').replace(/^v/i, '').trim() || '1.2.3';
+        const version = String(data.version || '1.2.4').replace(/^v/i, '').trim() || '1.2.4';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -1885,6 +1886,7 @@ app.post('/api/projects/:id/merge-into', (req, res) => {
         }
       }
 
+      newSrc.addedAt = new Date().toISOString();
       dstProj.sources.push(newSrc);
     }
 
@@ -2204,6 +2206,7 @@ app.post('/api/projects/:id/sources/:sourceId/relink', async (req, res) => {
       existing.storageType === 'copied' ? 'linked' : (existing.storageType || 'linked'),
       existing.id
     );
+    if (existing.addedAt) updatedSource.addedAt = existing.addedAt;
     project.sources[idx] = updatedSource;
     project.updatedAt = new Date().toISOString();
     writeProjectJsonAtomic(pathsObj, project);

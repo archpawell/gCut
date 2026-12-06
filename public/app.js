@@ -34,14 +34,14 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.2.3',
+      version: '1.2.4',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
       hwSupport: { h264_videotoolbox: false, hevc_videotoolbox: false },
       downloadsDir: '',
     },
-    appVersion: '1.2.3',
+    appVersion: '1.2.4',
     changelog: [],
     updateInfo: null,
     updateCheckTimer: null,
@@ -1838,15 +1838,32 @@
     }
   }
 
+  function getSourcesNewestFirst(sources) {
+    return (sources || [])
+      .map((src, idx) => ({ src, idx }))
+      .filter((entry) => Boolean(entry.src))
+      .sort((a, b) => {
+        const tsA = a.src.addedAt ? Date.parse(a.src.addedAt) : NaN;
+        const tsB = b.src.addedAt ? Date.parse(b.src.addedAt) : NaN;
+        const hasA = Number.isFinite(tsA);
+        const hasB = Number.isFinite(tsB);
+        if (hasA && hasB && tsA !== tsB) return tsB - tsA;
+        if (hasA !== hasB) return hasA ? -1 : 1;
+        return b.idx - a.idx;
+      })
+      .map((entry) => entry.src);
+  }
+
   function renderSourcesList() {
     if (!state.project) return;
     const sources = state.project.sources || [];
+    const orderedSources = getSourcesNewestFirst(sources);
     const query = String(state.sourcesFilterText || '').trim().toLowerCase();
     const usageFilter = state.sourcesUsageFilter || 'all';
     const typeFilter = state.sourcesTypeFilter || 'all';
     const hasActiveFilter = query.length > 0 || usageFilter !== 'all' || typeFilter !== 'all';
 
-    const filteredSources = sources.filter((s) => {
+    const filteredSources = orderedSources.filter((s) => {
       if (!s) return false;
       if (query && !String(s.name || '').toLowerCase().includes(query)) return false;
       if (typeFilter === 'video' && s.mediaType !== 'video') return false;
@@ -2041,6 +2058,7 @@
       state.project.sources = data.sources;
       await preloadMissingPeaks();
       renderSourcesList();
+      if (data.added?.length && el.sourcesList) el.sourcesList.scrollTop = 0;
       if (data.skipped?.length) {
         for (const name of data.skipped) {
           showToast(`Skipped duplicate filename: ${name}`, 'warn');
@@ -2494,6 +2512,7 @@
   async function handleExtractedAudioReady(projectId, newSource, trackKey, dropFrame, reused) {
     if (!newSource || !state.project || state.project.id !== projectId) return;
     if (!Array.isArray(state.project.sources)) state.project.sources = [];
+    if (!newSource.addedAt) newSource.addedAt = new Date().toISOString();
     const idx = state.project.sources.findIndex((s) => s.id === newSource.id);
     if (idx === -1) {
       state.project.sources.push(newSource);
@@ -2612,6 +2631,7 @@
 
         if (state.project && state.project.id === projectId) {
           if (!Array.isArray(state.project.sources)) state.project.sources = [];
+          if (!readySource.addedAt) readySource.addedAt = new Date().toISOString();
           const idx = state.project.sources.findIndex((s) => s.id === readySource.id);
           if (idx === -1) state.project.sources.push(readySource);
           else state.project.sources[idx] = readySource;
@@ -5947,7 +5967,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.2.3').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.2.4').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -6896,6 +6916,7 @@
             state.project.sources = data.sources;
             await preloadMissingPeaks();
             renderSourcesList();
+            if (data.added?.length && el.sourcesList) el.sourcesList.scrollTop = 0;
             if (data.skipped?.length) {
               for (const name of data.skipped) {
                 showToast(`Skipped duplicate filename: ${name}`, 'warn');
