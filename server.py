@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 import zipfile
 
 # ---------------------------------------------------------------------------
@@ -45,6 +46,7 @@ ALLOWED_EXPORT_RESOLUTIONS = {'1920x1080', '1280x720', '2560x1440', '3840x2160'}
 ALLOWED_AUDIO_BITRATES = {'128k', '192k', '256k', '320k'}
 ZIP_STORED_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.m4a', '.mp3', '.jpg', '.jpeg', '.png', '.webp'}
 GITHUB_REPO_URL = 'https://github.com/archpawell/gCut.git'
+REMOTE_VERSION_URL = 'https://raw.githubusercontent.com/archpawell/gCut/main/version.json'
 
 project_write_lock = threading.Lock()
 audio_extract_jobs_lock = threading.Lock()
@@ -52,6 +54,85 @@ audio_extract_jobs = {}
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PUBLIC_DIR = os.path.join(APP_DIR, 'public')
+VERSION_FILE = os.path.join(APP_DIR, 'version.json')
+
+
+def load_local_version_info():
+    default_info = {
+        'version': '1.1.0',
+        'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
+        'changelog': [],
+    }
+    try:
+        if os.path.isfile(VERSION_FILE):
+            with open(VERSION_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                ver = str(data.get('version') or '1.1.0').lstrip('vV').strip() or '1.1.0'
+                scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
+                changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
+                return {'version': ver, 'scheme': scheme, 'changelog': changelog}
+    except Exception:
+        pass
+    return default_info
+
+
+def parse_semver_tuple(version_str):
+    s = str(version_str or '').strip().lstrip('vV')
+    nums = []
+    for part in s.split('.')[:3]:
+        m = re.match(r'^(\d+)', part.strip())
+        nums.append(int(m.group(1)) if m else 0)
+    while len(nums) < 3:
+        nums.append(0)
+    return (nums[0], nums[1], nums[2])
+
+
+def is_newer_version(remote_version, local_version):
+    if not remote_version or not isinstance(remote_version, str):
+        return False
+    return parse_semver_tuple(remote_version) > parse_semver_tuple(local_version)
+
+
+def check_remote_update(remote_url=None, timeout_sec=5):
+    local_info = load_local_version_info()
+    current_ver = local_info['version']
+    target_url = (remote_url or os.environ.get('GCUT_REMOTE_VERSION_URL') or REMOTE_VERSION_URL).strip()
+    try:
+        req = urllib.request.Request(
+            target_url,
+            headers={
+                'User-Agent': 'gCut-Updater',
+                'Accept': 'application/json',
+                'Cache-Control': 'no-cache',
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            raw = resp.read().decode('utf-8', errors='replace')
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not data.get('version'):
+            raise ValueError('Remote version.json missing version field')
+        latest_ver = str(data['version']).lstrip('vV').strip()
+        remote_changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
+        latest_entry = remote_changelog[0] if remote_changelog else None
+        return {
+            'currentVersion': current_ver,
+            'latestVersion': latest_ver,
+            'updateAvailable': is_newer_version(latest_ver, current_ver),
+            'latestEntry': latest_entry,
+            'checkedAt': iso_now(),
+            'offline': False,
+        }
+    except Exception as exc:
+        return {
+            'currentVersion': current_ver,
+            'latestVersion': None,
+            'updateAvailable': False,
+            'latestEntry': None,
+            'checkedAt': iso_now(),
+            'offline': True,
+            'error': str(exc),
+        }
 
 
 def get_home_dir():
@@ -459,6 +540,11 @@ def resolve_track1_layout_and_transitions(track1, raw_transitions):
     }
 
 
+def normalize_track_muted(raw):
+    src = raw if isinstance(raw, dict) else {}
+    return {tk: bool(src.get(tk)) for tk in AUDIO_TRACK_KEYS}
+
+
 def normalize_project_data(project):
     if not isinstance(project, dict):
         return project
@@ -484,6 +570,8 @@ def normalize_project_data(project):
     tracks['track1'] = norm_t1
     for tk in AUDIO_TRACK_KEYS:
         tracks[tk] = tracks.get(tk) if isinstance(tracks.get(tk), list) else []
+
+    project['trackMuted'] = normalize_track_muted(project.get('trackMuted'))
 
     raw_trans = project.get('transitions')
     norm_trans = []
@@ -516,6 +604,7 @@ def make_default_project(project_id, name):
         'height': 1080,
         'snapEnabled': True,
         'rippleSyncAudio': False,
+        'trackMuted': {'track2': False, 'track3': False, 'track4': False},
         'sources': [],
         'tracks': {
             'track1': [],
@@ -1212,7 +1301,10 @@ def build_export_pipeline(project, paths_obj, options):
                 'fadeOutSec': max(0.0, to_number(clip.get('fadeOutSec'), 0.0)),
             })
 
-    for track_list in (track2, track3, track4):
+    track_muted = normalize_track_muted(project.get('trackMuted'))
+    for tk, track_list in (('track2', track2), ('track3', track3), ('track4', track4)):
+        if track_muted.get(tk):
+            continue
         for clip in track_list:
             if not isinstance(clip, dict):
                 continue
@@ -1928,7 +2020,10 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         req_path, query = self._parse_url()
 
         if req_path == '/api/system/status':
+            ver_info = load_local_version_info()
             return self.send_json(200, {
+                'version': ver_info['version'],
+                'changelog': ver_info['changelog'],
                 'ffmpegFound': bool(ffmpeg_path),
                 'ffprobeFound': bool(ffprobe_path),
                 'ffmpegPath': ffmpeg_path,
@@ -1938,6 +2033,12 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 'projectsRoot': PROJECTS_ROOT,
                 'installHint': 'brew install ffmpeg',
             }, head_only=head_only)
+
+        if req_path == '/api/system/version':
+            return self.send_json(200, load_local_version_info(), head_only=head_only)
+
+        if req_path == '/api/system/check-update':
+            return self.send_json(200, check_remote_update(), head_only=head_only)
 
         if req_path == '/api/health':
             return self.send_json(200, {
@@ -2548,6 +2649,11 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     payload['transitions']
                     if isinstance(payload.get('transitions'), list)
                     else (existing.get('transitions') or [])
+                )
+                merged['trackMuted'] = normalize_track_muted(
+                    payload['trackMuted']
+                    if isinstance(payload.get('trackMuted'), dict)
+                    else existing.get('trackMuted')
                 )
                 merged['updatedAt'] = iso_now()
 

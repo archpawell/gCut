@@ -8,17 +8,25 @@
   const ALLOWED_EXTENSIONS = ['.mp4', '.mov', '.mkv', '.wav', '.mp3', '.m4a'];
   const AUDIO_TRACK_KEYS = ['track2', 'track3', 'track4'];
   const ALL_TRACK_KEYS = ['track1', 'track2', 'track3', 'track4'];
+  const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
   // -------------------------------------------------------------------------
   // State
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
+      version: '1.1.0',
+      changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
       hwSupport: { h264_videotoolbox: false, hevc_videotoolbox: false },
       downloadsDir: '',
     },
+    appVersion: '1.1.0',
+    changelog: [],
+    updateInfo: null,
+    updateCheckTimer: null,
+    sourcesFilterText: '',
     project: null,
     projectsList: [],
     historyByProject: new Map(), // projectId -> { undo: string[], redo: string[] }
@@ -91,6 +99,7 @@
   const el = {
     appFavicon: document.getElementById('app-favicon'),
     brandLogoImg: document.getElementById('brandLogoImg'),
+    appVersionBtn: document.getElementById('appVersionBtn'),
     ffmpegBanner: document.getElementById('ffmpegBanner'),
     ffmpegBannerText: document.getElementById('ffmpegBannerText'),
     activeProjectName: document.getElementById('activeProjectName'),
@@ -111,6 +120,8 @@
     sourceCountPill: document.getElementById('sourceCountPill'),
     verifySourcesBtn: document.getElementById('verifySourcesBtn'),
     addFromDiskBtn: document.getElementById('addFromDiskBtn'),
+    sourcesSearchInput: document.getElementById('sourcesSearchInput'),
+    sourcesSearchClearBtn: document.getElementById('sourcesSearchClearBtn'),
     finderDropZone: document.getElementById('finderDropZone'),
     finderFileInput: document.getElementById('finderFileInput'),
     sourcesList: document.getElementById('sourcesList'),
@@ -188,6 +199,10 @@
     track2Lane: document.getElementById('track2Lane'),
     track3Lane: document.getElementById('track3Lane'),
     track4Lane: document.getElementById('track4Lane'),
+    trackBtnV1: document.getElementById('trackBtnV1'),
+    trackBtnA1: document.getElementById('trackBtnA1'),
+    trackBtnA2: document.getElementById('trackBtnA2'),
+    trackBtnA3: document.getElementById('trackBtnA3'),
     snapGuideLine: document.getElementById('snapGuideLine'),
     playheadEl: document.getElementById('playheadEl'),
 
@@ -323,6 +338,15 @@
     extractAudioSummary: document.getElementById('extractAudioSummary'),
     cancelExtractAudioBtn: document.getElementById('cancelExtractAudioBtn'),
     confirmExtractAudioBtn: document.getElementById('confirmExtractAudioBtn'),
+
+    changelogModal: document.getElementById('changelogModal'),
+    closeChangelogModalBtn: document.getElementById('closeChangelogModalBtn'),
+    changelogFooterCloseBtn: document.getElementById('changelogFooterCloseBtn'),
+    changelogCurrentPill: document.getElementById('changelogCurrentPill'),
+    changelogUpdateNotice: document.getElementById('changelogUpdateNotice'),
+    changelogUpdateNoticeText: document.getElementById('changelogUpdateNoticeText'),
+    changelogUpdateNowBtn: document.getElementById('changelogUpdateNowBtn'),
+    changelogList: document.getElementById('changelogList'),
   };
 
   // -------------------------------------------------------------------------
@@ -445,6 +469,12 @@
     for (const tk of AUDIO_TRACK_KEYS) {
       project.tracks[tk] = Array.isArray(project.tracks[tk]) ? project.tracks[tk] : [];
     }
+    const rawMuted = project.trackMuted && typeof project.trackMuted === 'object' ? project.trackMuted : {};
+    project.trackMuted = {
+      track2: Boolean(rawMuted.track2),
+      track3: Boolean(rawMuted.track3),
+      track4: Boolean(rawMuted.track4),
+    };
     project.transitions = Array.isArray(project.transitions)
       ? project.transitions
           .filter(
@@ -1019,6 +1049,7 @@
     return JSON.stringify({
       tracks: state.project.tracks,
       transitions: state.project.transitions || [],
+      trackMuted: state.project.trackMuted || { track2: false, track3: false, track4: false },
       snapEnabled: state.project.snapEnabled,
       rippleSyncAudio: state.project.rippleSyncAudio,
     });
@@ -1038,12 +1069,14 @@
     const snap = JSON.parse(snapJson);
     state.project.tracks = snap.tracks;
     state.project.transitions = Array.isArray(snap.transitions) ? snap.transitions : [];
+    state.project.trackMuted = snap.trackMuted || { track2: false, track3: false, track4: false };
     state.project.snapEnabled = snap.snapEnabled;
     state.project.rippleSyncAudio = snap.rippleSyncAudio;
     normalizeProjectModel(state.project);
     closeTransitionPopover();
     repackTrack1();
     syncToolbarToggles();
+    syncTrackMuteUI();
     renderTimelineAndInspector();
     syncAudioPool();
     syncPreviewAtCurrentFrame();
@@ -1106,6 +1139,7 @@
         rippleSyncAudio: state.project.rippleSyncAudio,
         sources: state.project.sources,
         tracks: state.project.tracks,
+        trackMuted: state.project.trackMuted || { track2: false, track3: false, track4: false },
         transitions: state.project.transitions || [],
       }),
     });
@@ -1131,6 +1165,7 @@
             rippleSyncAudio: state.project.rippleSyncAudio,
             sources: state.project.sources,
             tracks: state.project.tracks,
+            trackMuted: state.project.trackMuted || { track2: false, track3: false, track4: false },
             transitions: state.project.transitions || [],
           }),
         });
@@ -1155,11 +1190,15 @@
     state.selectedClip = null;
     closeTransitionPopover();
     state.playheadFrame = 0;
+    state.sourcesFilterText = '';
+    if (el.sourcesSearchInput) el.sourcesSearchInput.value = '';
+    if (el.sourcesSearchClearBtn) el.sourcesSearchClearBtn.classList.add('hidden');
     localStorage.setItem('montage_last_project', project.id);
 
     repackTrack1();
     el.activeProjectName.textContent = project.name;
     syncToolbarToggles();
+    syncTrackMuteUI();
     updateUndoRedoButtons();
     setSaveBadge('saved');
 
@@ -1481,7 +1520,17 @@
   function renderSourcesList() {
     if (!state.project) return;
     const sources = state.project.sources || [];
-    el.sourceCountPill.textContent = String(sources.length);
+    const query = String(state.sourcesFilterText || '').trim().toLowerCase();
+    const filteredSources = query
+      ? sources.filter((s) => String(s.name || '').toLowerCase().includes(query))
+      : sources;
+
+    if (el.sourcesSearchClearBtn) {
+      el.sourcesSearchClearBtn.classList.toggle('hidden', query.length === 0);
+    }
+    el.sourceCountPill.textContent = query
+      ? `${filteredSources.length}/${sources.length}`
+      : String(sources.length);
     el.sourcesList.innerHTML = '';
 
     if (sources.length === 0) {
@@ -1489,7 +1538,12 @@
       return;
     }
 
-    for (const src of sources) {
+    if (filteredSources.length === 0) {
+      el.sourcesList.innerHTML = `<div class="empty-hint">No sources matching "${escapeHtml(state.sourcesFilterText.trim())}".</div>`;
+      return;
+    }
+
+    for (const src of filteredSources) {
       const inUse = isSourceUsedOnTimeline(src.id);
       const card = document.createElement('div');
       card.className = `source-card ${src.missing ? 'is-missing' : ''}${
@@ -3714,9 +3768,57 @@
     renderColorGradingPanel();
   }
 
+  function syncTrackMuteUI() {
+    const mutedMap = state.project?.trackMuted || {};
+    const specs = [
+      { key: 'track2', btn: el.trackBtnA1, lane: el.track2Lane, label: 'Audio 1' },
+      { key: 'track3', btn: el.trackBtnA2, lane: el.track3Lane, label: 'Audio 2' },
+      { key: 'track4', btn: el.trackBtnA3, lane: el.track4Lane, label: 'Audio 3' },
+    ];
+    for (const { key, btn, lane, label } of specs) {
+      const isMuted = Boolean(mutedMap[key]);
+      if (btn) {
+        btn.classList.toggle('muted', isMuted);
+        btn.setAttribute('aria-pressed', isMuted ? 'true' : 'false');
+        btn.title = isMuted
+          ? `${label} (Muted) — Click to unmute`
+          : `${label} — Click to mute/unmute`;
+      }
+      if (lane) {
+        lane.classList.toggle('track-muted', isMuted);
+      }
+    }
+  }
+
+  function toggleTrackMute(trackKey) {
+    if (!state.project || !AUDIO_TRACK_KEYS.includes(trackKey)) return;
+    pushUndoState();
+    if (!state.project.trackMuted || typeof state.project.trackMuted !== 'object') {
+      state.project.trackMuted = { track2: false, track3: false, track4: false };
+    }
+    const nextMuted = !Boolean(state.project.trackMuted[trackKey]);
+    state.project.trackMuted[trackKey] = nextMuted;
+    syncTrackMuteUI();
+
+    if (nextMuted) {
+      for (const clip of state.project.tracks?.[trackKey] || []) {
+        const entry = state.audioNodePool.get(clip.id);
+        if (entry) {
+          if (!entry.audioEl.paused) entry.audioEl.pause();
+          if (state.audioCtx) {
+            entry.gainNode.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.01);
+          }
+        }
+      }
+    }
+    scheduleAutoSave();
+    showToast(`${getTrackDisplayLabel(trackKey)} ${nextMuted ? 'muted' : 'unmuted'}`, 'info');
+  }
+
   function renderTimelineAndInspector() {
     drawTimelineRuler();
     renderAllTimelineClips();
+    syncTrackMuteUI();
     updatePlayheadUI();
     renderInspector();
     renderColorGradingPanel();
@@ -4472,8 +4574,10 @@
       }
     }
 
-    // 2. Audio 1-3 Streaming Audio Node Pool Sync
+    // 2. Audio 1-3 Streaming Audio Node Pool Sync (honoring per-track mute buttons A1/A2/A3)
+    const mutedMap = state.project.trackMuted || {};
     for (const tk of AUDIO_TRACK_KEYS) {
+      const trackIsMuted = Boolean(mutedMap[tk]);
       for (const clip of state.project.tracks[tk] || []) {
         const entry = state.audioNodePool.get(clip.id);
         if (!entry) continue;
@@ -4482,7 +4586,7 @@
         const endSec = startSec + durSec;
         const { audioEl, gainNode } = entry;
 
-        if (timelineSec >= startSec && timelineSec < endSec) {
+        if (!trackIsMuted && timelineSec >= startSec && timelineSec < endSec) {
           const elapsedInClip = timelineSec - startSec;
           const targetSrcSec = clip.inFrame / FPS + elapsedInClip;
           const g = computeEnvelopeGain(clip, elapsedInClip, durSec);
@@ -4645,6 +4749,99 @@
       if (el.updateAppBtn) el.updateAppBtn.disabled = false;
       showToast(`Update failed: ${err.message}`, 'error');
     }
+  }
+
+  function renderVersionUI() {
+    const ver = String(state.appVersion || '1.1.0').replace(/^v/i, '');
+    if (el.appVersionBtn) {
+      el.appVersionBtn.textContent = `v${ver}`;
+      el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
+    }
+    if (el.changelogCurrentPill) {
+      el.changelogCurrentPill.textContent = `v${ver}`;
+    }
+  }
+
+  function applyUpdateAvailabilityUI(info) {
+    state.updateInfo = info || null;
+    const available = Boolean(info && info.updateAvailable && info.latestVersion);
+    if (el.updateAppBtn) {
+      el.updateAppBtn.classList.toggle('update-available', available);
+      el.updateAppBtn.title = available
+        ? `Update available: v${info.latestVersion} (current v${info.currentVersion || state.appVersion}). Click to pull from GitHub and restart.`
+        : 'Pull latest updates from GitHub and restart';
+    }
+    if (el.changelogUpdateNotice) {
+      el.changelogUpdateNotice.classList.toggle('hidden', !available);
+    }
+    if (el.changelogUpdateNoticeText && available) {
+      el.changelogUpdateNoticeText.textContent = `Update available: v${info.latestVersion} (current v${info.currentVersion || state.appVersion})`;
+    }
+  }
+
+  async function checkForAppUpdate() {
+    try {
+      const info = await apiJson('/api/system/check-update');
+      applyUpdateAvailabilityUI(info);
+      return info;
+    } catch {
+      return null;
+    }
+  }
+
+  function renderChangelogModal() {
+    renderVersionUI();
+    if (!el.changelogList) return;
+    const entries = Array.isArray(state.changelog) ? state.changelog : [];
+    if (!entries.length) {
+      el.changelogList.innerHTML = '<div class="empty-inline">No changelog entries found.</div>';
+      return;
+    }
+    const allowedTypes = new Set(['major', 'minor', 'tiny']);
+    el.changelogList.innerHTML = entries
+      .map((entry) => {
+        const ver = escapeHtml(String(entry.version || '').replace(/^v/i, ''));
+        const rawType = String(entry.type || 'minor').toLowerCase();
+        const badgeType = allowedTypes.has(rawType) ? rawType : 'minor';
+        const typeLabel = escapeHtml(rawType.toUpperCase());
+        const title = entry.title ? `<strong>${escapeHtml(entry.title)}</strong>` : '';
+        const date = entry.date ? `<span class="changelog-date">${escapeHtml(entry.date)}</span>` : '';
+        const items = Array.isArray(entry.changes)
+          ? entry.changes.map((item) => `<li>${escapeHtml(String(item || ''))}</li>`).join('')
+          : '';
+        return `
+          <div class="changelog-entry">
+            <div class="changelog-entry-header">
+              <div class="changelog-entry-title">
+                <span class="changelog-version-tag">v${ver}</span>
+                <span class="changelog-type-badge ${badgeType}">${typeLabel}</span>
+                ${title}
+              </div>
+              ${date}
+            </div>
+            ${items ? `<ul class="changelog-items">${items}</ul>` : ''}
+          </div>`;
+      })
+      .join('');
+  }
+
+  async function openChangelogModal() {
+    if (!state.changelog || !state.changelog.length) {
+      try {
+        const verData = await apiJson('/api/system/version');
+        if (verData && verData.version) state.appVersion = String(verData.version);
+        if (verData && Array.isArray(verData.changelog)) state.changelog = verData.changelog;
+      } catch {
+        // Non-fatal
+      }
+    }
+    renderChangelogModal();
+    applyUpdateAvailabilityUI(state.updateInfo);
+    el.changelogModal?.classList.remove('hidden');
+  }
+
+  function closeChangelogModal() {
+    el.changelogModal?.classList.add('hidden');
   }
 
   function updateSourcesPreviewHighlight() {
@@ -5994,9 +6191,67 @@
       };
     }
 
-    // GitHub Self-Update
+    // GitHub Self-Update & Version Changelog
     if (el.updateAppBtn) {
       el.updateAppBtn.onclick = triggerAppUpdate;
+    }
+    if (el.appVersionBtn) {
+      el.appVersionBtn.onclick = openChangelogModal;
+    }
+    if (el.closeChangelogModalBtn) {
+      el.closeChangelogModalBtn.onclick = closeChangelogModal;
+    }
+    if (el.changelogFooterCloseBtn) {
+      el.changelogFooterCloseBtn.onclick = closeChangelogModal;
+    }
+    if (el.changelogUpdateNowBtn) {
+      el.changelogUpdateNowBtn.onclick = () => {
+        closeChangelogModal();
+        triggerAppUpdate();
+      };
+    }
+    if (el.changelogModal) {
+      el.changelogModal.addEventListener('click', (e) => {
+        if (e.target === el.changelogModal) closeChangelogModal();
+      });
+    }
+
+    // Sources Filename Filter
+    if (el.sourcesSearchInput) {
+      el.sourcesSearchInput.addEventListener('input', () => {
+        state.sourcesFilterText = el.sourcesSearchInput.value || '';
+        renderSourcesList();
+      });
+      el.sourcesSearchInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && el.sourcesSearchInput.value) {
+          e.preventDefault();
+          e.stopPropagation();
+          state.sourcesFilterText = '';
+          el.sourcesSearchInput.value = '';
+          renderSourcesList();
+        }
+      });
+    }
+    if (el.sourcesSearchClearBtn) {
+      el.sourcesSearchClearBtn.onclick = () => {
+        state.sourcesFilterText = '';
+        if (el.sourcesSearchInput) {
+          el.sourcesSearchInput.value = '';
+          el.sourcesSearchInput.focus();
+        }
+        renderSourcesList();
+      };
+    }
+
+    // Audio Track Mute Toggles (A1 / A2 / A3)
+    if (el.trackBtnA1) {
+      el.trackBtnA1.onclick = () => toggleTrackMute('track2');
+    }
+    if (el.trackBtnA2) {
+      el.trackBtnA2.onclick = () => toggleTrackMute('track3');
+    }
+    if (el.trackBtnA3) {
+      el.trackBtnA3.onclick = () => toggleTrackMute('track4');
     }
 
     // 4K PNG -> 1920x1080 PNG Converter Modal
@@ -6121,6 +6376,11 @@
         return; // Ignore timeline editing hotkeys while in full screen
       }
 
+      if (e.key === 'Escape' && el.changelogModal && !el.changelogModal.classList.contains('hidden')) {
+        closeChangelogModal();
+        return;
+      }
+
       if (e.key === 'Escape' && el.exportHistoryModal && !el.exportHistoryModal.classList.contains('hidden')) {
         closeExportHistoryModal();
         return;
@@ -6202,6 +6462,12 @@
 
     try {
       state.systemStatus = await apiJson('/api/system/status');
+      if (state.systemStatus && state.systemStatus.version) {
+        state.appVersion = String(state.systemStatus.version);
+      }
+      if (state.systemStatus && Array.isArray(state.systemStatus.changelog)) {
+        state.changelog = state.systemStatus.changelog;
+      }
       if (!state.systemStatus.ffmpegFound || !state.systemStatus.ffprobeFound) {
         el.ffmpegBanner.classList.remove('hidden');
         el.ffmpegBannerText.innerHTML =
@@ -6210,6 +6476,21 @@
     } catch {
       // Non-fatal
     }
+
+    if (!state.changelog || !state.changelog.length) {
+      try {
+        const verInfo = await apiJson('/api/system/version');
+        if (verInfo && verInfo.version) state.appVersion = String(verInfo.version);
+        if (verInfo && Array.isArray(verInfo.changelog)) state.changelog = verInfo.changelog;
+      } catch {
+        // Non-fatal
+      }
+    }
+    renderVersionUI();
+
+    checkForAppUpdate();
+    if (state.updateCheckTimer) clearInterval(state.updateCheckTimer);
+    state.updateCheckTimer = setInterval(() => checkForAppUpdate(), UPDATE_CHECK_INTERVAL_MS);
 
     try {
       const { projects } = await apiJson('/api/projects');

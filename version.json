@@ -1,0 +1,44 @@
+{
+  "version": "1.1.0",
+  "scheme": {
+    "tiny": "+0.0.1",
+    "minor": "+0.1.0",
+    "major": "+1.0.0"
+  },
+  "changelog": [
+    {
+      "version": "1.1.0",
+      "type": "minor",
+      "date": "2026-12-06",
+      "title": "Version History, Auto Update Alerts, Sources Filter & Track Mute",
+      "changes": [
+        "Display current version badge (v1.1.0) next to the gCut title with clickable full Version Changelog modal",
+        "Check GitHub for updates on startup and every 24 hours, with a slow blinking yellow border alert on the Update button when a newer version is available",
+        "Add live filename search/filter input at the top of Sources",
+        "Replace verbose timeline header labels with compact VID, A1, A2, and A3 buttons, with click-to-mute on A1/A2/A3 (persisted per project and honored during playback and MP4 export)",
+        "Unify top-right toolbar button heights across PNG 1080p, gCrop, Update, Export MP4, Custom, and History"
+      ]
+    },
+    {
+      "version": "1.0.0",
+      "type": "major",
+      "date": "2026-12-06",
+      "title": "gCut Core Studio Release",
+      "changes": [
+        "Zero-dependency Python 3 standard-library backend (server.py) with macOS built-in launch (start.command) and optional Node.js fallback (server.js)",
+        "Isolated multi-project workspace under ~/Documents/MontageStudio/projects/ with zero-copy APFS hardlink project duplication",
+        "Project ZIP Export / Import bundling only in-use timeline assets and cache (excluding rendered exports/*.mp4)",
+        "4-track non-destructive 24 fps timeline: sequential magnetic Video Track + 3 compact 50%-height Audio tracks (Audio 1–3) with MagSnap, Undo/Redo, and 2s auto-save",
+        "1-frame precision trimming, Playhead Split (S), Trim Left ([), Trim Right (]), clip speed (0.25x–4.0x), Reverse, and Horizontal Mirror",
+        "Video-linked audio synchronization: audio clips starting within a Video Track clip move automatically when the video moves, and prompt with affected track list on video delete",
+        "Automatic background .m4a AAC extraction (reusing existing matching .m4a without duplicates) when dropping video clips onto Audio tracks",
+        "Junction transitions on Video Track: 1-frame 50/50 Transform blend and symmetrical Fade Black / Fade White transitions",
+        "7-slider per-clip Color Grading panel (Exposure, Saturation, Contrast, Hue, Red, Green, Blue) with live Web preview and exact FFmpeg export filters",
+        "Single-pass deduplicated FFmpeg exporter supporting 720p, 1080p, 2K (2560x1440), and 4K UHD, H.264/H.265, VideoToolbox hardware acceleration, CRF/Bitrate/Preset modes, and Export History modal with disk deletion",
+        "Dual-player gap-free preview stage, black-screen audio-only playback, 16:9 full-screen HUD, live Stereo VU meter, and Sources preview click-to-play with progress scrubber",
+        "Drop-over existing Video Track clip prompt (Replace / Insert Before / Insert After) with duration mismatch notice and First Frame timeline thumbnails",
+        "4K PNG to 1920x1080 PNG converter, embedded gCrop (4K Aspect Ratio Studio), Change-Date macOS folder browser, Day/Night themes, and one-click GitHub self-update"
+      ]
+    }
+  ]
+}

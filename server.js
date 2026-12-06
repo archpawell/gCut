@@ -6,6 +6,8 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const http = require('http');
+const https = require('https');
 const { spawn, execFile, execFileSync } = require('child_process');
 
 const app = express();
@@ -17,6 +19,8 @@ const ALLOWED_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.wav', '.mp3', '.m4
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv']);
 const AUDIO_TRACK_KEYS = ['track2', 'track3', 'track4'];
 const ALL_TRACK_KEYS = ['track1', 'track2', 'track3', 'track4'];
+const VERSION_FILE = path.join(__dirname, 'version.json');
+const REMOTE_VERSION_URL = 'https://raw.githubusercontent.com/archpawell/gCut/main/version.json';
 
 const MONTAGE_ROOT = path.join(os.homedir(), 'Documents', 'MontageStudio');
 const PROJECTS_ROOT = path.join(MONTAGE_ROOT, 'projects');
@@ -321,6 +325,15 @@ function resolveTrack1LayoutAndTransitions(track1, rawTransitions) {
   };
 }
 
+function normalizeTrackMuted(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    track2: Boolean(src.track2),
+    track3: Boolean(src.track3),
+    track4: Boolean(src.track4),
+  };
+}
+
 function normalizeProjectData(project) {
   if (!project || typeof project !== 'object') return project;
   if (!project.tracks || typeof project.tracks !== 'object') {
@@ -342,6 +355,7 @@ function normalizeProjectData(project) {
   for (const tk of AUDIO_TRACK_KEYS) {
     project.tracks[tk] = Array.isArray(project.tracks[tk]) ? project.tracks[tk] : [];
   }
+  project.trackMuted = normalizeTrackMuted(project.trackMuted);
   project.transitions = Array.isArray(project.transitions)
     ? project.transitions.filter(
         (t) =>
@@ -370,6 +384,7 @@ function makeDefaultProject(id, name) {
     height: 1080,
     snapEnabled: true,
     rippleSyncAudio: false,
+    trackMuted: { track2: false, track3: false, track4: false },
     sources: [],
     tracks: {
       track1: [],
@@ -650,8 +665,143 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 // API: System Status & macOS Directory Browser
 // ---------------------------------------------------------------------------
 
+function loadLocalVersionInfo() {
+  const fallback = {
+    version: '1.1.0',
+    scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
+    changelog: [],
+  };
+  try {
+    if (fs.existsSync(VERSION_FILE)) {
+      const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
+      if (data && typeof data === 'object') {
+        const version = String(data.version || '1.1.0').replace(/^v/i, '').trim() || '1.1.0';
+        const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
+        const changelog = Array.isArray(data.changelog) ? data.changelog : [];
+        return { version, scheme, changelog };
+      }
+    }
+  } catch {
+    // Use fallback on malformed version.json
+  }
+  return fallback;
+}
+
+function parseSemverTuple(versionStr) {
+  const clean = String(versionStr || '').trim().replace(/^v/i, '');
+  const parts = clean.split('.').slice(0, 3).map((p) => {
+    const m = /^(\d+)/.exec(p.trim());
+    return m ? Number(m[1]) : 0;
+  });
+  while (parts.length < 3) parts.push(0);
+  return parts;
+}
+
+function isNewerVersion(remoteVersion, localVersion) {
+  if (!remoteVersion || typeof remoteVersion !== 'string') return false;
+  const r = parseSemverTuple(remoteVersion);
+  const l = parseSemverTuple(localVersion);
+  for (let i = 0; i < 3; i += 1) {
+    if (r[i] !== l[i]) return r[i] > l[i];
+  }
+  return false;
+}
+
+function checkRemoteUpdate(remoteUrl = null, timeoutMs = 5000) {
+  const localInfo = loadLocalVersionInfo();
+  const currentVersion = localInfo.version;
+  const targetUrl = String(remoteUrl || process.env.GCUT_REMOTE_VERSION_URL || REMOTE_VERSION_URL).trim();
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      resolve(payload);
+    };
+
+    try {
+      const parsed = new URL(targetUrl);
+      const client = parsed.protocol === 'http:' ? http : https;
+      const req = client.get(
+        parsed,
+        {
+          headers: {
+            'User-Agent': 'gCut-Updater',
+            Accept: 'application/json',
+            'Cache-Control': 'no-cache',
+          },
+        },
+        (resp) => {
+          let raw = '';
+          resp.setEncoding('utf8');
+          resp.on('data', (chunk) => { raw += chunk; });
+          resp.on('end', () => {
+            try {
+              if (resp.statusCode < 200 || resp.statusCode >= 300) {
+                throw new Error(`HTTP ${resp.statusCode}`);
+              }
+              const data = JSON.parse(raw);
+              if (!data || !data.version) {
+                throw new Error('Remote version.json missing version field');
+              }
+              const latestVersion = String(data.version).replace(/^v/i, '').trim();
+              const remoteLog = Array.isArray(data.changelog) ? data.changelog : [];
+              finish({
+                currentVersion,
+                latestVersion,
+                updateAvailable: isNewerVersion(latestVersion, currentVersion),
+                latestEntry: remoteLog[0] || null,
+                checkedAt: new Date().toISOString(),
+                offline: false,
+              });
+            } catch (err) {
+              finish({
+                currentVersion,
+                latestVersion: null,
+                updateAvailable: false,
+                latestEntry: null,
+                checkedAt: new Date().toISOString(),
+                offline: true,
+                error: err.message,
+              });
+            }
+          });
+        }
+      );
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error('Request timed out'));
+      });
+      req.on('error', (err) => {
+        finish({
+          currentVersion,
+          latestVersion: null,
+          updateAvailable: false,
+          latestEntry: null,
+          checkedAt: new Date().toISOString(),
+          offline: true,
+          error: err.message,
+        });
+      });
+    } catch (err) {
+      finish({
+        currentVersion,
+        latestVersion: null,
+        updateAvailable: false,
+        latestEntry: null,
+        checkedAt: new Date().toISOString(),
+        offline: true,
+        error: err.message,
+      });
+    }
+  });
+}
+
 app.get('/api/system/status', (_req, res) => {
+  const verInfo = loadLocalVersionInfo();
   res.json({
+    version: verInfo.version,
+    changelog: verInfo.changelog,
     ffmpegFound: Boolean(ffmpegPath),
     ffprobeFound: Boolean(ffprobePath),
     ffmpegPath,
@@ -661,6 +811,15 @@ app.get('/api/system/status', (_req, res) => {
     projectsRoot: PROJECTS_ROOT,
     installHint: 'brew install ffmpeg',
   });
+});
+
+app.get('/api/system/version', (_req, res) => {
+  res.json(loadLocalVersionInfo());
+});
+
+app.get('/api/system/check-update', async (_req, res) => {
+  const result = await checkRemoteUpdate();
+  res.json(result);
 });
 
 app.get('/api/health', (req, res) => {
@@ -1418,6 +1577,9 @@ app.put('/api/projects/:id', (req, res) => {
         track4: Array.isArray(payload.tracks.track4) ? payload.tracks.track4 : [],
       } : existing.tracks,
       transitions: Array.isArray(payload.transitions) ? payload.transitions : (existing.transitions || []),
+      trackMuted: normalizeTrackMuted(
+        payload.trackMuted && typeof payload.trackMuted === 'object' ? payload.trackMuted : existing.trackMuted
+      ),
       updatedAt: new Date().toISOString(),
     });
     verifyProjectSources(updated);
@@ -2171,7 +2333,9 @@ function buildExportPipeline(project, pathsObj, options) {
     }
   }
 
-  for (const trackList of [track2, track3, track4]) {
+  const trackMuted = normalizeTrackMuted(project.trackMuted);
+  for (const [tk, trackList] of [['track2', track2], ['track3', track3], ['track4', track4]]) {
+    if (trackMuted[tk]) continue;
     for (const clip of trackList) {
       const startFrame = Math.max(0, Math.round(clip.timelineStartFrame || 0));
       if (startFrame >= totalTrack1Frames) continue;

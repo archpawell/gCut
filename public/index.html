@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261206" />
+  <link rel="stylesheet" href="/styles.css?v=20261206b" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -28,6 +28,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.1.0</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -73,11 +74,11 @@
         <span id="themeIcon" class="material-symbols-rounded">light_mode</span>
       </button>
       <div class="export-btn-group">
-        <button id="exportModalBtn" class="btn btn-primary" title="One-click Export (1080p • H.264 • High Quality • 192k AAC)">
+        <button id="exportModalBtn" class="btn btn-primary btn-sm" title="One-click Export (1080p • H.264 • High Quality • 192k AAC)">
           <span class="material-symbols-rounded">ios_share</span>
           <span>Export MP4</span>
         </button>
-        <button id="customExportBtn" class="btn btn-tonal custom-export-trigger-btn" title="Custom Export Settings (Resolution, Codec, CRF/Bitrate, Audio)">
+        <button id="customExportBtn" class="btn btn-tonal btn-sm custom-export-trigger-btn" title="Custom Export Settings (Resolution, Codec, CRF/Bitrate, Audio)">
           <span class="material-symbols-rounded">tune</span>
           <span>Custom</span>
         </button>
@@ -109,6 +110,23 @@
               <span>Add from Disk</span>
             </button>
           </div>
+        </div>
+
+        <!-- Sources Filename Filter -->
+        <div class="sources-search-wrap">
+          <span class="material-symbols-rounded sources-search-icon">search</span>
+          <input
+            id="sourcesSearchInput"
+            type="text"
+            class="sources-search-input"
+            placeholder="Filter sources by filename..."
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Filter sources by filename"
+          />
+          <button id="sourcesSearchClearBtn" type="button" class="sources-search-clear hidden" title="Clear filter" aria-label="Clear filter">
+            <span class="material-symbols-rounded">close</span>
+          </button>
         </div>
 
         <!-- Finder Drag-and-Drop Dropzone -->
@@ -426,31 +444,18 @@
       <div class="timeline-body">
         <!-- Track Headers -->
         <div class="track-headers">
-          <div class="ruler-corner">TC 24fps</div>
+          <div class="ruler-corner">24fps</div>
           <div class="track-header track-header-v1">
-            <span class="track-badge badge-v1">V1</span>
-            <div class="track-header-meta">
-              <strong>Video Track</strong>
-              <small>Magnetic Ripple</small>
-            </div>
+            <button id="trackBtnV1" type="button" class="track-btn badge-v1" title="Video Track (Magnetic Ripple)">VID</button>
           </div>
           <div class="track-header track-header-a1">
-            <span class="track-badge badge-a1">A1</span>
-            <div class="track-header-meta">
-              <strong>Audio 1</strong>
-            </div>
+            <button id="trackBtnA1" type="button" class="track-btn track-mute-btn badge-a1" data-track="track2" aria-pressed="false" title="Audio 1 — Click to mute/unmute">A1</button>
           </div>
           <div class="track-header track-header-a2">
-            <span class="track-badge badge-a2">A2</span>
-            <div class="track-header-meta">
-              <strong>Audio 2</strong>
-            </div>
+            <button id="trackBtnA2" type="button" class="track-btn track-mute-btn badge-a2" data-track="track3" aria-pressed="false" title="Audio 2 — Click to mute/unmute">A2</button>
           </div>
           <div class="track-header track-header-a3">
-            <span class="track-badge badge-a3">A3</span>
-            <div class="track-header-meta">
-              <strong>Audio 3</strong>
-            </div>
+            <button id="trackBtnA3" type="button" class="track-btn track-mute-btn badge-a3" data-track="track4" aria-pressed="false" title="Audio 3 — Click to mute/unmute">A3</button>
           </div>
         </div>
 
@@ -980,6 +985,40 @@
     </div>
   </div>
 
+  <!-- Modal 10: Version History & Changelog -->
+  <div id="changelogModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="changelogModalTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div class="modal-title-row">
+          <span class="material-symbols-rounded" style="color:var(--accent-blue)">history_edu</span>
+          <h3 id="changelogModalTitle">gCut Changelog</h3>
+          <span id="changelogCurrentPill" class="version-pill">v1.1.0</span>
+        </div>
+        <button id="closeChangelogModalBtn" type="button" class="icon-btn icon-btn-sm" title="Close">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div id="changelogUpdateNotice" class="changelog-update-banner hidden">
+          <div class="changelog-update-left">
+            <span class="material-symbols-rounded">system_update_alt</span>
+            <span id="changelogUpdateNoticeText">A newer version is available on GitHub.</span>
+          </div>
+          <button id="changelogUpdateNowBtn" type="button" class="btn btn-primary btn-sm">Update Now</button>
+        </div>
+        <div class="projects-storage-note">
+          <span class="material-symbols-rounded">label</span>
+          <span>Versioning scheme: <code>+0.0.1</code> tiny fix • <code>+0.1.0</code> minor feature update • <code>+1.0.0</code> major milestone</span>
+        </div>
+        <div id="changelogList" class="changelog-list"></div>
+      </div>
+      <div class="modal-footer">
+        <span></span>
+        <button id="changelogFooterCloseBtn" type="button" class="btn btn-primary">Close</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Update & Restart Blocking Overlay -->
   <div id="updateOverlay" class="update-overlay hidden">
     <div class="update-overlay-card">
@@ -1004,6 +1043,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261206"></script>
+  <script src="/app.js?v=20261206b"></script>
 </body>
 </html>
