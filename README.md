@@ -10,7 +10,8 @@ A lightweight, local-first video montage web application tailored specifically f
    ```bash
    brew install ffmpeg
    ```
-   gCut automatically probes `/opt/homebrew/bin` (Apple Silicon), `/usr/local/bin` (Intel Mac), and your system `PATH`, plus probes `h264_videotoolbox` / `hevc_videotoolbox` hardware encoding on startup (with automatic fallback to `libx264` / `libx265`).
+   - **No Homebrew?** See the step-by-step **[macOS User Manual (`USER_MANUAL.md`)](./USER_MANUAL.md)** for manually downloading and registering static `ffmpeg` and `ffprobe` binaries in `/usr/local/bin` (plus the complete gCut editing & export guide).
+   gCut automatically probes `/opt/homebrew/bin` (Apple Silicon), `/usr/local/bin` (Intel Mac & manual installs), and your system `PATH`, plus probes `h264_videotoolbox` / `hevc_videotoolbox` hardware encoding on startup (with automatic fallback to `libx264` / `libx265`).
 
 ## Quick Launch
 
