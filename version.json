@@ -1,11 +1,21 @@
 {
-  "version": "1.2.4",
+  "version": "1.2.5",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.2.5",
+      "type": "tiny",
+      "date": "2026-12-08",
+      "title": "Flush VID & A0 Timeline Tracks",
+      "changes": [
+        "Removed the vertical gap and horizontal divider border between VID and A0 timeline tracks so auto-linked A0 audio clips sit flush directly beneath their parent VID clips",
+        "Flattened the touching seam corners on linked VID and A0 clips while keeping silent VID clips rounded, aligned VID/A0 track header buttons and junction markers, and reclaimed the saved vertical space for the preview monitor"
+      ]
+    },
     {
       "version": "1.2.4",
       "type": "tiny",

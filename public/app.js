@@ -34,14 +34,14 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.2.4',
+      version: '1.2.5',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
       hwSupport: { h264_videotoolbox: false, hevc_videotoolbox: false },
       downloadsDir: '',
     },
-    appVersion: '1.2.4',
+    appVersion: '1.2.5',
     changelog: [],
     updateInfo: null,
     updateCheckTimer: null,
@@ -3941,9 +3941,10 @@
         const widthPx = Math.max(8, durFrames * state.pxPerFrame);
         const leftPx = (clip.timelineStartFrame || 0) * state.pxPerFrame;
 
+        const linkedA0 = lane.key === 'track1' && hasLinkedA0Clip(clip.id);
         const clipEl = document.createElement('div');
-        clipEl.className = `tl-clip ${lane.cls} ${clip.muted ? 'clip-muted' : ''} ${
-          state.selectedClip?.trackKey === lane.key && state.selectedClip?.clipId === clip.id ? 'selected' : ''
+        clipEl.className = `tl-clip ${lane.cls}${linkedA0 ? ' has-linked-a0' : ''}${clip.muted ? ' clip-muted' : ''}${
+          state.selectedClip?.trackKey === lane.key && state.selectedClip?.clipId === clip.id ? ' selected' : ''
         }`;
         clipEl.dataset.clipId = clip.id;
         clipEl.style.left = `${leftPx}px`;
@@ -3959,7 +3960,7 @@
           clipEl.appendChild(thumbImg);
         }
 
-        if (src && src.hasAudio && !(lane.key === 'track1' && hasLinkedA0Clip(clip.id))) {
+        if (src && src.hasAudio && !linkedA0) {
           const isAudioLane = AUDIO_TRACK_KEYS.includes(lane.key);
           const waveCanvas = document.createElement('canvas');
           waveCanvas.className = 'tl-clip-waveform';
@@ -5967,7 +5968,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.2.4').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.2.5').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
