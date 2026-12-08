@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 import shutil
+import queue
 import signal
 import subprocess
 import sys
@@ -45,6 +46,9 @@ ALL_TRACK_KEYS = ('track1', 'track0', 'track2', 'track3', 'track4')
 ALLOWED_TRACK_TRANSITIONS = {'transform', 'fade_black', 'fade_white'}
 ALLOWED_EXPORT_RESOLUTIONS = {'1920x1080', '1280x720', '2560x1440', '3840x2160'}
 ALLOWED_AUDIO_BITRATES = {'128k', '192k', '256k', '320k'}
+ALLOWED_TARGET_FPS = {24, 48}
+ALLOWED_INTERP_ENGINES = {'ffmpeg', 'rife'}
+DEFAULT_RIFE_CHUNK_FRAMES = 72
 ZIP_STORED_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.m4a', '.mp3', '.jpg', '.jpeg', '.png', '.webp'}
 GITHUB_REPO_URL = 'https://github.com/archpawell/gCut.git'
 REMOTE_VERSION_URL = 'https://raw.githubusercontent.com/archpawell/gCut/main/version.json'
@@ -52,6 +56,10 @@ REMOTE_VERSION_URL = 'https://raw.githubusercontent.com/archpawell/gCut/main/ver
 project_write_lock = threading.Lock()
 audio_extract_jobs_lock = threading.Lock()
 audio_extract_jobs = {}
+interp_jobs_lock = threading.Lock()
+interp_jobs = {}
+interp_queue = queue.Queue()
+interp_worker_started = False
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PUBLIC_DIR = os.path.join(APP_DIR, 'public')
@@ -60,7 +68,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.2.5',
+        'version': '1.3.0',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -69,7 +77,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.2.5').lstrip('vV').strip() or '1.2.5'
+                ver = str(data.get('version') or '1.3.0').lstrip('vV').strip() or '1.3.0'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -207,6 +215,58 @@ def find_binary(name):
 
 ffmpeg_path = find_binary('ffmpeg')
 ffprobe_path = find_binary('ffprobe')
+
+
+def find_rife_binary():
+    env_path = str(os.environ.get('GCUT_RIFE_PATH') or '').strip()
+    if env_path and os.path.isfile(env_path):
+        return env_path
+    app_candidates = [
+        os.path.join(APP_DIR, 'bin', 'rife-ncnn-vulkan'),
+        os.path.join(APP_DIR, 'rife-ncnn-vulkan'),
+    ]
+    for candidate in app_candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return find_binary('rife-ncnn-vulkan')
+
+
+def find_rife_model_dir(rife_bin=None):
+    preferred = ('rife-v4.6', 'rife-v4.26', 'rife-v4.25', 'rife-v4', 'rife-anime')
+    env_dir = str(os.environ.get('GCUT_RIFE_MODEL_DIR') or '').strip()
+    if env_dir and os.path.isdir(env_dir):
+        return env_dir
+    search_roots = [
+        os.path.join(APP_DIR, 'bin'),
+        APP_DIR,
+        '/opt/homebrew/share/rife-ncnn-vulkan',
+        '/opt/homebrew/opt/rife-ncnn-vulkan/share',
+        '/usr/local/share/rife-ncnn-vulkan',
+        os.path.join(get_home_dir(), '.local', 'share', 'rife-ncnn-vulkan'),
+        os.path.join(get_home_dir(), 'Applications', 'rife-ncnn-vulkan'),
+    ]
+    if rife_bin:
+        bin_dir = os.path.dirname(os.path.abspath(rife_bin))
+        search_roots.insert(0, bin_dir)
+        search_roots.insert(1, os.path.dirname(bin_dir))
+    for root in search_roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for name in preferred:
+            cand = os.path.join(root, name)
+            if os.path.isdir(cand):
+                return cand
+        try:
+            for entry in sorted(os.scandir(root), key=lambda e: e.name):
+                if entry.is_dir() and entry.name.lower().startswith('rife'):
+                    return entry.path
+        except Exception:
+            pass
+    return None
+
+
+rife_path = find_rife_binary()
+rife_model_dir = find_rife_model_dir(rife_path)
 
 hw_lock = threading.Lock()
 hw_support = {
@@ -383,13 +443,72 @@ def write_project_json_atomic(paths_obj, project):
     os.replace(tmp_file, paths_obj['jsonFile'])
 
 
-def verify_project_sources(project):
+def normalize_target_fps(val):
+    return 48 if js_round(to_number(val, 24)) == 48 else 24
+
+
+def normalize_interpolation_engine(val):
+    return 'rife' if str(val or '').strip().lower() == 'rife' else 'ffmpeg'
+
+
+def get_source_48_cache_filename(source_id, engine):
+    return '{}_48fps_{}.mp4'.format(source_id, normalize_interpolation_engine(engine))
+
+
+def get_source_48_cache_path(paths_obj, source_id, engine):
+    return os.path.join(paths_obj['cacheDir'], get_source_48_cache_filename(source_id, engine))
+
+
+def is_source_natively_48fps(source):
+    return isinstance(source, dict) and to_number(source.get('sourceFps'), 0.0) >= 47.5
+
+
+def normalize_source_interpolated48(source, paths_obj=None, proj_id=None):
+    if not isinstance(source, dict):
+        return source
+    meta = source.get('interpolated48')
+    if not isinstance(meta, dict):
+        if 'interpolated48' in source:
+            source['interpolated48'] = None
+        return source
+    engine = normalize_interpolation_engine(meta.get('engine'))
+    sid = str(source.get('id') or '').strip()
+    cache_file = os.path.basename(str(meta.get('cacheFile') or '').strip())
+    if not cache_file and sid:
+        cache_file = get_source_48_cache_filename(sid, engine)
+    valid = bool(cache_file)
+    if paths_obj and cache_file:
+        full_path = os.path.join(paths_obj['cacheDir'], cache_file)
+        valid = os.path.isfile(full_path) and os.path.getsize(full_path) > 0
+    if not valid:
+        source['interpolated48'] = None
+        return source
+    pid = proj_id or (paths_obj['id'] if paths_obj else '')
+    stream_url = meta.get('streamUrl')
+    if pid and sid:
+        stream_url = '/api/projects/{}/stream/{}?variant=48&engine={}'.format(
+            urllib.parse.quote(pid), urllib.parse.quote(sid), engine
+        )
+    source['interpolated48'] = {
+        'engine': engine,
+        'fps': 48,
+        'cacheFile': cache_file,
+        'streamUrl': stream_url,
+        'createdAt': meta.get('createdAt') or iso_now(),
+    }
+    return source
+
+
+def verify_project_sources(project, paths_obj=None):
     if not isinstance(project.get('sources'), list):
         project['sources'] = []
+    proj_id = project.get('id') or (paths_obj['id'] if paths_obj else '')
     for src in project['sources']:
         if isinstance(src, dict):
             src_path = src.get('path')
             src['missing'] = not bool(src_path) or not os.path.exists(str(src_path))
+            if paths_obj:
+                normalize_source_interpolated48(src, paths_obj, proj_id)
     return project
 
 
@@ -638,6 +757,8 @@ def normalize_project_data(project):
     project['trackMuted'] = normalize_track_muted(project.get('trackMuted'))
     project['mergedInto'] = normalize_merged_into(project.get('mergedInto'))
     project['isMergeTarget'] = False if project['mergedInto'] else bool(project.get('isMergeTarget'))
+    project['targetFps'] = normalize_target_fps(project.get('targetFps'))
+    project['interpolationEngine'] = normalize_interpolation_engine(project.get('interpolationEngine'))
 
     raw_trans = project.get('transitions')
     norm_trans = []
@@ -658,7 +779,7 @@ def compute_track1_duration_frames(track1, transitions=None):
     return resolve_track1_layout_and_transitions(track1, transitions or [])['totalFrames']
 
 
-def make_default_project(project_id, name):
+def make_default_project(project_id, name, target_fps=24, interpolation_engine='ffmpeg'):
     now = iso_now()
     return {
         'id': project_id,
@@ -666,6 +787,8 @@ def make_default_project(project_id, name):
         'createdAt': now,
         'updatedAt': now,
         'fps': FPS,
+        'targetFps': normalize_target_fps(target_fps),
+        'interpolationEngine': normalize_interpolation_engine(interpolation_engine),
         'width': 1920,
         'height': 1080,
         'snapEnabled': True,
@@ -1340,6 +1463,17 @@ def build_export_pipeline(project, paths_obj, options):
     total_track1_frames = layout['totalFrames']
 
     t1_resolved = []
+    # Track 1 uses project targetFps/interpolationEngine or per-export overrides
+    target_fps = normalize_target_fps(
+        options.get('targetFps') if 'targetFps' in options else project.get('targetFps')
+    )
+    interp_engine = normalize_interpolation_engine(
+        options.get('interpolationEngine') if 'interpolationEngine' in options else project.get('interpolationEngine')
+    )
+    fps_mult = 2 if target_fps == 48 else 1
+    out_fps = target_fps
+
+    t1_resolved = []
     for clip in layout_clips:
         src_id = clip.get('sourceId')
         source = source_map.get(src_id)
@@ -1353,6 +1487,48 @@ def build_export_pipeline(project, paths_obj, options):
         t1_resolved.append(item)
 
     total_video_seconds = total_track1_frames / float(FPS)
+
+    rife_tasks = []
+    rife_seen_ids = set()
+    for clip in t1_resolved:
+        src = clip['source']
+        sid = src['id']
+        if target_fps == 48 and not is_source_natively_48fps(src):
+            cache_48 = get_source_48_cache_path(paths_obj, sid, interp_engine)
+            has_cached_48 = os.path.isfile(cache_48) and os.path.getsize(cache_48) > 0
+            if interp_engine == 'rife' and not has_cached_48:
+                if not (rife_path and rife_model_dir):
+                    raise ValueError(
+                        'RIFE AI interpolation is selected, but rife-ncnn-vulkan or a model directory '
+                        'was not found. Switch interpolation engine to FFmpeg Native or install RIFE.'
+                    )
+                if sid not in rife_seen_ids:
+                    rife_seen_ids.add(sid)
+                    rife_tasks.append({
+                        'sourceId': sid,
+                        'sourcePath': src['path'],
+                        'cachePath': cache_48,
+                        'cacheFile': os.path.basename(cache_48),
+                    })
+                clip['videoInputPath'] = cache_48
+                clip['videoInputIs48'] = True
+                clip['needsInlineMinterpolate'] = False
+            elif has_cached_48:
+                clip['videoInputPath'] = cache_48
+                clip['videoInputIs48'] = True
+                clip['needsInlineMinterpolate'] = False
+            else:
+                clip['videoInputPath'] = src['path']
+                clip['videoInputIs48'] = False
+                clip['needsInlineMinterpolate'] = True
+        elif target_fps == 48 and is_source_natively_48fps(src):
+            clip['videoInputPath'] = src['path']
+            clip['videoInputIs48'] = True
+            clip['needsInlineMinterpolate'] = False
+        else:
+            clip['videoInputPath'] = src['path']
+            clip['videoInputIs48'] = False
+            clip['needsInlineMinterpolate'] = False
 
     # Suppress embedded Track 1 audio whenever a linked A0 (track0) clip owns that video clip's audio
     linked_video_clip_ids = {
@@ -1425,25 +1601,27 @@ def build_export_pipeline(project, paths_obj, options):
                 'fadeOutSec': max(0.0, to_number(clip.get('fadeOutSec'), 0.0)),
             })
 
-    # Deduplicate -i inputs across all used sources
-    unique_sources = []
-    input_index_by_source_id = {}
+    # Deduplicate -i inputs across all used sources & resolved media paths
+    unique_input_paths = []
+    input_index_by_key = {}
 
-    def ensure_input(source):
-        sid = source['id']
-        if sid not in input_index_by_source_id:
-            input_index_by_source_id[sid] = len(unique_sources)
-            unique_sources.append(source)
-        return input_index_by_source_id[sid]
+    def ensure_input(source_id, media_path):
+        key = (source_id, media_path)
+        if key not in input_index_by_key:
+            input_index_by_key[key] = len(unique_input_paths)
+            unique_input_paths.append(media_path)
+        return input_index_by_key[key]
 
     video_use_count = {}
     audio_use_count = {}
 
     for item in t1_resolved:
-        idx = ensure_input(item['source'])
+        idx = ensure_input(item['source']['id'], item['videoInputPath'])
+        item['videoInputIdx'] = idx
         video_use_count[idx] = video_use_count.get(idx, 0) + 1
     for aj in audio_jobs:
-        idx = ensure_input(aj['source'])
+        idx = ensure_input(aj['source']['id'], aj['source']['path'])
+        aj['audioInputIdx'] = idx
         audio_use_count[idx] = audio_use_count.get(idx, 0) + 1
 
     filter_lines = []
@@ -1478,11 +1656,13 @@ def build_export_pipeline(project, paths_obj, options):
 
     # Track 1 canonical video normalization & junction transitions graph
     for i, clip in enumerate(t1_resolved):
-        idx = input_index_by_source_id[clip['source']['id']]
+        idx = clip['videoInputIdx']
         in_pad = next_video_pad(idx)
+        in_fps = 48 if clip['videoInputIs48'] else FPS
+        in_scale = 2 if clip['videoInputIs48'] else 1
         parts = [
-            'fps={}'.format(FPS),
-            'trim=start_frame={}:end_frame={}'.format(clip['inFrame'], clip['outFrame']),
+            'fps={}'.format(in_fps),
+            'trim=start_frame={}:end_frame={}'.format(clip['inFrame'] * in_scale, clip['outFrame'] * in_scale),
             'setpts=PTS-STARTPTS',
         ]
         if clip['reversed']:
@@ -1491,6 +1671,10 @@ def build_export_pipeline(project, paths_obj, options):
             parts.append('setpts={:.6f}*PTS'.format(1.0 / clip['speed']))
         if clip['mirrored']:
             parts.append('hflip')
+        if clip['needsInlineMinterpolate']:
+            parts.append(
+                'minterpolate=fps=48:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff:scd_threshold=10'
+            )
 
         exposure = clamp_color_grade(clip.get('exposure'))
         saturation = clamp_color_grade(clip.get('saturation'))
@@ -1521,20 +1705,23 @@ def build_export_pipeline(project, paths_obj, options):
                 'format=yuv420p',
             ])
 
-        tail_pad = (int(math.ceil(1.0 / clip['speed'])) + 1) if clip['speed'] < 1.0 else 1
+        dur_out = clip['durationFrames'] * fps_mult
+        tail_pad = ((int(math.ceil(1.0 / clip['speed'])) + 1) if clip['speed'] < 1.0 else 1) * fps_mult
         parts.extend([
-            'fps={}'.format(FPS),
+            'fps={}'.format(out_fps),
             'scale={}:{}:flags=lanczos:force_original_aspect_ratio=decrease'.format(out_w, out_h),
             'pad={}:{}:(ow-iw)/2:(oh-ih)/2:black'.format(out_w, out_h),
             'setsar=1',
             'format=yuv420p',
             'tpad=stop_mode=clone:stop={}'.format(tail_pad),
-            'trim=start_frame=0:end_frame={}'.format(clip['durationFrames']),
+            'trim=start_frame=0:end_frame={}'.format(dur_out),
             'setpts=PTS-STARTPTS',
         ])
 
-        has_left = clip['leftTransitionFrames'] > 0
-        has_right = clip['rightTransitionFrames'] > 0
+        left_out = clip['leftTransitionFrames'] * fps_mult
+        right_out = clip['rightTransitionFrames'] * fps_mult
+        has_left = left_out > 0
+        has_right = right_out > 0
         slice_count = (1 if has_left else 0) + 1 + (1 if has_right else 0)
 
         if slice_count == 1:
@@ -1552,8 +1739,8 @@ def build_export_pipeline(project, paths_obj, options):
             split_pads.append('[vsp_r_{}]'.format(i))
         filter_lines.append('{}split={}{}'.format(norm_pad, slice_count, ''.join(split_pads)))
 
-        left_end = clip['leftTransitionFrames']
-        right_start = clip['durationFrames'] - clip['rightTransitionFrames']
+        left_end = left_out
+        right_start = dur_out - right_out
 
         if has_left:
             in_trans = junction_transitions[i - 1]
@@ -1584,18 +1771,18 @@ def build_export_pipeline(project, paths_obj, options):
             out_trans = junction_transitions[i]
             if out_trans and out_trans['type'] in ('fade_black', 'fade_white'):
                 fade_color = 'white' if out_trans['type'] == 'fade_white' else 'black'
-                ramp = clip['rightTransitionFrames']
+                ramp = right_out
                 filter_lines.append(
                     '[vsp_r_{i}]trim=start_frame={rs}:end_frame={dur},setpts=PTS-STARTPTS,'
                     'tpad=start=1:start_mode=clone,fade=t=out:start_frame=0:nb_frames={nb}:color={color},'
                     'trim=start_frame=1:end_frame={nb},setpts=PTS-STARTPTS[v_right_{i}]'.format(
-                        i=i, rs=right_start, dur=clip['durationFrames'], nb=ramp + 1, color=fade_color
+                        i=i, rs=right_start, dur=dur_out, nb=ramp + 1, color=fade_color
                     )
                 )
             else:
                 filter_lines.append(
                     '[vsp_r_{}]trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS[v_right_{}]'.format(
-                        i, right_start, clip['durationFrames'], i
+                        i, right_start, dur_out, i
                     )
                 )
 
@@ -1619,9 +1806,9 @@ def build_export_pipeline(project, paths_obj, options):
             elif next_trans and next_trans['type'] in ('fade_black', 'fade_white'):
                 fade_color = 'white' if next_trans['type'] == 'fade_white' else 'black'
                 filter_lines.append(
-                    'color=c={}:s={}x{}:r={}:d=0.1,trim=start_frame=0:end_frame=1,'
+                    'color=c={}:s={}x{}:r={}:d=0.1,trim=start_frame=0:end_frame={},'
                     'setpts=PTS-STARTPTS,setsar=1,format=yuv420p[vcenter_{}]'.format(
-                        fade_color, out_w, out_h, FPS, i
+                        fade_color, out_w, out_h, out_fps, fps_mult, i
                     )
                 )
                 v_concat_pads.extend(['[v_right_{}]'.format(i), '[vcenter_{}]'.format(i)])
@@ -1634,7 +1821,7 @@ def build_export_pipeline(project, paths_obj, options):
     # Audio filter chains (48kHz stereo, exact sample trim, fades, adelay, amix + alimiter)
     a_seg_pads = []
     for j, aj in enumerate(audio_jobs):
-        idx = input_index_by_source_id[aj['source']['id']]
+        idx = aj['audioInputIdx']
         in_pad = next_audio_pad(idx)
         out_pad = '[aseg_{}]'.format(j)
 
@@ -1750,8 +1937,8 @@ def build_export_pipeline(project, paths_obj, options):
 
     filter_complex = ';'.join(filter_lines)
     ffmpeg_args = ['-y', '-hide_banner']
-    for src in unique_sources:
-        ffmpeg_args.extend(['-i', src['path']])
+    for media_path in unique_input_paths:
+        ffmpeg_args.extend(['-i', media_path])
 
     filter_script_path = None
     if len(filter_complex) > 24000:
@@ -1771,7 +1958,7 @@ def build_export_pipeline(project, paths_obj, options):
     ffmpeg_args.extend(video_codec_args)
     ffmpeg_args.extend([
         '-pix_fmt', 'yuv420p',
-        '-r', str(FPS),
+        '-r', str(out_fps),
         '-t', '{:.6f}'.format(total_video_seconds),
         '-movflags', '+faststart',
         out_path,
@@ -1784,12 +1971,54 @@ def build_export_pipeline(project, paths_obj, options):
         'totalVideoSeconds': total_video_seconds,
         'filterScriptPath': filter_script_path,
         'encoderUsed': video_codec_args[1],
+        'targetFps': target_fps,
+        'interpolationEngine': interp_engine,
+        'rifeTasks': rife_tasks,
+        'pathsObj': paths_obj,
     }
 
 
 def _run_export_worker(job_id, plan):
     stderr_tail = ''
     try:
+        rife_tasks = plan.get('rifeTasks') or []
+        ffmpeg_base_pct = 0
+        ffmpeg_span_pct = 100.0
+        if rife_tasks:
+            ffmpeg_base_pct = 60
+            ffmpeg_span_pct = 40.0
+            total_tasks = len(rife_tasks)
+            for t_idx, task in enumerate(rife_tasks):
+                cache_path = task['cachePath']
+                if not (os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0):
+                    def on_rife_pct(sub_pct, idx=t_idx):
+                        overall = min(59, js_round(((idx + (sub_pct / 100.0)) / float(total_tasks)) * 60.0))
+                        with export_jobs_lock:
+                            job = export_jobs.get(job_id)
+                            if job is not None:
+                                job['stage'] = 'rife'
+                                job['percent'] = max(job['percent'], overall)
+
+                    _run_source_48_generation(
+                        plan['pathsObj'],
+                        plan['pathsObj']['id'],
+                        task['sourceId'],
+                        'rife',
+                        progress_cb=on_rife_pct,
+                    )
+                done_overall = min(60, js_round(((t_idx + 1) / float(total_tasks)) * 60.0))
+                with export_jobs_lock:
+                    job = export_jobs.get(job_id)
+                    if job is not None:
+                        job['stage'] = 'rife'
+                        job['percent'] = max(job['percent'], done_overall)
+
+        with export_jobs_lock:
+            job = export_jobs.get(job_id)
+            if job is not None:
+                job['stage'] = 'encoding'
+                job['percent'] = max(job['percent'], ffmpeg_base_pct)
+
         proc = subprocess.Popen(
             [ffmpeg_path] + plan['ffmpegArgs'],
             stdin=subprocess.DEVNULL,
@@ -1809,7 +2038,8 @@ def _run_export_worker(job_id, plan):
             for line in lines:
                 t = parse_ffmpeg_time_to_seconds(line)
                 if t is not None and plan['totalVideoSeconds'] > 0:
-                    pct = min(99, js_round((t / plan['totalVideoSeconds']) * 100.0))
+                    sub = min(1.0, max(0.0, t / plan['totalVideoSeconds']))
+                    pct = min(99, js_round(ffmpeg_base_pct + sub * ffmpeg_span_pct))
                     with export_jobs_lock:
                         job = export_jobs.get(job_id)
                         if job is not None:
@@ -1817,7 +2047,8 @@ def _run_export_worker(job_id, plan):
         if carry:
             t = parse_ffmpeg_time_to_seconds(carry)
             if t is not None and plan['totalVideoSeconds'] > 0:
-                pct = min(99, js_round((t / plan['totalVideoSeconds']) * 100.0))
+                sub = min(1.0, max(0.0, t / plan['totalVideoSeconds']))
+                pct = min(99, js_round(ffmpeg_base_pct + sub * ffmpeg_span_pct))
                 with export_jobs_lock:
                     job = export_jobs.get(job_id)
                     if job is not None:
@@ -1829,10 +2060,12 @@ def _run_export_worker(job_id, plan):
             if job is not None:
                 if code == 0 and os.path.exists(plan['outPath']):
                     job['status'] = 'completed'
+                    job['stage'] = 'completed'
                     job['percent'] = 100
                     job['completedAt'] = iso_now()
                 else:
                     job['status'] = 'failed'
+                    job['stage'] = 'failed'
                     tail_lines = re.split(r'\r?\n', stderr_tail.strip())
                     job['error'] = '\n'.join(tail_lines[-6:]).strip() or 'FFmpeg exited with code {}'.format(code)
     except Exception as exc:
@@ -1840,6 +2073,7 @@ def _run_export_worker(job_id, plan):
             job = export_jobs.get(job_id)
             if job is not None:
                 job['status'] = 'failed'
+                job['stage'] = 'failed'
                 job['error'] = str(exc)
     finally:
         fsp = plan.get('filterScriptPath')
@@ -1948,6 +2182,492 @@ def _run_extract_audio_worker(job_id, paths_obj, source_path, target_name, targe
 
 
 # ---------------------------------------------------------------------------
+# 48 fps Video Interpolation Workers (FFmpeg Native & RIFE AI)
+# ---------------------------------------------------------------------------
+
+def _get_rife_chunk_frames():
+    raw = str(os.environ.get('GCUT_RIFE_CHUNK_FRAMES') or '').strip()
+    if raw:
+        val = js_round(to_number(raw, DEFAULT_RIFE_CHUNK_FRAMES))
+        return max(2, val)
+    return DEFAULT_RIFE_CHUNK_FRAMES
+
+
+def _get_fast_cache_video_codec_args():
+    hw_snap = get_hw_support_snapshot()
+    if hw_snap.get('h264_videotoolbox'):
+        return ['-c:v', 'h264_videotoolbox', '-allow_sw', '1', '-q:v', '85']
+    return ['-c:v', 'libx264', '-preset', 'medium', '-crf', '14']
+
+
+def _probe_video_interp_info(file_path):
+    info = run_ffprobe(file_path)
+    streams = info.get('streams') or []
+    fmt = info.get('format') or {}
+    v_stream = next((s for s in streams if s.get('codec_type') == 'video'), None)
+    if not v_stream:
+        raise RuntimeError('No video stream found in source file')
+    a_stream = next((s for s in streams if s.get('codec_type') == 'audio'), None)
+    duration_sec = to_number(fmt.get('duration'), 0.0) or to_number(v_stream.get('duration'), 0.0) or 1.0
+    source_fps = parse_frame_rate(v_stream.get('r_frame_rate') or v_stream.get('avg_frame_rate'))
+    return {
+        'durationSec': max(0.05, duration_sec),
+        'sourceFps': source_fps,
+        'hasAudio': a_stream is not None,
+    }
+
+
+def _parse_scdet_cut_frames(stderr_text):
+    cuts = set()
+    for m in re.finditer(r'lavfi\.scd\.time:\s*([0-9]+(?:\.[0-9]+)?)', stderr_text or ''):
+        idx = js_round(float(m.group(1)) * float(FPS))
+        if idx > 0:
+            cuts.add(idx)
+    return cuts
+
+
+def _interpolate_video_ffmpeg(src_path, tmp_out_path, info, progress_cb=None):
+    if not ffmpeg_path:
+        raise RuntimeError('FFmpeg not found. Install via: brew install ffmpeg')
+    args = [
+        ffmpeg_path, '-y', '-hide_banner',
+        '-i', src_path,
+        '-vf',
+        'fps={},scale=trunc(iw/2)*2:trunc(ih/2)*2,'
+        'minterpolate=fps=48:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff:scd_threshold=10'.format(FPS),
+    ] + _get_fast_cache_video_codec_args() + [
+        '-pix_fmt', 'yuv420p',
+        '-r', '48',
+        '-video_track_timescale', '48000',
+    ]
+    if info.get('hasAudio'):
+        args.extend(['-c:a', 'aac', '-b:a', '192k', '-ar', str(SAMPLE_RATE), '-ac', '2'])
+    else:
+        args.append('-an')
+    args.extend(['-movflags', '+faststart', tmp_out_path])
+
+    proc = subprocess.Popen(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    stderr_tail = ''
+    carry = ''
+    dur_sec = max(0.05, float(info.get('durationSec') or 1.0))
+    while True:
+        chunk = proc.stderr.read(4096)
+        if not chunk:
+            break
+        text = chunk.decode('utf-8', errors='replace')
+        stderr_tail = (stderr_tail + text)[-4000:]
+        combined = carry + text
+        lines = re.split(r'\r\n|\r|\n', combined)
+        carry = lines.pop() if lines else ''
+        if progress_cb:
+            for line in lines:
+                t = parse_ffmpeg_time_to_seconds(line)
+                if t is not None:
+                    progress_cb(min(99, max(1, js_round((t / dur_sec) * 100.0))))
+    if carry and progress_cb:
+        t = parse_ffmpeg_time_to_seconds(carry)
+        if t is not None:
+            progress_cb(min(99, max(1, js_round((t / dur_sec) * 100.0))))
+    code = proc.wait()
+    if code != 0 or not os.path.isfile(tmp_out_path) or os.path.getsize(tmp_out_path) == 0:
+        raise RuntimeError(stderr_tail.strip() or 'FFmpeg 48fps interpolation exited with code {}'.format(code))
+
+
+def _interpolate_video_rife(src_path, tmp_out_path, info, progress_cb=None):
+    if not ffmpeg_path:
+        raise RuntimeError('FFmpeg not found. Install via: brew install ffmpeg')
+    if not (rife_path and rife_model_dir):
+        raise RuntimeError('RIFE AI interpolation is unavailable (rife-ncnn-vulkan or model directory not found)')
+
+    chunk_frames = _get_rife_chunk_frames()
+    work_dir = tempfile.mkdtemp(prefix='gcut_rife_')
+    try:
+        norm24_path = os.path.join(work_dir, 'norm24.mp4')
+        norm_args = [
+            ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'info',
+            '-i', src_path, '-an',
+            '-vf', 'fps={},scale=trunc(iw/2)*2:trunc(ih/2)*2,scdet=t=12'.format(FPS),
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-g', '1',
+            '-pix_fmt', 'yuv420p', '-video_track_timescale', '24000',
+            norm24_path,
+        ]
+        norm_res = subprocess.run(
+            norm_args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=1800,
+            check=False,
+        )
+        norm_stderr = norm_res.stderr.decode('utf-8', errors='replace')
+        if norm_res.returncode != 0 or not os.path.isfile(norm24_path):
+            raise RuntimeError(norm_stderr.strip() or 'Failed normalizing video to 24fps for RIFE')
+
+        cut_frames = _parse_scdet_cut_frames(norm_stderr)
+        norm_probe = run_ffprobe(norm24_path)
+        norm_v = next((s for s in (norm_probe.get('streams') or []) if s.get('codec_type') == 'video'), {})
+        total_24 = int(to_number(norm_v.get('nb_frames'), 0))
+        if total_24 <= 0:
+            norm_dur = to_number((norm_probe.get('format') or {}).get('duration'), info['durationSec'])
+            total_24 = max(1, js_round(norm_dur * float(FPS)))
+
+        if progress_cb:
+            progress_cb(10)
+
+        chunk_paths = []
+        codec_args = _get_fast_cache_video_codec_args()
+        chunk_idx = 0
+        a_frame = 0
+        while a_frame < total_24:
+            b_frame = min(total_24, a_frame + chunk_frames)
+            chunk_len = b_frame - a_frame
+            extract_count = chunk_len + 1 if b_frame < total_24 else chunk_len
+
+            in_dir = os.path.join(work_dir, 'in')
+            out_dir = os.path.join(work_dir, 'out')
+            shutil.rmtree(in_dir, ignore_errors=True)
+            shutil.rmtree(out_dir, ignore_errors=True)
+            os.makedirs(in_dir, exist_ok=True)
+            os.makedirs(out_dir, exist_ok=True)
+
+            ss_sec = max(0.0, (a_frame - 0.25) / float(FPS)) if a_frame > 0 else 0.0
+            ext_args = [
+                ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+                '-ss', '{:.6f}'.format(ss_sec),
+                '-i', norm24_path,
+                '-frames:v', str(extract_count),
+                os.path.join(in_dir, '%08d.png'),
+            ]
+            ext_res = subprocess.run(
+                ext_args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                timeout=300, check=False,
+            )
+            if ext_res.returncode != 0:
+                raise RuntimeError(ext_res.stderr.decode('utf-8', errors='replace').strip() or 'Failed extracting RIFE frames')
+
+            in_files = sorted(f for f in os.listdir(in_dir) if f.lower().endswith('.png'))
+            if not in_files:
+                raise RuntimeError('RIFE chunk extraction yielded 0 frames')
+
+            expected_out = chunk_len * 2
+            if len(in_files) == 1:
+                first_png = os.path.join(in_dir, in_files[0])
+                shutil.copy2(first_png, os.path.join(out_dir, '00000001.png'))
+                shutil.copy2(first_png, os.path.join(out_dir, '00000002.png'))
+            else:
+                rife_args = [
+                    rife_path,
+                    '-i', in_dir,
+                    '-o', out_dir,
+                    '-m', rife_model_dir,
+                    '-f', '%08d.png',
+                    '-j', '2:2:2',
+                ]
+                rife_res = subprocess.run(
+                    rife_args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    timeout=1800, check=False,
+                )
+                if rife_res.returncode != 0:
+                    err_txt = (
+                        rife_res.stderr.decode('utf-8', errors='replace')
+                        or rife_res.stdout.decode('utf-8', errors='replace')
+                    ).strip()
+                    raise RuntimeError(err_txt or 'rife-ncnn-vulkan failed with code {}'.format(rife_res.returncode))
+
+            # Trim lookahead tail frames so chunk has exact expected_out = 2 * chunk_len frames
+            for fname in os.listdir(out_dir):
+                m_idx = re.match(r'^(\d+)\.png$', fname, re.IGNORECASE)
+                if m_idx and int(m_idx.group(1)) > expected_out:
+                    os.unlink(os.path.join(out_dir, fname))
+
+            # Overwrite any RIFE midpoint generated across a scene cut with clean preceding frame
+            for cut_f in cut_frames:
+                if a_frame < cut_f <= b_frame:
+                    bad_idx = 2 * (cut_f - a_frame)
+                    prev_idx = bad_idx - 1
+                    if 1 <= prev_idx and bad_idx <= expected_out:
+                        prev_png = os.path.join(out_dir, '{:08d}.png'.format(prev_idx))
+                        bad_png = os.path.join(out_dir, '{:08d}.png'.format(bad_idx))
+                        if os.path.isfile(prev_png) and os.path.isfile(bad_png):
+                            shutil.copy2(prev_png, bad_png)
+
+            chunk_mp4 = os.path.join(work_dir, 'chunk_{:05d}.mp4'.format(chunk_idx))
+            enc_args = [
+                ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+                '-framerate', '48',
+                '-i', os.path.join(out_dir, '%08d.png'),
+                '-frames:v', str(expected_out),
+                '-an',
+            ] + codec_args + [
+                '-pix_fmt', 'yuv420p',
+                '-r', '48',
+                '-video_track_timescale', '48000',
+                chunk_mp4,
+            ]
+            enc_res = subprocess.run(
+                enc_args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                timeout=600, check=False,
+            )
+            if enc_res.returncode != 0 or not os.path.isfile(chunk_mp4):
+                raise RuntimeError(enc_res.stderr.decode('utf-8', errors='replace').strip() or 'Failed encoding RIFE chunk')
+
+            chunk_paths.append(chunk_mp4)
+            shutil.rmtree(in_dir, ignore_errors=True)
+            shutil.rmtree(out_dir, ignore_errors=True)
+            if progress_cb:
+                progress_cb(min(92, 10 + js_round((b_frame / float(total_24)) * 82.0)))
+
+            chunk_idx += 1
+            a_frame = b_frame
+
+        concat_txt = os.path.join(work_dir, 'chunks.txt')
+        with open(concat_txt, 'w', encoding='utf-8', newline='\n') as f:
+            for cp in chunk_paths:
+                escaped = cp.replace('\\', '/').replace("'", "'\\''")
+                f.write("file '{}'\n".format(escaped))
+
+        concat_args = [
+            ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+            '-f', 'concat', '-safe', '0', '-i', concat_txt,
+        ]
+        if info.get('hasAudio'):
+            concat_args.extend([
+                '-i', src_path,
+                '-map', '0:v:0', '-map', '1:a:0',
+                '-c:v', 'copy',
+                '-c:a', 'aac', '-b:a', '192k', '-ar', str(SAMPLE_RATE), '-ac', '2',
+            ])
+        else:
+            concat_args.extend(['-map', '0:v:0', '-c:v', 'copy', '-an'])
+        concat_args.extend(['-movflags', '+faststart', tmp_out_path])
+
+        concat_res = subprocess.run(
+            concat_args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=600, check=False,
+        )
+        if concat_res.returncode != 0 or not os.path.isfile(tmp_out_path) or os.path.getsize(tmp_out_path) == 0:
+            raise RuntimeError(concat_res.stderr.decode('utf-8', errors='replace').strip() or 'Failed muxing RIFE 48fps video')
+        if progress_cb:
+            progress_cb(99)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _run_source_48_generation(paths_obj, proj_id, source_id, engine, progress_cb=None):
+    eng = normalize_interpolation_engine(engine)
+    with project_write_lock:
+        project = read_project_json(paths_obj)
+        if not project:
+            raise RuntimeError('Project not found')
+        sources = project.get('sources') if isinstance(project.get('sources'), list) else []
+        source = next((s for s in sources if isinstance(s, dict) and s.get('id') == source_id), None)
+        if not source:
+            raise RuntimeError('Source not found in project')
+        if source.get('mediaType') != 'video':
+            raise RuntimeError('Only video sources can be interpolated to 48 fps')
+        src_path = source.get('path')
+        if not src_path or not os.path.isfile(str(src_path)):
+            raise RuntimeError('Source video file is missing on disk')
+        src_snapshot = copy.deepcopy(source)
+
+    if is_source_natively_48fps(src_snapshot):
+        return {'source': src_snapshot, 'reused': True, 'skippedNative': True}
+
+    ensure_project_dirs(paths_obj)
+    cache_filename = get_source_48_cache_filename(source_id, eng)
+    cache_path = os.path.join(paths_obj['cacheDir'], cache_filename)
+    reused = os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0
+
+    if not reused:
+        tmp_out = os.path.join(
+            paths_obj['cacheDir'],
+            '.tmp_48fps_{}_{}_{}.mp4'.format(source_id, eng, secrets.token_hex(4)),
+        )
+        try:
+            info = _probe_video_interp_info(src_path)
+            if eng == 'rife':
+                _interpolate_video_rife(src_path, tmp_out, info, progress_cb=progress_cb)
+            else:
+                _interpolate_video_ffmpeg(src_path, tmp_out, info, progress_cb=progress_cb)
+            os.replace(tmp_out, cache_path)
+        finally:
+            if os.path.exists(tmp_out):
+                try:
+                    os.unlink(tmp_out)
+                except Exception:
+                    pass
+
+    stream_url = '/api/projects/{}/stream/{}?variant=48&engine={}'.format(
+        urllib.parse.quote(proj_id), urllib.parse.quote(source_id), eng
+    )
+    meta = {
+        'engine': eng,
+        'fps': 48,
+        'cacheFile': cache_filename,
+        'streamUrl': stream_url,
+        'createdAt': iso_now(),
+    }
+
+    updated_src = None
+    with project_write_lock:
+        fresh_proj = read_project_json(paths_obj)
+        if not fresh_proj:
+            raise RuntimeError('Project deleted during interpolation')
+        fresh_sources = fresh_proj.get('sources') if isinstance(fresh_proj.get('sources'), list) else []
+        target = next((s for s in fresh_sources if isinstance(s, dict) and s.get('id') == source_id), None)
+        if target is None:
+            raise RuntimeError('Source deleted during interpolation')
+        target['interpolated48'] = meta
+        fresh_proj['updatedAt'] = iso_now()
+        write_project_json_atomic(paths_obj, fresh_proj)
+        updated_src = copy.deepcopy(target)
+
+    return {'source': updated_src, 'reused': reused, 'skippedNative': False}
+
+
+def _interp_worker_loop():
+    while True:
+        job_id = interp_queue.get()
+        try:
+            with interp_jobs_lock:
+                job = interp_jobs.get(job_id)
+                if not job or job.get('status') in ('completed', 'failed'):
+                    continue
+                job['status'] = 'running'
+                job['startedAt'] = iso_now()
+                job['percent'] = max(job.get('percent', 0), 1)
+                proj_id = job['projectId']
+                source_id = job['sourceId']
+                engine = job['engine']
+
+            paths_obj = get_project_paths(proj_id)
+            if not paths_obj:
+                raise RuntimeError('Invalid project id')
+
+            def on_progress(pct):
+                with interp_jobs_lock:
+                    j = interp_jobs.get(job_id)
+                    if j is not None:
+                        j['percent'] = max(j.get('percent', 0), min(99, int(pct)))
+
+            res = _run_source_48_generation(paths_obj, proj_id, source_id, engine, progress_cb=on_progress)
+            with interp_jobs_lock:
+                j = interp_jobs.get(job_id)
+                if j is not None:
+                    j['status'] = 'completed'
+                    j['percent'] = 100
+                    j['reused'] = bool(res.get('reused'))
+                    j['skippedNative'] = bool(res.get('skippedNative'))
+                    j['source'] = res.get('source')
+                    j['completedAt'] = iso_now()
+        except Exception as exc:
+            with interp_jobs_lock:
+                j = interp_jobs.get(job_id)
+                if j is not None:
+                    j['status'] = 'failed'
+                    j['error'] = str(exc) or '48 fps interpolation failed'
+        finally:
+            interp_queue.task_done()
+
+
+def _ensure_interp_worker_started():
+    global interp_worker_started
+    if not interp_worker_started:
+        t = threading.Thread(target=_interp_worker_loop, daemon=True)
+        t.start()
+        interp_worker_started = True
+
+
+def _enqueue_source_interpolation(paths_obj, source, engine):
+    proj_id = paths_obj['id']
+    source_id = source.get('id')
+    eng = normalize_interpolation_engine(engine)
+
+    if is_source_natively_48fps(source):
+        job_id = generate_id('interp', 6)
+        job = {
+            'id': job_id,
+            'projectId': proj_id,
+            'sourceId': source_id,
+            'engine': eng,
+            'targetFps': 48,
+            'status': 'completed',
+            'percent': 100,
+            'reused': True,
+            'skippedNative': True,
+            'source': copy.deepcopy(source),
+            'error': None,
+            'createdAt': iso_now(),
+            'startedAt': iso_now(),
+            'completedAt': iso_now(),
+        }
+        with interp_jobs_lock:
+            interp_jobs[job_id] = job
+            return copy.deepcopy(job), False
+
+    cache_path = get_source_48_cache_path(paths_obj, source_id, eng)
+    if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
+        res = _run_source_48_generation(paths_obj, proj_id, source_id, eng)
+        job_id = generate_id('interp', 6)
+        job = {
+            'id': job_id,
+            'projectId': proj_id,
+            'sourceId': source_id,
+            'engine': eng,
+            'targetFps': 48,
+            'status': 'completed',
+            'percent': 100,
+            'reused': True,
+            'skippedNative': False,
+            'source': res['source'],
+            'error': None,
+            'createdAt': iso_now(),
+            'startedAt': iso_now(),
+            'completedAt': iso_now(),
+        }
+        with interp_jobs_lock:
+            interp_jobs[job_id] = job
+            return copy.deepcopy(job), False
+
+    with interp_jobs_lock:
+        _ensure_interp_worker_started()
+        for existing in interp_jobs.values():
+            if (
+                existing.get('projectId') == proj_id
+                and existing.get('sourceId') == source_id
+                and existing.get('engine') == eng
+                and existing.get('status') in ('queued', 'running')
+            ):
+                return copy.deepcopy(existing), True
+
+        job_id = generate_id('interp', 6)
+        job = {
+            'id': job_id,
+            'projectId': proj_id,
+            'sourceId': source_id,
+            'engine': eng,
+            'targetFps': 48,
+            'status': 'queued',
+            'percent': 0,
+            'reused': False,
+            'skippedNative': False,
+            'source': None,
+            'error': None,
+            'createdAt': iso_now(),
+            'startedAt': None,
+            'completedAt': None,
+        }
+        interp_jobs[job_id] = job
+        interp_queue.put(job_id)
+        return copy.deepcopy(job), True
+
+
+# ---------------------------------------------------------------------------
 # HTTP Request Handler & Server
 # ---------------------------------------------------------------------------
 
@@ -1961,6 +2681,10 @@ RE_PROJECT_VERIFY_SOURCES = re.compile(r'^/api/projects/([^/]+)/verify-sources$'
 RE_PROJECT_RELINK = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/relink$')
 RE_PROJECT_EXTRACT_AUDIO = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/extract-audio$')
 RE_PROJECT_EXTRACT_AUDIO_JOB = re.compile(r'^/api/projects/([^/]+)/extract-audio/([^/]+)$')
+RE_PROJECT_INTERPOLATE = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/interpolate$')
+RE_PROJECT_INTERPOLATE_IN_USE = re.compile(r'^/api/projects/([^/]+)/interpolate-in-use$')
+RE_PROJECT_INTERPOLATE_LIST = re.compile(r'^/api/projects/([^/]+)/interpolate$')
+RE_PROJECT_INTERPOLATE_JOB = re.compile(r'^/api/projects/([^/]+)/interpolate/([^/]+)$')
 RE_PROJECT_MEDIA_DELETE = re.compile(r'^/api/projects/([^/]+)/media/([^/]+)$')
 RE_PROJECT_STREAM = re.compile(r'^/api/projects/([^/]+)/stream/([^/]+)$')
 RE_PROJECT_CACHE = re.compile(r'^/api/projects/([^/]+)/cache/([^/]+)$')
@@ -2119,6 +2843,11 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 'ffprobeFound': bool(ffprobe_path),
                 'ffmpegPath': ffmpeg_path,
                 'ffprobePath': ffprobe_path,
+                'rifeFound': bool(rife_path and rife_model_dir),
+                'rifeBinaryFound': bool(rife_path),
+                'rifePath': rife_path,
+                'rifeModelDir': rife_model_dir,
+                'rifeModelName': os.path.basename(rife_model_dir) if rife_model_dir else None,
                 'hwSupport': get_hw_support_snapshot(),
                 'downloadsDir': DOWNLOADS_DIR if os.path.exists(DOWNLOADS_DIR) else get_home_dir(),
                 'projectsRoot': PROJECTS_ROOT,
@@ -2163,7 +2892,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         if m:
             proj_id = urllib.parse.unquote(m.group(1))
             source_id = urllib.parse.unquote(m.group(2))
-            return self._handle_stream_source(proj_id, source_id, head_only=head_only)
+            return self._handle_stream_source(proj_id, source_id, query=query, head_only=head_only)
 
         m = RE_PROJECT_CACHE.match(req_path)
         if m:
@@ -2205,6 +2934,26 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 job = copy.deepcopy(audio_extract_jobs.get(job_id))
             if not job or job.get('projectId') != proj_id:
                 return self.send_json(404, {'error': 'Audio extraction job not found'}, head_only=head_only)
+            return self.send_json(200, {'job': job}, head_only=head_only)
+
+        m = RE_PROJECT_INTERPOLATE_LIST.match(req_path)
+        if m:
+            proj_id = urllib.parse.unquote(m.group(1))
+            with interp_jobs_lock:
+                jobs = [
+                    copy.deepcopy(j) for j in interp_jobs.values()
+                    if j.get('projectId') == proj_id
+                ]
+            return self.send_json(200, {'jobs': jobs}, head_only=head_only)
+
+        m = RE_PROJECT_INTERPOLATE_JOB.match(req_path)
+        if m:
+            proj_id = urllib.parse.unquote(m.group(1))
+            job_id = urllib.parse.unquote(m.group(2))
+            with interp_jobs_lock:
+                job = copy.deepcopy(interp_jobs.get(job_id))
+            if not job or job.get('projectId') != proj_id:
+                return self.send_json(404, {'error': 'Interpolation job not found'}, head_only=head_only)
             return self.send_json(200, {'job': job}, head_only=head_only)
 
         m = RE_PROJECT_ROOT.match(req_path)
@@ -2275,6 +3024,17 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 urllib.parse.unquote(m.group(1)),
                 urllib.parse.unquote(m.group(2)),
             )
+
+        m = RE_PROJECT_INTERPOLATE.match(req_path)
+        if m:
+            return self._handle_interpolate_source(
+                urllib.parse.unquote(m.group(1)),
+                urllib.parse.unquote(m.group(2)),
+            )
+
+        m = RE_PROJECT_INTERPOLATE_IN_USE.match(req_path)
+        if m:
+            return self._handle_interpolate_in_use(urllib.parse.unquote(m.group(1)))
 
         m = RE_PROJECT_EXPORT.match(req_path)
         if m:
@@ -2658,6 +3418,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                             'name': project.get('name') or 'Untitled Project',
                             'createdAt': project.get('createdAt'),
                             'updatedAt': project.get('updatedAt'),
+                            'targetFps': normalize_target_fps(project.get('targetFps')),
+                            'interpolationEngine': normalize_interpolation_engine(project.get('interpolationEngine')),
                             'clipCount': clip_count,
                             'sourceCount': len(sources),
                             'durationSec': round(total_frames / float(FPS), 2),
@@ -2677,10 +3439,12 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         try:
             body = self.read_json_body()
             name = str(body.get('name') or '').strip() or 'Untitled Montage'
+            target_fps = normalize_target_fps(body.get('targetFps'))
+            interp_engine = normalize_interpolation_engine(body.get('interpolationEngine'))
             project_id = generate_project_id()
             paths_obj = get_project_paths(project_id)
             ensure_project_dirs(paths_obj)
-            project = make_default_project(project_id, name)
+            project = make_default_project(project_id, name, target_fps=target_fps, interpolation_engine=interp_engine)
             write_project_json_atomic(paths_obj, project)
             return self.send_json(201, {'project': project})
         except Exception as exc:
@@ -2695,7 +3459,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             if not project:
                 return self.send_json(404, {'error': 'Project not found'}, head_only=head_only)
             normalize_project_data(project)
-            verify_project_sources(project)
+            verify_project_sources(project, paths_obj)
             return self.send_json(200, {'project': project}, head_only=head_only)
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)}, head_only=head_only)
@@ -2731,7 +3495,28 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     if isinstance(payload.get('rippleSyncAudio'), bool)
                     else existing.get('rippleSyncAudio')
                 )
-                merged['sources'] = payload['sources'] if isinstance(payload.get('sources'), list) else existing.get('sources')
+                if 'targetFps' in payload:
+                    merged['targetFps'] = normalize_target_fps(payload.get('targetFps'))
+                if 'interpolationEngine' in payload:
+                    merged['interpolationEngine'] = normalize_interpolation_engine(payload.get('interpolationEngine'))
+                existing_interp_by_id = {
+                    s.get('id'): s.get('interpolated48')
+                    for s in (existing.get('sources') or [])
+                    if isinstance(s, dict) and s.get('id') and isinstance(s.get('interpolated48'), dict)
+                }
+                if isinstance(payload.get('sources'), list):
+                    merged_sources = []
+                    for s in payload['sources']:
+                        if isinstance(s, dict):
+                            s_copy = dict(s)
+                            if not s_copy.get('interpolated48') and s_copy.get('id') in existing_interp_by_id:
+                                s_copy['interpolated48'] = existing_interp_by_id[s_copy['id']]
+                            merged_sources.append(s_copy)
+                        else:
+                            merged_sources.append(s)
+                    merged['sources'] = merged_sources
+                else:
+                    merged['sources'] = existing.get('sources')
 
                 p_tracks = payload.get('tracks')
                 if isinstance(p_tracks, dict):
@@ -2758,7 +3543,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 merged['updatedAt'] = iso_now()
 
                 updated = normalize_project_data(merged)
-                verify_project_sources(updated)
+                verify_project_sources(updated, paths_obj)
                 write_project_json_atomic(paths_obj, updated)
                 return self.send_json(200, {'project': updated})
         except Exception as exc:
@@ -2779,7 +3564,9 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             has_name = 'name' in body
             has_target = 'isMergeTarget' in body
             has_merged = 'mergedInto' in body
-            if not has_name and not has_target and not has_merged:
+            has_fps = 'targetFps' in body
+            has_engine = 'interpolationEngine' in body
+            if not has_name and not has_target and not has_merged and not has_fps and not has_engine:
                 return self.send_json(400, {'error': 'No valid fields provided to update'})
 
             new_name = None
@@ -2791,6 +3578,10 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 return self.send_json(400, {'error': 'isMergeTarget must be a boolean'})
             if has_merged and body.get('mergedInto') is not None:
                 return self.send_json(400, {'error': 'mergedInto can only be cleared with null'})
+            if has_fps and js_round(to_number(body.get('targetFps'), 0)) not in ALLOWED_TARGET_FPS:
+                return self.send_json(400, {'error': 'targetFps must be 24 or 48'})
+            if has_engine and str(body.get('interpolationEngine') or '').strip().lower() not in ALLOWED_INTERP_ENGINES:
+                return self.send_json(400, {'error': 'interpolationEngine must be ffmpeg or rife'})
 
             with project_write_lock:
                 project = read_project_json(paths_obj)
@@ -2806,8 +3597,14 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 if has_name:
                     project['name'] = new_name
                     project['updatedAt'] = iso_now()
+                if has_fps:
+                    project['targetFps'] = normalize_target_fps(body.get('targetFps'))
+                    project['updatedAt'] = iso_now()
+                if has_engine:
+                    project['interpolationEngine'] = normalize_interpolation_engine(body.get('interpolationEngine'))
+                    project['updatedAt'] = iso_now()
                 normalize_project_data(project)
-                verify_project_sources(project)
+                verify_project_sources(project, paths_obj)
                 write_project_json_atomic(paths_obj, project)
                 return self.send_json(200, {'project': project})
         except Exception as exc:
@@ -2875,7 +3672,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             cloned['sources'] = new_sources
 
             normalize_project_data(cloned)
-            verify_project_sources(cloned)
+            verify_project_sources(cloned, dest_paths)
             write_project_json_atomic(dest_paths, cloned)
             return self.send_json(201, {'project': cloned})
         except Exception as exc:
@@ -2984,6 +3781,28 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                                 )
                             else:
                                 new_src[url_key] = None
+
+                    if isinstance(new_src.get('interpolated48'), dict):
+                        meta48 = new_src['interpolated48']
+                        eng48 = normalize_interpolation_engine(meta48.get('engine'))
+                        old_cf48 = os.path.basename(str(meta48.get('cacheFile') or get_source_48_cache_filename(old_sid, eng48)))
+                        src_cf48 = os.path.join(src_paths['cacheDir'], old_cf48) if old_cf48 else ''
+                        if src_cf48 and os.path.isfile(src_cf48) and os.path.getsize(src_cf48) > 0:
+                            dst_cf48 = get_source_48_cache_filename(new_sid, eng48)
+                            shutil.copy2(src_cf48, os.path.join(dst_paths['cacheDir'], dst_cf48))
+                            new_src['interpolated48'] = {
+                                'engine': eng48,
+                                'fps': 48,
+                                'cacheFile': dst_cf48,
+                                'streamUrl': '/api/projects/{}/stream/{}?variant=48&engine={}'.format(
+                                    urllib.parse.quote(dst_paths['id']),
+                                    urllib.parse.quote(new_sid),
+                                    eng48,
+                                ),
+                                'createdAt': meta48.get('createdAt') or iso_now(),
+                            }
+                        else:
+                            new_src['interpolated48'] = None
 
                     new_src['addedAt'] = iso_now()
                     dst_proj['sources'].append(new_src)
@@ -3294,7 +4113,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             project = read_project_json(paths_obj)
             if not project:
                 return self.send_json(404, {'error': 'Project not found'})
-            verify_project_sources(project)
+            verify_project_sources(project, paths_obj)
             return self.send_json(200, {'sources': project['sources']})
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
@@ -3341,6 +4160,15 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             )
             if existing.get('addedAt'):
                 updated_source['addedAt'] = existing['addedAt']
+            if os.path.isdir(paths_obj['cacheDir']) and source_id:
+                try:
+                    for entry in os.listdir(paths_obj['cacheDir']):
+                        if entry.startswith(source_id + '_48fps_'):
+                            cf = os.path.join(paths_obj['cacheDir'], entry)
+                            if os.path.isfile(cf):
+                                os.unlink(cf)
+                except Exception:
+                    pass
             with project_write_lock:
                 fresh_project = read_project_json(paths_obj) or project
                 fresh_sources = fresh_project.get('sources') if isinstance(fresh_project.get('sources'), list) else []
@@ -3441,7 +4269,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
 
-    def _handle_stream_source(self, proj_id, source_id, head_only=False):
+    def _handle_stream_source(self, proj_id, source_id, query=None, head_only=False):
         paths_obj = get_project_paths(proj_id)
         if not paths_obj:
             return self.send_text(400, 'Invalid project id', head_only=head_only)
@@ -3457,6 +4285,19 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 return self.send_text(404, 'Media source missing on disk', head_only=head_only)
 
             file_path = source['path']
+            if isinstance(query, dict) and (query.get('variant') or [''])[0] == '48':
+                req_eng = (query.get('engine') or [''])[0].strip().lower()
+                candidates = []
+                if req_eng in ALLOWED_INTERP_ENGINES:
+                    candidates.append(get_source_48_cache_path(paths_obj, source_id, req_eng))
+                meta48 = source.get('interpolated48')
+                if isinstance(meta48, dict) and meta48.get('cacheFile'):
+                    candidates.append(os.path.join(paths_obj['cacheDir'], os.path.basename(str(meta48['cacheFile']))))
+                candidates.append(get_source_48_cache_path(paths_obj, source_id, project.get('interpolationEngine')))
+                for cand in candidates:
+                    if cand and os.path.isfile(cand) and os.path.getsize(cand) > 0:
+                        file_path = cand
+                        break
             total_size = os.path.getsize(file_path)
             _, ext = os.path.splitext(file_path)
             content_type = get_mime_type_for_ext(ext)
@@ -3579,10 +4420,13 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 'id': job_id,
                 'projectId': paths_obj['id'],
                 'status': 'running',
+                'stage': 'rife' if plan.get('rifeTasks') else 'encoding',
                 'percent': 0,
                 'filename': plan['outFilename'],
                 'outPath': plan['outPath'],
                 'encoderUsed': plan['encoderUsed'],
+                'targetFps': plan['targetFps'],
+                'interpolationEngine': plan['interpolationEngine'],
                 'totalSeconds': plan['totalVideoSeconds'],
                 'error': None,
                 'logs': [],
@@ -3745,6 +4589,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     src_copy['storageType'] = 'copied'
                     src_copy['bundlePath'] = 'sources/' + candidate
                     src_copy['path'] = 'sources/' + candidate
+                    src_copy.pop('interpolated48', None)
 
                     cache_names = set()
                     for url_key in ('thumbnailUrl', 'peaksUrl'):
@@ -3757,6 +4602,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     if src_id and os.path.isdir(paths_obj['cacheDir']):
                         try:
                             for entry in os.listdir(paths_obj['cacheDir']):
+                                if '_48fps_' in entry:
+                                    continue
                                 if entry.startswith(src_id + '.') or entry.startswith(src_id + '_'):
                                     cache_names.add(entry)
                         except Exception:
@@ -3985,7 +4832,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
                 project['sources'] = norm_sources
                 normalize_project_data(project)
-                verify_project_sources(project)
+                verify_project_sources(project, dest_paths)
                 write_project_json_atomic(dest_paths, project)
                 dest_paths = None  # Commit succeeded; preserve extracted directory
                 return self.send_json(201, {'project': project})
@@ -4120,6 +4967,156 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             )
             t.start()
             return self.send_json(202, {'job': job_copy})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_interpolate_source(self, proj_id, source_id):
+        if not ffmpeg_path:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'FFmpeg not found. Install via: brew install ffmpeg'})
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+
+        try:
+            body = self.read_json_body()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+            normalize_project_data(project)
+
+            raw_eng = body.get('engine') if 'engine' in body else project.get('interpolationEngine')
+            eng = normalize_interpolation_engine(raw_eng)
+            if 'engine' in body and str(body.get('engine') or '').strip().lower() not in ALLOWED_INTERP_ENGINES:
+                return self.send_json(400, {'error': 'interpolationEngine must be ffmpeg or rife'})
+
+            sources_list = project.get('sources') if isinstance(project.get('sources'), list) else []
+            source = next((s for s in sources_list if s.get('id') == source_id), None)
+            if not source:
+                return self.send_json(404, {'error': 'Source not found in project'})
+            if source.get('mediaType') != 'video':
+                return self.send_json(400, {'error': 'Only video sources can be interpolated to 48 fps'})
+            if not source.get('path') or not os.path.isfile(str(source['path'])):
+                return self.send_json(404, {'error': 'Source video file is missing on disk'})
+
+            cache_path = get_source_48_cache_path(paths_obj, source_id, eng)
+            has_cache = os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0
+            if eng == 'rife' and not is_source_natively_48fps(source) and not has_cache:
+                if not (rife_path and rife_model_dir):
+                    return self.send_json(400, {
+                        'error': 'RIFE AI engine selected, but rife-ncnn-vulkan or model files were not found.'
+                    })
+
+            job, queued = _enqueue_source_interpolation(paths_obj, source, eng)
+            return self.send_json(202 if queued else 200, {'job': job})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_interpolate_in_use(self, proj_id):
+        if not ffmpeg_path:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'FFmpeg not found. Install via: brew install ffmpeg'})
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+
+        try:
+            body = self.read_json_body()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+
+        try:
+            with project_write_lock:
+                project = read_project_json(paths_obj)
+                if not project:
+                    return self.send_json(404, {'error': 'Project not found'})
+                normalize_project_data(project)
+
+                raw_eng = body.get('engine') if 'engine' in body else project.get('interpolationEngine')
+                if 'engine' in body and str(body.get('engine') or '').strip().lower() not in ALLOWED_INTERP_ENGINES:
+                    return self.send_json(400, {'error': 'interpolationEngine must be ffmpeg or rife'})
+                eng = normalize_interpolation_engine(raw_eng)
+                set_target = body.get('setProjectTargetFps', True)
+
+                sources_list = project.get('sources') if isinstance(project.get('sources'), list) else []
+                source_map = {s.get('id'): s for s in sources_list if isinstance(s, dict) and s.get('id')}
+                t1 = (project.get('tracks') or {}).get('track1') or []
+
+                seen_ids = set()
+                in_use_videos = []
+                for clip in t1:
+                    if not isinstance(clip, dict):
+                        continue
+                    sid = clip.get('sourceId')
+                    if not sid or sid in seen_ids:
+                        continue
+                    src = source_map.get(sid)
+                    if src and src.get('mediaType') == 'video':
+                        seen_ids.add(sid)
+                        in_use_videos.append(src)
+
+                # Validate RIFE binary availability if any non-native, uncached source requires RIFE
+                if eng == 'rife':
+                    needs_rife = any(
+                        not is_source_natively_48fps(s)
+                        and s.get('path')
+                        and os.path.isfile(str(s['path']))
+                        and not (
+                            os.path.isfile(get_source_48_cache_path(paths_obj, s['id'], 'rife'))
+                            and os.path.getsize(get_source_48_cache_path(paths_obj, s['id'], 'rife')) > 0
+                        )
+                        for s in in_use_videos
+                    )
+                    if needs_rife and not (rife_path and rife_model_dir):
+                        return self.send_json(400, {
+                            'error': 'RIFE AI engine selected, but rife-ncnn-vulkan or model files were not found.'
+                        })
+
+                if set_target:
+                    project['targetFps'] = 48
+                project['interpolationEngine'] = eng
+                project['updatedAt'] = iso_now()
+                verify_project_sources(project, paths_obj)
+                write_project_json_atomic(paths_obj, project)
+                proj_snapshot = copy.deepcopy(project)
+
+            jobs = []
+            errors = []
+            queued_count = 0
+            reused_count = 0
+            skipped_native_count = 0
+
+            for src in in_use_videos:
+                if not src.get('path') or not os.path.isfile(str(src['path'])):
+                    errors.append('Missing source file on disk: {}'.format(src.get('name') or src.get('id')))
+                    continue
+                job, queued = _enqueue_source_interpolation(paths_obj, src, eng)
+                jobs.append(job)
+                if queued:
+                    queued_count += 1
+                elif job.get('skippedNative'):
+                    skipped_native_count += 1
+                else:
+                    reused_count += 1
+
+            return self.send_json(202 if queued_count > 0 else 200, {
+                'jobs': jobs,
+                'queuedCount': queued_count,
+                'reusedCount': reused_count,
+                'skippedNativeCount': skipped_native_count,
+                'errors': errors,
+                'project': proj_snapshot,
+            })
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
 

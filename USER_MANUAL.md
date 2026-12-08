@@ -1,6 +1,6 @@
 # gCut — macOS User Manual (Manual FFmpeg Setup Without Homebrew)
 
-**Applies to:** gCut `v1.2.5` (macOS Apple Silicon & Intel Macs)
+**Applies to:** gCut `v1.3.0` (macOS Apple Silicon & Intel Macs)
 
 This guide shows how to install and register **FFmpeg** and **FFprobe** on macOS **without Homebrew (`brew install ffmpeg`)**, launch gCut with macOS's built-in Python 3, and use every core editing feature step by step.
 
@@ -22,9 +22,10 @@ This guide shows how to install and register **FFmpeg** and **FFprobe** on macOS
    - [4. Clip Inspector, Color Grading & Junction Transitions](#4-clip-inspector-color-grading--junction-transitions)
    - [5. Preview Monitor, Stereo VU Meter & Full Screen](#5-preview-monitor-stereo-vu-meter--full-screen)
    - [6. Exporting MP4 & Export History](#6-exporting-mp4--export-history)
-   - [7. Companion Tools, Theme & Updates](#7-companion-tools-theme--updates)
-   - [8. Keyboard Shortcuts Reference](#8-keyboard-shortcuts-reference)
-   - [9. Troubleshooting & Updating FFmpeg Manually](#9-troubleshooting--updating-ffmpeg-manually)
+   - [7. 48 fps Smooth Interpolation (FFmpeg Native & Optional RIFE AI GPU)](#7-48-fps-smooth-interpolation-ffmpeg-native--optional-rife-ai-gpu)
+   - [8. Companion Tools, Theme & Updates](#8-companion-tools-theme--updates)
+   - [9. Keyboard Shortcuts Reference](#9-keyboard-shortcuts-reference)
+   - [10. Troubleshooting & Updating FFmpeg Manually](#10-troubleshooting--updating-ffmpeg-manually)
 
 ---
 
@@ -232,9 +233,10 @@ gCut uses a **24 fps** non-destructive timeline with 5 tracks:
 
 ### 6. Exporting MP4 & Export History
 
-- **One-Click `Export MP4`:** Renders immediately with **1920×1080 (1080p) • H.264 • High preset • 192 kbps AAC** (using VideoToolbox hardware acceleration when available, with software fallback).
+- **One-Click `Export MP4`:** Renders immediately with **1920×1080 (1080p) • H.264 • High preset • 192 kbps AAC** at the active project's target frame rate (**24 fps** or **48 fps**, using VideoToolbox hardware acceleration when available with software fallback).
 - **`Custom` Export:** Configure:
   - **Resolution:** `1280×720` (720p), `1920×1080` (1080p), `2560×1440` (2K QHD), or `3840×2160` (4K UHD)
+  - **Output Frame Rate & Engine:** `24 fps (Standard)` or `48 fps (Interpolated Smooth)` with either **FFmpeg Native (`minterpolate`)** or **RIFE AI GPU (`rife-ncnn-vulkan`)**
   - **Video Codec:** `H.264` or `H.265 / HEVC` (`hvc1`)
   - **Encoder Acceleration:** `Hardware Accelerated (VideoToolbox)` or `Software (libx264 / libx265)`
   - **Rate Control Mode:** `Quality Mode (CRF 14–32)`, `Target Bitrate Mode (2–80 Mbps)`, or `Quick Preset (Super / High / Medium / Low)`
@@ -243,16 +245,53 @@ gCut uses a **24 fps** non-destructive timeline with 5 tracks:
 
 ---
 
-### 7. Companion Tools, Theme & Updates
+### 7. 48 fps Smooth Interpolation (FFmpeg Native & Optional RIFE AI GPU)
+
+gCut keeps your timeline editing grid cleanly at **24 fps** (so trims, splits, A0 audio sync, and transitions stay frame-accurate) while letting you preview and export ultra-smooth **48 fps** motion:
+
+- **Two Selectable Engines:**
+  - **FFmpeg Native (`ffmpeg`):** Works immediately out of the box on every Mac using FFmpeg's AOBMC motion-compensated interpolation (`minterpolate`) with scene-change detection (`scd=fdiff`).
+  - **RIFE AI GPU (`rife` via `rife-ncnn-vulkan`):** Uses Vulkan/Metal GPU acceleration on Apple Silicon (e.g. M1–M4 Pro) with `rife-ncnn-vulkan`, chunked into memory-safe segments with `scdet` scene-cut protection so animation cuts never morph or ghost.
+- **How to Use 48 fps in gCut:**
+  1. **New Project:** In **Projects Hub**, choose `48 fps (Auto-Interpolate on Add)` and select **FFmpeg Native** or **RIFE AI (GPU)** when creating a project.
+  2. **Existing Project & Batch Convert:** Click the frame-rate pill (`24 fps` or `48 fps`) next to the project name in the top toolbar to open **Project Frame Rate & Interpolation** settings, change the FPS/engine, or click **Convert In-Use Videos to 48 fps** to batch-interpolate all video clips currently on `VID` (native `≥ 47.5 fps` clips are reused as-is).
+  3. **Auto-Interpolate on Add:** Whenever a project is set to `48 fps`, adding, inserting, or replacing a `VID` clip automatically queues background interpolation and switches live preview to the cached 48 fps stream once ready.
+  4. **Export Settings:** Both **Export MP4** and **Custom** export reuse matching cached `<sourceId>_48fps_<engine>.mp4` streams when available and interpolate uncached `VID` clips per clip cleanly (never across cuts).
+
+#### Optional: Manual RIFE (`rife-ncnn-vulkan`) Installation on macOS (No Homebrew)
+
+FFmpeg Native requires nothing extra. To unlock **RIFE AI (GPU)** on Apple Silicon Macs without Homebrew:
+
+1. Download the **macOS universal** release archive from the official [`nihui/rife-ncnn-vulkan` Releases](https://github.com/nihui/rife-ncnn-vulkan/releases) page (e.g., `rife-ncnn-vulkan-YYYYMMDD-macos.zip`).
+2. Unzip the download in `~/Downloads`. Inside the unpacked folder, you will find:
+   - the `rife-ncnn-vulkan` executable binary
+   - model folders such as `rife-v4.6` (recommended), `rife-v4`, or `rife-anime` (containing `.bin` and `.param` files).
+3. Copy the binary and your chosen model folder (e.g., `rife-v4.6`) into **either**:
+   - Inside gCut's own folder: `gCut/bin/rife-ncnn-vulkan` and `gCut/bin/rife-v4.6/` (simplest, portable), **or**
+   - System-wide: `/usr/local/bin/rife-ncnn-vulkan` and `/usr/local/share/rife-ncnn-vulkan/rife-v4.6/`.
+4. In **Terminal**, make `rife-ncnn-vulkan` executable and clear Apple Gatekeeper quarantine (adjust path if you used `/usr/local/bin`):
+
+```bash
+# Example if placed inside gCut/bin/ (run from your gCut folder):
+chmod 755 bin/rife-ncnn-vulkan
+xattr -dr com.apple.quarantine bin/rife-ncnn-vulkan bin/rife-v4.6
+./bin/rife-ncnn-vulkan -h
+```
+
+5. Restart gCut (`./start.command`). gCut automatically detects `rife-ncnn-vulkan` + `rife-v4.6` at startup and enables **RIFE AI (GPU)** in Project Settings and Export Settings.
+
+---
+
+### 8. Companion Tools, Theme & Updates
 
 - **`PNG 1080p`:** Batch-convert up to **50** 4K PNGs into exact `1920×1080` PNGs (via Finder drop saving `<name>_1080p.png` to `~/Downloads`, or **Browse Mac Disk** saving alongside each source file).
 - **`gCrop`:** Opens the embedded **gCrop — 4K Aspect Ratio Studio** inside gCut (or in a new tab).
 - **Day / Night Theme:** Click the sun/moon icon in the top-right toolbar to toggle Light/Dark mode (syncs with `gCrop`).
-- **Version Pill & `Update`:** Click the version badge (e.g., `v1.2.5`) next to **gCut** to read the changelog. gCut checks GitHub on startup and every 24 hours; if a newer version is available, the **`Update`** button blinks yellow — click it to pull the latest release and restart automatically.
+- **Version Pill & `Update`:** Click the version badge (e.g., `v1.3.0`) next to **gCut** to read the changelog. gCut checks GitHub on startup and every 24 hours; if a newer version is available, the **`Update`** button blinks yellow — click it to pull the latest release and restart automatically.
 
 ---
 
-### 8. Keyboard Shortcuts Reference
+### 9. Keyboard Shortcuts Reference
 
 | Shortcut | Action |
 |---|---|
@@ -269,7 +308,7 @@ gCut uses a **24 fps** non-destructive timeline with 5 tracks:
 
 ---
 
-### 9. Troubleshooting & Updating FFmpeg Manually
+### 10. Troubleshooting & Updating FFmpeg Manually
 
 - **Red banner: `"FFmpeg / FFprobe not found"`**
   - Run `ls -l /usr/local/bin/ffmpeg /usr/local/bin/ffprobe` in Terminal.

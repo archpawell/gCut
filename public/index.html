@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261208a" />
+  <link rel="stylesheet" href="/styles.css?v=20261208b" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -28,10 +28,14 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.2.5</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.3.0</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
+        <button id="projectFpsBtn" type="button" class="btn btn-outlined btn-sm project-fps-btn" title="Project Frame Rate &amp; Interpolation Settings">
+          <span class="material-symbols-rounded">speed</span>
+          <span id="projectFpsBadgeText">24 fps</span>
+        </button>
         <button id="projectsBtn" class="btn btn-tonal btn-sm" title="Switch or manage projects">
           <span class="material-symbols-rounded">folder_open</span>
           <span>Projects</span>
@@ -40,6 +44,10 @@
       <div id="saveStatusBadge" class="save-badge saved" title="Auto-saves 2s after edits">
         <span class="material-symbols-rounded save-icon">cloud_done</span>
         <span id="saveStatusText">Saved</span>
+      </div>
+      <div id="interpStatusBadge" class="interp-badge hidden" title="48 fps background interpolation progress">
+        <span class="material-symbols-rounded interp-spin">autorenew</span>
+        <span id="interpStatusText">Interpolating 48 fps...</span>
       </div>
     </div>
 
@@ -525,18 +533,37 @@
         </button>
       </div>
       <div class="modal-body">
-        <form id="createProjectForm" class="create-project-row">
-          <input
-            id="newProjectNameInput"
-            type="text"
-            placeholder="New project name (e.g., Tokyo Cyber Montage)..."
-            class="input-text"
-            required
-          />
-          <button type="submit" class="btn btn-primary">
-            <span class="material-symbols-rounded">add_circle</span>
-            <span>Create Project</span>
-          </button>
+        <form id="createProjectForm" class="create-project-form">
+          <div class="create-project-row">
+            <input
+              id="newProjectNameInput"
+              type="text"
+              placeholder="New project name (e.g., Tokyo Cyber Montage)..."
+              class="input-text"
+              required
+            />
+            <button type="submit" class="btn btn-primary">
+              <span class="material-symbols-rounded">add_circle</span>
+              <span>Create Project</span>
+            </button>
+          </div>
+          <div class="create-project-options-row">
+            <label class="field-group-inline">
+              <span>Project FPS:</span>
+              <select id="newProjectFpsSelect" class="select-sm">
+                <option value="24" selected>24 fps (Standard)</option>
+                <option value="48">48 fps (Auto-Interpolate on Add)</option>
+              </select>
+            </label>
+            <label class="field-group-inline">
+              <span>Engine:</span>
+              <select id="newProjectInterpEngineSelect" class="select-sm" disabled>
+                <option value="ffmpeg" selected>FFmpeg Native</option>
+                <option value="rife">RIFE AI (GPU)</option>
+              </select>
+            </label>
+            <span id="newProjectRifeHint" class="create-project-rife-hint"></span>
+          </div>
         </form>
         <div class="projects-zip-bar">
           <button id="importProjectZipBtn" type="button" class="btn btn-tonal btn-sm" title="Import a shared gCut project archive (.zip)">
@@ -651,6 +678,26 @@
                 <option value="software">Software (libx264 / libx265)</option>
               </select>
             </label>
+          </div>
+          <div class="field-row">
+            <label class="field-group">
+              <span>Output Frame Rate</span>
+              <select id="exportFpsSelect" class="input-select">
+                <option value="24" selected>24 fps (Standard)</option>
+                <option value="48">48 fps (Interpolated Smooth)</option>
+              </select>
+            </label>
+            <label class="field-group">
+              <span>48 fps Interpolation Engine</span>
+              <select id="exportInterpEngineSelect" class="input-select">
+                <option value="ffmpeg" selected>FFmpeg Native (CPU minterpolate)</option>
+                <option value="rife">RIFE AI (GPU rife-ncnn-vulkan)</option>
+              </select>
+            </label>
+          </div>
+          <div id="exportInterpNote" class="interp-chip hidden">
+            <span class="material-symbols-rounded">speed</span>
+            <span id="exportInterpNoteText">48 fps reuses cached clips when engines match; uncached clips interpolate cleanly per clip.</span>
           </div>
           <label class="field-group">
             <span>Rate Control Mode</span>
@@ -1067,7 +1114,7 @@
         <div class="modal-title-row">
           <span class="material-symbols-rounded" style="color:var(--accent-blue)">history_edu</span>
           <h3 id="changelogModalTitle">gCut Changelog</h3>
-          <span id="changelogCurrentPill" class="version-pill">v1.2.5</span>
+          <span id="changelogCurrentPill" class="version-pill">v1.3.0</span>
         </div>
         <button id="closeChangelogModalBtn" type="button" class="icon-btn icon-btn-sm" title="Close">
           <span class="material-symbols-rounded">close</span>
@@ -1090,6 +1137,57 @@
       <div class="modal-footer">
         <span></span>
         <button id="changelogFooterCloseBtn" type="button" class="btn btn-primary">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 11: Project 48 fps & Interpolation Settings -->
+  <div id="projectSettingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="projectSettingsTitle">
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <div class="modal-title-row">
+          <span class="material-symbols-rounded" style="color:var(--accent-blue)">speed</span>
+          <h3 id="projectSettingsTitle">Project Frame Rate &amp; Interpolation</h3>
+        </div>
+        <button id="closeProjectSettingsModalBtn" type="button" class="icon-btn icon-btn-sm" title="Close">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="field-row">
+          <label class="field-group">
+            <span>Project Target Frame Rate</span>
+            <select id="projectSettingsFpsSelect" class="input-select">
+              <option value="24">24 fps (Standard — No Auto-Interpolation)</option>
+              <option value="48">48 fps (Auto-Interpolate on Clip Add)</option>
+            </select>
+          </label>
+          <label class="field-group">
+            <span>Interpolation Engine</span>
+            <select id="projectSettingsEngineSelect" class="input-select">
+              <option value="ffmpeg">FFmpeg Native (CPU minterpolate)</option>
+              <option value="rife">RIFE AI (GPU rife-ncnn-vulkan)</option>
+            </select>
+          </label>
+        </div>
+        <div id="projectSettingsRifeStatus" class="interp-chip">
+          <span class="material-symbols-rounded">memory</span>
+          <span id="projectSettingsRifeText">Checking RIFE AI availability...</span>
+        </div>
+        <div id="projectSettingsConvertBox" class="project-settings-convert-box">
+          <div class="project-settings-convert-info">
+            <strong>Batch Convert In-Use Timeline Videos to 48 fps</strong>
+            <span id="projectSettingsInUseSummary">0 in-use video clips on Video Track (VID).</span>
+          </div>
+          <button id="convertProject48Btn" type="button" class="btn btn-tonal">
+            <span class="material-symbols-rounded">auto_fix_high</span>
+            <span>Convert In-Use Videos to 48 fps</span>
+          </button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="projectSettingsCancelBtn" type="button" class="btn btn-outlined">Cancel</button>
+        <button id="projectSettingsSaveBtn" type="button" class="btn btn-primary">Save Settings</button>
       </div>
     </div>
   </div>
@@ -1118,6 +1216,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261208a"></script>
+  <script src="/app.js?v=20261208b"></script>
 </body>
 </html>

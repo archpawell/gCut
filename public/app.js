@@ -34,14 +34,17 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.2.5',
+      version: '1.3.0',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
+      rifeFound: false,
+      rifeBinaryFound: false,
+      rifeModelName: null,
       hwSupport: { h264_videotoolbox: false, hevc_videotoolbox: false },
       downloadsDir: '',
     },
-    appVersion: '1.2.5',
+    appVersion: '1.3.0',
     changelog: [],
     updateInfo: null,
     updateCheckTimer: null,
@@ -84,8 +87,8 @@
     // Dual video playback state
     activeVideoSlot: 'A',
     slotState: {
-      A: { clipId: null, sourceId: null, preseekedSec: null, pendingSeekSec: null, transformStr: '', filterStr: '', svgValuesStr: '' },
-      B: { clipId: null, sourceId: null, preseekedSec: null, pendingSeekSec: null, transformStr: '', filterStr: '', svgValuesStr: '' },
+      A: { clipId: null, sourceId: null, streamUrl: null, preseekedSec: null, pendingSeekSec: null, transformStr: '', filterStr: '', svgValuesStr: '' },
+      B: { clipId: null, sourceId: null, streamUrl: null, preseekedSec: null, pendingSeekSec: null, transformStr: '', filterStr: '', svgValuesStr: '' },
     },
     playStartAudioTime: 0,
     playStartTimelineSec: 0,
@@ -121,6 +124,7 @@
     exportHistoryItems: [],
     activeAudioExtractions: new Map(),
     audioExtractionPromises: new Map(),
+    activeInterpolations: new Map(), // sourceId -> { jobId, status, percent, engine }
     a0MenuOpen: false,
     videoContextClipId: null,
     pngResults: [],
@@ -137,9 +141,13 @@
     ffmpegBanner: document.getElementById('ffmpegBanner'),
     ffmpegBannerText: document.getElementById('ffmpegBannerText'),
     activeProjectName: document.getElementById('activeProjectName'),
+    projectFpsBtn: document.getElementById('projectFpsBtn'),
+    projectFpsBadgeText: document.getElementById('projectFpsBadgeText'),
     projectsBtn: document.getElementById('projectsBtn'),
     saveStatusBadge: document.getElementById('saveStatusBadge'),
     saveStatusText: document.getElementById('saveStatusText'),
+    interpStatusBadge: document.getElementById('interpStatusBadge'),
+    interpStatusText: document.getElementById('interpStatusText'),
     undoBtn: document.getElementById('undoBtn'),
     redoBtn: document.getElementById('redoBtn'),
     snapToggleBtn: document.getElementById('snapToggleBtn'),
@@ -251,6 +259,9 @@
     closeProjectsModalBtn: document.getElementById('closeProjectsModalBtn'),
     createProjectForm: document.getElementById('createProjectForm'),
     newProjectNameInput: document.getElementById('newProjectNameInput'),
+    newProjectFpsSelect: document.getElementById('newProjectFpsSelect'),
+    newProjectInterpEngineSelect: document.getElementById('newProjectInterpEngineSelect'),
+    newProjectRifeHint: document.getElementById('newProjectRifeHint'),
     importProjectZipBtn: document.getElementById('importProjectZipBtn'),
     importProjectZipInput: document.getElementById('importProjectZipInput'),
     projectZipStatus: document.getElementById('projectZipStatus'),
@@ -279,6 +290,10 @@
     exportAudioBitrateSelect: document.getElementById('exportAudioBitrateSelect'),
     exportCodecSelect: document.getElementById('exportCodecSelect'),
     exportEncoderModeSelect: document.getElementById('exportEncoderModeSelect'),
+    exportFpsSelect: document.getElementById('exportFpsSelect'),
+    exportInterpEngineSelect: document.getElementById('exportInterpEngineSelect'),
+    exportInterpNote: document.getElementById('exportInterpNote'),
+    exportInterpNoteText: document.getElementById('exportInterpNoteText'),
     exportRateControlSelect: document.getElementById('exportRateControlSelect'),
     exportCrfRow: document.getElementById('exportCrfRow'),
     exportCrfSlider: document.getElementById('exportCrfSlider'),
@@ -406,6 +421,18 @@
     changelogUpdateNoticeText: document.getElementById('changelogUpdateNoticeText'),
     changelogUpdateNowBtn: document.getElementById('changelogUpdateNowBtn'),
     changelogList: document.getElementById('changelogList'),
+
+    projectSettingsModal: document.getElementById('projectSettingsModal'),
+    closeProjectSettingsModalBtn: document.getElementById('closeProjectSettingsModalBtn'),
+    projectSettingsFpsSelect: document.getElementById('projectSettingsFpsSelect'),
+    projectSettingsEngineSelect: document.getElementById('projectSettingsEngineSelect'),
+    projectSettingsRifeStatus: document.getElementById('projectSettingsRifeStatus'),
+    projectSettingsRifeText: document.getElementById('projectSettingsRifeText'),
+    projectSettingsConvertBox: document.getElementById('projectSettingsConvertBox'),
+    projectSettingsInUseSummary: document.getElementById('projectSettingsInUseSummary'),
+    convertProject48Btn: document.getElementById('convertProject48Btn'),
+    projectSettingsCancelBtn: document.getElementById('projectSettingsCancelBtn'),
+    projectSettingsSaveBtn: document.getElementById('projectSettingsSaveBtn'),
   };
 
   // -------------------------------------------------------------------------
@@ -557,6 +584,8 @@
           }
         : null;
     project.isMergeTarget = project.mergedInto ? false : Boolean(project.isMergeTarget);
+    project.targetFps = Math.round(Number(project.targetFps)) === 48 ? 48 : 24;
+    project.interpolationEngine = String(project.interpolationEngine || '').trim().toLowerCase() === 'rife' ? 'rife' : 'ffmpeg';
     project.transitions = Array.isArray(project.transitions)
       ? project.transitions
           .filter(
@@ -1257,6 +1286,8 @@
         name: state.project.name,
         snapEnabled: state.project.snapEnabled,
         rippleSyncAudio: state.project.rippleSyncAudio,
+        targetFps: state.project.targetFps === 48 ? 48 : 24,
+        interpolationEngine: state.project.interpolationEngine === 'rife' ? 'rife' : 'ffmpeg',
         sources: state.project.sources,
         tracks: state.project.tracks,
         trackMuted: state.project.trackMuted || { track0: false, track2: false, track3: false, track4: false },
@@ -1283,6 +1314,8 @@
             name: state.project.name,
             snapEnabled: state.project.snapEnabled,
             rippleSyncAudio: state.project.rippleSyncAudio,
+            targetFps: state.project.targetFps === 48 ? 48 : 24,
+            interpolationEngine: state.project.interpolationEngine === 'rife' ? 'rife' : 'ffmpeg',
             sources: state.project.sources,
             tracks: state.project.tracks,
             trackMuted: state.project.trackMuted || { track0: false, track2: false, track3: false, track4: false },
@@ -1295,6 +1328,373 @@
         showToast(`Auto-save failed: ${err.message}`, 'error');
       }
     }, 2000);
+  }
+
+  // -------------------------------------------------------------------------
+  // 48 fps Video Interpolation (Project Settings, Background Jobs & Batch Convert)
+  // -------------------------------------------------------------------------
+  function getProjectTargetFps() {
+    return state.project?.targetFps === 48 ? 48 : 24;
+  }
+
+  function getProjectInterpEngine() {
+    return state.project?.interpolationEngine === 'rife' ? 'rife' : 'ffmpeg';
+  }
+
+  function isSourceNatively48(src) {
+    return Boolean(src && Number(src.sourceFps) >= 47.5);
+  }
+
+  function isSourceReady48(src, engine = getProjectInterpEngine()) {
+    if (!src || src.mediaType !== 'video') return false;
+    if (isSourceNatively48(src)) return true;
+    const eng = engine === 'rife' ? 'rife' : 'ffmpeg';
+    return Boolean(src.interpolated48 && src.interpolated48.engine === eng && src.interpolated48.cacheFile);
+  }
+
+  function syncProjectFpsUI() {
+    const fps = getProjectTargetFps();
+    const eng = getProjectInterpEngine();
+    const engLabel = eng === 'rife' ? 'RIFE AI' : 'FFmpeg';
+    if (el.projectFpsBtn && el.projectFpsBadgeText) {
+      el.projectFpsBadgeText.textContent = fps === 48 ? `48 fps • ${eng === 'rife' ? 'RIFE' : 'FFmpeg'}` : '24 fps';
+      el.projectFpsBtn.classList.toggle('is-48fps', fps === 48);
+      el.projectFpsBtn.title = fps === 48
+        ? `Project set to 48 fps (${engLabel}) — Click to configure or batch-convert clips`
+        : 'Project set to 24 fps (Standard) — Click to configure 48 fps interpolation';
+    }
+    if (el.exportModalBtn) {
+      el.exportModalBtn.title = fps === 48
+        ? `One-click Export (1080p • 48 fps ${engLabel} • H.264 • 192k AAC)`
+        : 'One-click Export (1080p • 24 fps • H.264 • High Quality • 192k AAC)';
+    }
+    if (el.interpStatusBadge && el.interpStatusText) {
+      const jobs = Array.from(state.activeInterpolations.values()).filter(
+        (j) => j && (j.status === 'queued' || j.status === 'running')
+      );
+      if (jobs.length === 0) {
+        el.interpStatusBadge.classList.add('hidden');
+      } else {
+        const running = jobs.find((j) => j.status === 'running') || jobs[0];
+        const pct = Math.max(0, Math.min(99, Math.round(Number(running.percent) || 0)));
+        el.interpStatusText.textContent =
+          jobs.length > 1
+            ? `48 fps (${running.engine === 'rife' ? 'RIFE' : 'FFmpeg'} ${pct}% • ${jobs.length} left)`
+            : `48 fps (${running.engine === 'rife' ? 'RIFE' : 'FFmpeg'} ${pct}%)`;
+        el.interpStatusBadge.classList.remove('hidden');
+      }
+    }
+  }
+
+  function syncCreateProjectOptionsUI() {
+    if (!el.newProjectFpsSelect || !el.newProjectInterpEngineSelect) return;
+    const is48 = el.newProjectFpsSelect.value === '48';
+    el.newProjectInterpEngineSelect.disabled = !is48;
+    if (el.newProjectRifeHint) {
+      if (!is48) {
+        el.newProjectRifeHint.textContent = '';
+        el.newProjectRifeHint.classList.remove('warn');
+      } else if (el.newProjectInterpEngineSelect.value === 'rife' && !state.systemStatus.rifeFound) {
+        el.newProjectRifeHint.textContent = 'RIFE AI not found on this Mac — see USER_MANUAL.md to install or choose FFmpeg Native.';
+        el.newProjectRifeHint.classList.add('warn');
+      } else if (state.systemStatus.rifeFound) {
+        el.newProjectRifeHint.textContent = `RIFE ready (${state.systemStatus.rifeModelName || 'rife-ncnn-vulkan'})`;
+        el.newProjectRifeHint.classList.remove('warn');
+      } else {
+        el.newProjectRifeHint.textContent = 'Clips added to timeline auto-interpolate to 48 fps in background.';
+        el.newProjectRifeHint.classList.remove('warn');
+      }
+    }
+  }
+
+  const activeInterpPollers = new Map();
+
+  function applyCompletedInterpSource(projectId, updatedSrc) {
+    if (!state.project || state.project.id !== projectId || !updatedSrc) return;
+    const list = state.project.sources || [];
+    const idx = list.findIndex((s) => s.id === updatedSrc.id);
+    if (idx !== -1) {
+      list[idx] = { ...list[idx], ...updatedSrc };
+    }
+    renderSourcesList();
+    renderAllTimelineClips();
+    if (!state.isPlaying) {
+      syncPreviewAtCurrentFrame();
+    }
+  }
+
+  function trackAndPollInterpJob(projectId, initialJob, { quiet = false } = {}) {
+    if (!initialJob || !initialJob.id || !initialJob.sourceId) return;
+    const jobKey = `${projectId}::${initialJob.sourceId}`;
+
+    if (initialJob.status === 'completed') {
+      state.activeInterpolations.delete(initialJob.sourceId);
+      if (initialJob.source) applyCompletedInterpSource(projectId, initialJob.source);
+      syncProjectFpsUI();
+      return;
+    }
+
+    state.activeInterpolations.set(initialJob.sourceId, {
+      jobId: initialJob.id,
+      status: initialJob.status || 'queued',
+      percent: initialJob.percent || 0,
+      engine: initialJob.engine || 'ffmpeg',
+    });
+    syncProjectFpsUI();
+    renderSourcesList();
+    renderAllTimelineClips();
+
+    if (activeInterpPollers.has(jobKey)) return;
+    const pollerPromise = (async () => {
+      try {
+        const deadline = Date.now() + 30 * 60 * 1000;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 850));
+          if (!state.project || state.project.id !== projectId) return;
+          const res = await apiJson(`/api/projects/${projectId}/interpolate/${initialJob.id}`);
+          const j = res?.job;
+          if (!j) return;
+
+          if (j.status === 'completed') {
+            state.activeInterpolations.delete(j.sourceId);
+            if (j.source) applyCompletedInterpSource(projectId, j.source);
+            syncProjectFpsUI();
+            if (!quiet && !j.skippedNative) {
+              const name = j.source?.name || 'clip';
+              showToast(`48 fps ready (${j.engine === 'rife' ? 'RIFE AI' : 'FFmpeg'}): "${name}"`, 'success');
+            }
+            return;
+          }
+          if (j.status === 'failed') {
+            state.activeInterpolations.delete(j.sourceId);
+            syncProjectFpsUI();
+            renderSourcesList();
+            renderAllTimelineClips();
+            showToast(`48 fps interpolation failed: ${j.error || 'Unknown error'}`, 'error');
+            return;
+          }
+          state.activeInterpolations.set(j.sourceId, {
+            jobId: j.id,
+            status: j.status,
+            percent: j.percent || 0,
+            engine: j.engine || 'ffmpeg',
+          });
+          syncProjectFpsUI();
+          renderSourcesList();
+        }
+      } catch (err) {
+        state.activeInterpolations.delete(initialJob.sourceId);
+        syncProjectFpsUI();
+        renderSourcesList();
+        renderAllTimelineClips();
+      } finally {
+        activeInterpPollers.delete(jobKey);
+      }
+    })();
+    activeInterpPollers.set(jobKey, pollerPromise);
+  }
+
+  async function ensureSourceInterpolated48(sourceId, engineOverride = null, { quiet = false } = {}) {
+    if (!state.project || !sourceId) return null;
+    const projectId = state.project.id;
+    const src = getSourceById(sourceId);
+    if (!src || src.missing || src.mediaType !== 'video') return null;
+    const eng = engineOverride || getProjectInterpEngine();
+    if (isSourceReady48(src, eng)) return null;
+    if (eng === 'rife' && !state.systemStatus.rifeFound) {
+      if (!quiet) {
+        showToast('RIFE AI engine selected, but rife-ncnn-vulkan is not installed on this Mac.', 'warn');
+      }
+      return null;
+    }
+
+    const active = state.activeInterpolations.get(sourceId);
+    if (active && active.engine === eng && (active.status === 'queued' || active.status === 'running')) {
+      return null;
+    }
+
+    try {
+      const data = await apiJson(`/api/projects/${projectId}/sources/${sourceId}/interpolate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ engine: eng }),
+      });
+      if (data?.job) {
+        if (!quiet && (data.job.status === 'queued' || data.job.status === 'running')) {
+          showToast(`Interpolating "${src.name}" to 48 fps (${eng === 'rife' ? 'RIFE AI' : 'FFmpeg'})...`, 'info');
+        }
+        trackAndPollInterpJob(projectId, data.job, { quiet });
+        return data.job;
+      }
+    } catch (err) {
+      if (!quiet) showToast(err.message, 'error');
+    }
+    return null;
+  }
+
+  async function resumeProjectInterpolations() {
+    if (!state.project) return;
+    const projectId = state.project.id;
+    state.activeInterpolations.clear();
+    try {
+      const data = await apiJson(`/api/projects/${projectId}/interpolate`);
+      for (const job of data.jobs || []) {
+        if (job && (job.status === 'queued' || job.status === 'running')) {
+          trackAndPollInterpJob(projectId, job, { quiet: true });
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+    syncProjectFpsUI();
+  }
+
+  function getUniqueInUseTrack1VideoSources() {
+    if (!state.project) return [];
+    const seen = new Set();
+    const list = [];
+    for (const clip of state.project.tracks?.track1 || []) {
+      if (!clip || !clip.sourceId || seen.has(clip.sourceId)) continue;
+      const src = getSourceById(clip.sourceId);
+      if (src && src.mediaType === 'video') {
+        seen.add(clip.sourceId);
+        list.push(src);
+      }
+    }
+    return list;
+  }
+
+  function syncProjectSettingsModalUI() {
+    if (!el.projectSettingsModal || !state.project) return;
+    const engine = el.projectSettingsEngineSelect?.value === 'rife' ? 'rife' : 'ffmpeg';
+    const fps = el.projectSettingsFpsSelect?.value === '48' ? 48 : 24;
+    if (el.projectSettingsRifeStatus && el.projectSettingsRifeText) {
+      if (engine === 'rife' && !state.systemStatus.rifeFound) {
+        el.projectSettingsRifeStatus.classList.add('warn');
+        el.projectSettingsRifeText.textContent =
+          'rife-ncnn-vulkan or model files not found. See USER_MANUAL.md for manual installation, or choose FFmpeg Native.';
+      } else if (state.systemStatus.rifeFound) {
+        el.projectSettingsRifeStatus.classList.remove('warn');
+        el.projectSettingsRifeText.textContent =
+          `RIFE AI available (${state.systemStatus.rifeModelName || 'rife-ncnn-vulkan'}) • Uses scdet cut protection.`;
+      } else {
+        el.projectSettingsRifeStatus.classList.remove('warn');
+        el.projectSettingsRifeText.textContent =
+          fps === 48
+            ? 'FFmpeg Native (minterpolate AOBMC w/ scene-cut guard). Clips auto-interpolate on add.'
+            : '24 fps Standard mode — Switch to 48 fps to auto-interpolate new clips and timeline videos.';
+      }
+    }
+
+    const inUse = getUniqueInUseTrack1VideoSources();
+    const readyCount = inUse.filter((s) => isSourceReady48(s, engine)).length;
+    const needCount = Math.max(0, inUse.length - readyCount);
+    if (el.projectSettingsInUseSummary) {
+      el.projectSettingsInUseSummary.textContent =
+        inUse.length === 0
+          ? 'No video clips currently on Video Track (VID).'
+          : `${inUse.length} in-use video source(s) • ${readyCount} already ready at 48 fps (${engine === 'rife' ? 'RIFE' : 'FFmpeg'}), ${needCount} need conversion.`;
+    }
+    if (el.convertProject48Btn) {
+      el.convertProject48Btn.disabled = inUse.length === 0 || (engine === 'rife' && !state.systemStatus.rifeFound && needCount > 0);
+    }
+  }
+
+  function openProjectSettingsModal() {
+    if (!state.project || !el.projectSettingsModal) return;
+    if (el.projectSettingsFpsSelect) {
+      el.projectSettingsFpsSelect.value = String(getProjectTargetFps());
+    }
+    if (el.projectSettingsEngineSelect) {
+      el.projectSettingsEngineSelect.value = getProjectInterpEngine();
+    }
+    syncProjectSettingsModalUI();
+    el.projectSettingsModal.classList.remove('hidden');
+  }
+
+  function closeProjectSettingsModal() {
+    el.projectSettingsModal?.classList.add('hidden');
+  }
+
+  async function saveProjectSettings() {
+    if (!state.project) return;
+    const nextFps = el.projectSettingsFpsSelect?.value === '48' ? 48 : 24;
+    const nextEngine = el.projectSettingsEngineSelect?.value === 'rife' ? 'rife' : 'ffmpeg';
+    if (el.projectSettingsSaveBtn) el.projectSettingsSaveBtn.disabled = true;
+    try {
+      const { project } = await apiJson(`/api/projects/${state.project.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetFps: nextFps, interpolationEngine: nextEngine }),
+      });
+      state.project.targetFps = project.targetFps === 48 ? 48 : 24;
+      state.project.interpolationEngine = project.interpolationEngine === 'rife' ? 'rife' : 'ffmpeg';
+      const curPrefs = loadCustomExportPrefs(state.project.id);
+      saveCustomExportPrefs(state.project.id, {
+        ...curPrefs,
+        targetFps: state.project.targetFps,
+        interpolationEngine: state.project.interpolationEngine,
+      });
+      syncProjectFpsUI();
+      renderSourcesList();
+      renderAllTimelineClips();
+      if (!state.isPlaying) syncPreviewAtCurrentFrame();
+      closeProjectSettingsModal();
+      showToast(
+        state.project.targetFps === 48
+          ? `Project set to 48 fps (${state.project.interpolationEngine === 'rife' ? 'RIFE AI' : 'FFmpeg Native'})`
+          : 'Project set to 24 fps (Standard)',
+        'success'
+      );
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      if (el.projectSettingsSaveBtn) el.projectSettingsSaveBtn.disabled = false;
+    }
+  }
+
+  async function convertProjectInUseTo48Fps() {
+    if (!state.project) return;
+    const projectId = state.project.id;
+    const engine = el.projectSettingsEngineSelect?.value === 'rife' ? 'rife' : 'ffmpeg';
+    if (el.convertProject48Btn) el.convertProject48Btn.disabled = true;
+    try {
+      await flushProjectSaveNow();
+      const data = await apiJson(`/api/projects/${projectId}/interpolate-in-use`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ engine, setProjectTargetFps: true }),
+      });
+      if (data.project) {
+        state.project.targetFps = data.project.targetFps === 48 ? 48 : 24;
+        state.project.interpolationEngine = data.project.interpolationEngine === 'rife' ? 'rife' : 'ffmpeg';
+        if (Array.isArray(data.project.sources)) state.project.sources = data.project.sources;
+        const curPrefs = loadCustomExportPrefs(state.project.id);
+        saveCustomExportPrefs(state.project.id, {
+          ...curPrefs,
+          targetFps: state.project.targetFps,
+          interpolationEngine: state.project.interpolationEngine,
+        });
+      }
+      for (const job of data.jobs || []) {
+        trackAndPollInterpJob(projectId, job, { quiet: false });
+      }
+      syncProjectFpsUI();
+      renderSourcesList();
+      renderAllTimelineClips();
+      if (!state.isPlaying) syncPreviewAtCurrentFrame();
+      closeProjectSettingsModal();
+      const msg =
+        data.queuedCount > 0
+          ? `Queued ${data.queuedCount} in-use video(s) for 48 fps (${engine === 'rife' ? 'RIFE AI' : 'FFmpeg'})...`
+          : `All in-use videos are already ready at 48 fps!`;
+      showToast(msg, data.queuedCount > 0 ? 'info' : 'success');
+      if (data.errors?.length) showToast(data.errors.join(' | '), 'warn');
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      syncProjectSettingsModalUI();
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1320,6 +1720,7 @@
 
     repackTrack1();
     el.activeProjectName.textContent = project.name;
+    syncProjectFpsUI();
     syncToolbarToggles();
     syncTrackMuteUI();
     updateUndoRedoButtons();
@@ -1331,6 +1732,7 @@
     renderTimelineAndInspector();
     syncAudioPool();
     syncPreviewAtCurrentFrame();
+    resumeProjectInterpolations();
   }
 
   async function refreshProjectsModalList() {
@@ -1364,10 +1766,13 @@
       };
       header.appendChild(nameBtn);
 
-      // Line 2: Modified, length, number of clips
+      // Line 2: Modified, length, number of clips, target FPS
+      const fpsBadge = proj.targetFps === 48
+        ? `48 fps (${proj.interpolationEngine === 'rife' ? 'RIFE' : 'FFmpeg'})`
+        : '24 fps';
       const metaLine = document.createElement('div');
       metaLine.className = 'project-row-meta';
-      metaLine.textContent = `Modified: ${modDate} • ${formatDurationShort(proj.durationSec)} • ${proj.clipCount} ${clipLabel}`;
+      metaLine.textContent = `Modified: ${modDate} • ${formatDurationShort(proj.durationSec)} • ${proj.clipCount} ${clipLabel} • ${fpsBadge}`;
 
       // Line 3: All buttons
       const actions = document.createElement('div');
@@ -1971,6 +2376,30 @@
           exBadge.className = 'meta-badge source-badge-extracting';
           exBadge.textContent = 'Extracting .m4a...';
           badges.appendChild(exBadge);
+        }
+      }
+
+      if (src.mediaType === 'video') {
+        const activeInterp = state.activeInterpolations.get(src.id);
+        if (activeInterp && (activeInterp.status === 'queued' || activeInterp.status === 'running')) {
+          const busyBadge = document.createElement('span');
+          busyBadge.className = 'meta-badge fps48-busy';
+          const pct = Math.max(0, Math.min(99, Math.round(Number(activeInterp.percent) || 0)));
+          busyBadge.textContent = `48p ${pct}%`;
+          busyBadge.title = `Interpolating to 48 fps (${activeInterp.engine === 'rife' ? 'RIFE AI' : 'FFmpeg Native'})`;
+          badges.appendChild(busyBadge);
+        } else if (isSourceNatively48(src)) {
+          const natBadge = document.createElement('span');
+          natBadge.className = 'meta-badge fps48-ready';
+          natBadge.textContent = '48p+';
+          natBadge.title = `Native ${src.sourceFps} fps source`;
+          badges.appendChild(natBadge);
+        } else if (src.interpolated48 && src.interpolated48.cacheFile) {
+          const rBadge = document.createElement('span');
+          rBadge.className = 'meta-badge fps48-ready';
+          rBadge.textContent = src.interpolated48.engine === 'rife' ? '48p RIFE' : '48p FFmpeg';
+          rBadge.title = `Cached 48 fps stream (${src.interpolated48.engine === 'rife' ? 'RIFE AI' : 'FFmpeg Native'})`;
+          badges.appendChild(rBadge);
         }
       }
 
@@ -2820,6 +3249,9 @@
     if (trackKey === 'track1' && src.hasAudio) {
       ensureAndLinkA0ForVideoClip(newClip);
     }
+    if (trackKey === 'track1' && getProjectTargetFps() === 48) {
+      ensureSourceInterpolated48(src.id);
+    }
   }
 
   function findTrack1ClipAtClientX(clientX, targetEl) {
@@ -2978,6 +3410,9 @@
     if (newSrc.hasAudio) {
       ensureAndLinkA0ForVideoClip(newClip);
     }
+    if (getProjectTargetFps() === 48) {
+      ensureSourceInterpolated48(newSrc.id);
+    }
   }
 
   function replaceTrack1ClipWithSource(targetClipId, sourceId) {
@@ -3103,6 +3538,9 @@
 
     if (newSrc.hasAudio) {
       ensureAndLinkA0ForVideoClip(newClip);
+    }
+    if (getProjectTargetFps() === 48) {
+      ensureSourceInterpolated48(newSrc.id);
     }
   }
 
@@ -4017,6 +4455,20 @@
             mir.className = 'tl-badge mirror-badge';
             mir.textContent = 'MIR';
             pills.appendChild(mir);
+          }
+          if (getProjectTargetFps() === 48 && src) {
+            const projEng = getProjectInterpEngine();
+            const ready = isSourceReady48(src, projEng);
+            const activeJob = state.activeInterpolations.get(src.id);
+            const fpsPill = document.createElement('span');
+            fpsPill.className = `tl-clip-fps-badge${ready ? '' : ' pending'}`;
+            fpsPill.textContent = ready ? '48p' : (activeJob ? '48p…' : '24p');
+            fpsPill.title = ready
+              ? `48 fps ready (${projEng === 'rife' ? 'RIFE AI' : 'FFmpeg Native'})`
+              : activeJob
+                ? 'Interpolating 48 fps in background...'
+                : 'Not yet interpolated for 48 fps';
+            pills.appendChild(fpsPill);
           }
         } else if (AUDIO_TRACK_KEYS.includes(lane.key)) {
           if (Math.abs((clip.speed || 1) - 1) > 0.001) {
@@ -5229,7 +5681,7 @@
     const player = slot === 'A' ? el.videoPlayerA : el.videoPlayerB;
     const st = state.slotState[slot];
     if (!clip || !state.project) {
-      if (st.sourceId !== null || st.clipId !== null) {
+      if (st.sourceId !== null || st.clipId !== null || st.streamUrl !== null) {
         player.pause();
         player.removeAttribute('src');
         player.load();
@@ -5239,6 +5691,7 @@
         state.slotState[slot] = {
           clipId: null,
           sourceId: null,
+          streamUrl: null,
           preseekedSec: null,
           pendingSeekSec: null,
           transformStr: '',
@@ -5251,12 +5704,21 @@
 
     const src = getSourceById(clip.sourceId);
     if (!src || src.missing) return player;
-    const url = `/api/projects/${state.project.id}/stream/${src.id}`;
-    if (st.sourceId !== src.id) {
+    const projEng = getProjectInterpEngine();
+    const use48Stream =
+      getProjectTargetFps() === 48 &&
+      src.interpolated48 &&
+      src.interpolated48.engine === projEng &&
+      src.interpolated48.cacheFile;
+    const url = use48Stream
+      ? `/api/projects/${state.project.id}/stream/${src.id}?variant=48&engine=${projEng}`
+      : `/api/projects/${state.project.id}/stream/${src.id}`;
+    if (st.sourceId !== src.id || st.streamUrl !== url) {
       player.pause();
       player.src = url;
       player.load();
       st.sourceId = src.id;
+      st.streamUrl = url;
       st.preseekedSec = null;
       st.pendingSeekSec = null;
     } else if (st.clipId !== clip.id) {
@@ -6400,12 +6862,13 @@
     return '1080p';
   }
 
-  function buildDefaultExportFilename(resolution, codec) {
+  function buildDefaultExportFilename(resolution, codec, targetFps = 24) {
     const rawName = (state.project?.name || 'gcut').trim() || 'gcut';
     const slug = rawName.replace(/[<>:"/\\|?*\x00-\x1F]+/g, '_').replace(/\s+/g, '_');
     const resTag = getResolutionTag(resolution);
     const codecTag = codec === 'h265' ? 'h265' : 'h264';
-    return `${slug}_${resTag}_${codecTag}.mp4`;
+    const fpsTag = targetFps === 48 ? '_48fps' : '';
+    return `${slug}_${resTag}_${codecTag}${fpsTag}.mp4`;
   }
 
   function syncCustomExportModalHints(forceFilenameSync = false) {
@@ -6415,6 +6878,8 @@
     const codec = el.exportCodecSelect.value === 'h265' ? 'h265' : 'h264';
     const encoderMode = el.exportEncoderModeSelect?.value === 'software' ? 'software' : 'hardware';
     const rateMode = el.exportRateControlSelect?.value || 'crf';
+    const targetFps = el.exportFpsSelect?.value === '48' ? 48 : 24;
+    const interpEngine = el.exportInterpEngineSelect?.value === 'rife' ? 'rife' : 'ffmpeg';
 
     const hasVt = codec === 'h265' ? hw.hevc_videotoolbox : hw.h264_videotoolbox;
     if (encoderMode === 'software') {
@@ -6423,6 +6888,33 @@
       el.exportEncoderText.textContent = `Hardware VideoToolbox ready (${codec === 'h265' ? 'hevc_videotoolbox • -tag:v hvc1' : 'h264_videotoolbox'} w/ SW fallback)`;
     } else {
       el.exportEncoderText.textContent = `VideoToolbox unavailable — automatic software fallback (${codec === 'h265' ? 'libx265' : 'libx264'})`;
+    }
+
+    if (el.exportInterpEngineSelect) {
+      el.exportInterpEngineSelect.disabled = targetFps !== 48;
+    }
+    if (el.exportInterpNote && el.exportInterpNoteText) {
+      if (targetFps !== 48) {
+        el.exportInterpNote.classList.add('hidden');
+        el.exportInterpNote.classList.remove('warn');
+      } else if (interpEngine === 'rife') {
+        el.exportInterpNote.classList.remove('hidden');
+        if (state.systemStatus.rifeFound) {
+          el.exportInterpNote.classList.remove('warn');
+          el.exportInterpNoteText.textContent = `RIFE AI (${state.systemStatus.rifeModelName || 'rife-ncnn-vulkan'}) will reuse cached 48 fps clips and pre-process uncached clips per clip with cut protection.`;
+        } else {
+          const inUse = getUniqueInUseTrack1VideoSources();
+          const missingCache = inUse.some((s) => !isSourceReady48(s, 'rife'));
+          el.exportInterpNote.classList.toggle('warn', missingCache);
+          el.exportInterpNoteText.textContent = missingCache
+            ? 'RIFE AI not found on this Mac and uncached clips require RIFE. Install rife-ncnn-vulkan (USER_MANUAL.md) or switch to FFmpeg Native.'
+            : 'All in-use clips already have cached RIFE 48 fps streams ready for fast export.';
+        }
+      } else {
+        el.exportInterpNote.classList.remove('hidden', 'warn');
+        el.exportInterpNoteText.textContent =
+          'FFmpeg Native reuses cached 48 fps clips and applies per-clip minterpolate AOBMC (scene-cut guarded) on uncached clips.';
+      }
     }
 
     el.exportCrfRow?.classList.toggle('hidden', rateMode !== 'crf');
@@ -6443,7 +6935,7 @@
     }
 
     if (el.exportFilenameInput && (forceFilenameSync || !state.exportFilenameTouched)) {
-      el.exportFilenameInput.value = buildDefaultExportFilename(resolution, codec);
+      el.exportFilenameInput.value = buildDefaultExportFilename(resolution, codec, targetFps);
     }
   }
 
@@ -6454,6 +6946,8 @@
       resolution: el.exportResolutionSelect?.value || '1920x1080',
       codec: el.exportCodecSelect?.value === 'h265' ? 'h265' : 'h264',
       encoderMode: el.exportEncoderModeSelect?.value === 'software' ? 'software' : 'hardware',
+      targetFps: el.exportFpsSelect?.value === '48' ? 48 : 24,
+      interpolationEngine: el.exportInterpEngineSelect?.value === 'rife' ? 'rife' : 'ffmpeg',
       rateControlMode: el.exportRateControlSelect?.value || 'crf',
       crf,
       bitrateMbps,
@@ -6480,6 +6974,13 @@
     if (el.exportResolutionSelect) el.exportResolutionSelect.value = prefs.resolution;
     if (el.exportCodecSelect) el.exportCodecSelect.value = prefs.codec;
     if (el.exportEncoderModeSelect) el.exportEncoderModeSelect.value = prefs.encoderMode;
+    if (el.exportFpsSelect) {
+      const resolvedFps = prefs.targetFps === 48 || prefs.targetFps === 24 ? prefs.targetFps : getProjectTargetFps();
+      el.exportFpsSelect.value = String(resolvedFps);
+    }
+    if (el.exportInterpEngineSelect) {
+      el.exportInterpEngineSelect.value = prefs.interpolationEngine || getProjectInterpEngine();
+    }
     if (el.exportRateControlSelect) el.exportRateControlSelect.value = prefs.rateControlMode;
     if (el.exportCrfSlider) el.exportCrfSlider.value = String(prefs.crf);
     if (el.exportCrfInput) el.exportCrfInput.value = String(prefs.crf);
@@ -6510,7 +7011,11 @@
         body: JSON.stringify(exportPayload),
       });
 
-      el.exportStatusText.textContent = `Rendering (${job.encoderUsed})...`;
+      const fpsLabel = job.targetFps === 48 ? '48 fps ' : '';
+      el.exportStatusText.textContent =
+        job.stage === 'rife'
+          ? `RIFE AI interpolating clips (${job.percent || 0}%)...`
+          : `Rendering ${fpsLabel}(${job.encoderUsed})...`;
 
       if (state.exportPollTimer) clearInterval(state.exportPollTimer);
       state.exportPollTimer = setInterval(async () => {
@@ -6520,7 +7025,12 @@
           el.exportPercentText.textContent = `${j.percent}%`;
           el.exportProgressBar.style.width = `${j.percent}%`;
 
-          if (j.status === 'completed') {
+          if (j.status === 'running') {
+            el.exportStatusText.textContent =
+              j.stage === 'rife'
+                ? `RIFE AI interpolating clips (${j.percent}%)...`
+                : `Rendering ${j.targetFps === 48 ? '48 fps ' : ''}(${j.encoderUsed})...`;
+          } else if (j.status === 'completed') {
             clearInterval(state.exportPollTimer);
             state.exportPollTimer = null;
             el.exportStatusText.textContent = 'Export complete!';
@@ -6556,8 +7066,13 @@
       showToast('Add at least one clip to Track 1 before exporting.', 'warn');
       return;
     }
+    const targetFps = getProjectTargetFps();
+    const interpolationEngine = getProjectInterpEngine();
     if (el.exportModalTitle) {
-      el.exportModalTitle.textContent = 'Export Final gCut Video (1080p • H.264 • 192k AAC)';
+      el.exportModalTitle.textContent =
+        targetFps === 48
+          ? `Export Final gCut Video (1080p • 48 fps ${interpolationEngine === 'rife' ? 'RIFE' : 'FFmpeg'} • H.264)`
+          : 'Export Final gCut Video (1080p • H.264 • 192k AAC)';
     }
     el.exportFormArea?.classList.add('hidden');
     el.startExportBtn.classList.add('hidden');
@@ -6567,10 +7082,12 @@
       resolution: '1920x1080',
       codec: 'h264',
       encoderMode: 'hardware',
+      targetFps,
+      interpolationEngine,
       rateControlMode: 'preset',
       quality: 'high',
       audioBitrate: '192k',
-      filename: buildDefaultExportFilename('1920x1080', 'h264'),
+      filename: buildDefaultExportFilename('1920x1080', 'h264', targetFps),
     });
   }
 
@@ -6677,7 +7194,7 @@
     saveCustomExportPrefs(state.project.id, prefs);
     const filename =
       el.exportFilenameInput?.value.trim() ||
-      buildDefaultExportFilename(prefs.resolution, prefs.codec);
+      buildDefaultExportFilename(prefs.resolution, prefs.codec, prefs.targetFps);
     runExportJob({
       ...prefs,
       filename,
@@ -6777,20 +7294,60 @@
         if (file) await importProjectZipFile(file);
       };
     }
+    if (el.newProjectFpsSelect) {
+      el.newProjectFpsSelect.onchange = syncCreateProjectOptionsUI;
+    }
+    if (el.newProjectInterpEngineSelect) {
+      el.newProjectInterpEngineSelect.onchange = syncCreateProjectOptionsUI;
+    }
+    if (el.projectFpsBtn) {
+      el.projectFpsBtn.onclick = openProjectSettingsModal;
+    }
+    if (el.closeProjectSettingsModalBtn) {
+      el.closeProjectSettingsModalBtn.onclick = closeProjectSettingsModal;
+    }
+    if (el.projectSettingsCancelBtn) {
+      el.projectSettingsCancelBtn.onclick = closeProjectSettingsModal;
+    }
+    if (el.projectSettingsSaveBtn) {
+      el.projectSettingsSaveBtn.onclick = saveProjectSettings;
+    }
+    if (el.convertProject48Btn) {
+      el.convertProject48Btn.onclick = convertProjectInUseTo48Fps;
+    }
+    if (el.projectSettingsFpsSelect) {
+      el.projectSettingsFpsSelect.onchange = syncProjectSettingsModalUI;
+    }
+    if (el.projectSettingsEngineSelect) {
+      el.projectSettingsEngineSelect.onchange = syncProjectSettingsModalUI;
+    }
+    if (el.projectSettingsModal) {
+      el.projectSettingsModal.addEventListener('mousedown', (e) => {
+        if (e.target === el.projectSettingsModal) closeProjectSettingsModal();
+      });
+    }
+
     el.createProjectForm.onsubmit = async (e) => {
       e.preventDefault();
       const name = el.newProjectNameInput.value.trim();
       if (!name) return;
+      const targetFps = el.newProjectFpsSelect?.value === '48' ? 48 : 24;
+      const interpolationEngine = el.newProjectInterpEngineSelect?.value === 'rife' ? 'rife' : 'ffmpeg';
       try {
         const { project } = await apiJson('/api/projects', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name }),
+          body: JSON.stringify({ name, targetFps, interpolationEngine }),
         });
         el.newProjectNameInput.value = '';
         await loadProject(project.id);
         closeProjectsModal();
-        showToast(`Created project "${project.name}"`, 'success');
+        showToast(
+          targetFps === 48
+            ? `Created 48 fps project "${project.name}" (${interpolationEngine === 'rife' ? 'RIFE AI' : 'FFmpeg'})`
+            : `Created project "${project.name}"`,
+          'success'
+        );
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -7388,6 +7945,8 @@
     if (el.exportResolutionSelect) el.exportResolutionSelect.onchange = onExportParamChange;
     if (el.exportCodecSelect) el.exportCodecSelect.onchange = onExportParamChange;
     if (el.exportEncoderModeSelect) el.exportEncoderModeSelect.onchange = onExportParamChange;
+    if (el.exportFpsSelect) el.exportFpsSelect.onchange = onExportParamChange;
+    if (el.exportInterpEngineSelect) el.exportInterpEngineSelect.onchange = onExportParamChange;
     if (el.exportRateControlSelect) el.exportRateControlSelect.onchange = onExportParamChange;
     if (el.exportQualitySelect) el.exportQualitySelect.onchange = onExportParamChange;
     if (el.exportAudioBitrateSelect) el.exportAudioBitrateSelect.onchange = onExportParamChange;
@@ -7739,6 +8298,10 @@
         return;
       }
 
+      if (e.key === 'Escape' && el.projectSettingsModal && !el.projectSettingsModal.classList.contains('hidden')) {
+        closeProjectSettingsModal();
+        return;
+      }
       if (e.key === 'Escape' && el.changelogModal && !el.changelogModal.classList.contains('hidden')) {
         closeChangelogModal();
         return;
@@ -7850,6 +8413,7 @@
       }
     }
     renderVersionUI();
+    syncCreateProjectOptionsUI();
 
     checkForAppUpdate();
     if (state.updateCheckTimer) clearInterval(state.updateCheckTimer);

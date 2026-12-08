@@ -1,11 +1,23 @@
 {
-  "version": "1.2.5",
+  "version": "1.3.0",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.3.0",
+      "type": "minor",
+      "date": "2026-12-09",
+      "title": "48 fps Video Interpolation (FFmpeg Native & RIFE AI GPU)",
+      "changes": [
+        "Added selectable 24 fps / 48 fps Project Target Frame Rate and Interpolation Engine (FFmpeg Native minterpolate AOBMC vs RIFE AI GPU via rife-ncnn-vulkan) in Projects Hub creation, Project Settings modal, and Custom/Quick Export",
+        "Auto-interpolates added, inserted, or replaced VID clips to cached 48 fps MP4 variants in the background while keeping the 24 fps logical editing timeline and exact frame-count/audio sync intact",
+        "Added Convert In-Use Videos to 48 fps batch action in Project Settings (reusing cached files and skipping native >= 47.5 fps sources), chunked RIFE processing with scene-cut protection (scdet=t=12), and ?variant=48 smooth preview playback",
+        "Documented optional manual macOS RIFE (rife-ncnn-vulkan + rife-v4.6) installation without Homebrew and 48 fps workflows in USER_MANUAL.md"
+      ]
+    },
     {
       "version": "1.2.5",
       "type": "tiny",
