@@ -34,7 +34,7 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.3.0',
+      version: '1.3.1',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -44,7 +44,7 @@
       hwSupport: { h264_videotoolbox: false, hevc_videotoolbox: false },
       downloadsDir: '',
     },
-    appVersion: '1.3.0',
+    appVersion: '1.3.1',
     changelog: [],
     updateInfo: null,
     updateCheckTimer: null,
@@ -1357,8 +1357,9 @@
     const eng = getProjectInterpEngine();
     const engLabel = eng === 'rife' ? 'RIFE AI' : 'FFmpeg';
     if (el.projectFpsBtn && el.projectFpsBadgeText) {
-      el.projectFpsBadgeText.textContent = fps === 48 ? `48 fps • ${eng === 'rife' ? 'RIFE' : 'FFmpeg'}` : '24 fps';
+      el.projectFpsBadgeText.textContent = fps === 48 ? (eng === 'rife' ? '48 fps RIFE' : '48 fps FFmpeg') : '24 fps';
       el.projectFpsBtn.classList.toggle('is-48fps', fps === 48);
+      el.projectFpsBtn.classList.toggle('is-rife', fps === 48 && eng === 'rife');
       el.projectFpsBtn.title = fps === 48
         ? `Project set to 48 fps (${engLabel}) — Click to configure or batch-convert clips`
         : 'Project set to 24 fps (Standard) — Click to configure 48 fps interpolation';
@@ -1374,6 +1375,7 @@
       );
       if (jobs.length === 0) {
         el.interpStatusBadge.classList.add('hidden');
+        el.interpStatusBadge.classList.remove('is-rife');
       } else {
         const running = jobs.find((j) => j.status === 'running') || jobs[0];
         const pct = Math.max(0, Math.min(99, Math.round(Number(running.percent) || 0)));
@@ -1381,6 +1383,7 @@
           jobs.length > 1
             ? `48 fps (${running.engine === 'rife' ? 'RIFE' : 'FFmpeg'} ${pct}% • ${jobs.length} left)`
             : `48 fps (${running.engine === 'rife' ? 'RIFE' : 'FFmpeg'} ${pct}%)`;
+        el.interpStatusBadge.classList.toggle('is-rife', running.engine === 'rife');
         el.interpStatusBadge.classList.remove('hidden');
       }
     }
@@ -1766,17 +1769,24 @@
       };
       header.appendChild(nameBtn);
 
-      // Line 2: Modified, length, number of clips, target FPS
-      const fpsBadge = proj.targetFps === 48
-        ? `48 fps (${proj.interpolationEngine === 'rife' ? 'RIFE' : 'FFmpeg'})`
-        : '24 fps';
+      // Line 2: Modified, length, number of clips
       const metaLine = document.createElement('div');
       metaLine.className = 'project-row-meta';
-      metaLine.textContent = `Modified: ${modDate} • ${formatDurationShort(proj.durationSec)} • ${proj.clipCount} ${clipLabel} • ${fpsBadge}`;
+      metaLine.textContent = `Modified: ${modDate} • ${formatDurationShort(proj.durationSec)} • ${proj.clipCount} ${clipLabel}`;
 
       // Line 3: All buttons
       const actions = document.createElement('div');
       actions.className = 'project-row-actions';
+
+      const fpsIcon = document.createElement('span');
+      const is48 = proj.targetFps === 48;
+      const isRife = is48 && proj.interpolationEngine === 'rife';
+      fpsIcon.className = `project-fps-icon ${is48 ? (isRife ? 'fps-48-rife' : 'fps-48-ffmpeg') : 'fps-24'}`;
+      fpsIcon.textContent = is48 ? '48' : '24';
+      fpsIcon.title = is48
+        ? (isRife ? '48 fps — RIFE AI (GPU)' : '48 fps — ffmpeg native (CPU)')
+        : '24 fps (no interpolation)';
+      fpsIcon.setAttribute('aria-label', fpsIcon.title);
 
       const openBtn = document.createElement('button');
       openBtn.type = 'button';
@@ -1814,7 +1824,7 @@
         statusActionBtn.className = `icon-btn icon-btn-sm project-target-btn${proj.isMergeTarget ? ' active' : ''}`;
         statusActionBtn.setAttribute('aria-pressed', proj.isMergeTarget ? 'true' : 'false');
         statusActionBtn.title = proj.isMergeTarget
-          ? 'Marked (3-circle) merge target — Click to unmark'
+          ? 'Marked as merge target — Click to unmark'
           : 'Mark (3-circle) so other projects can be added to this project';
         statusActionBtn.setAttribute('aria-label', 'Toggle merge target mark');
         statusActionBtn.innerHTML = THREE_CIRCLES_SVG;
@@ -1890,7 +1900,7 @@
         }
       };
 
-      actions.append(openBtn, addToProjBtn, statusActionBtn, dupBtn, zipBtn, renameBtn, delBtn);
+      actions.append(fpsIcon, openBtn, addToProjBtn, statusActionBtn, dupBtn, zipBtn, renameBtn, delBtn);
       row.append(header, metaLine, actions);
       el.projectsList.appendChild(row);
     }

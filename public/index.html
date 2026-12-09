@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261208b" />
+  <link rel="stylesheet" href="/styles.css?v=20261209a" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -28,7 +28,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.3.0</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.3.1</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -1114,7 +1114,7 @@
         <div class="modal-title-row">
           <span class="material-symbols-rounded" style="color:var(--accent-blue)">history_edu</span>
           <h3 id="changelogModalTitle">gCut Changelog</h3>
-          <span id="changelogCurrentPill" class="version-pill">v1.3.0</span>
+          <span id="changelogCurrentPill" class="version-pill">v1.3.1</span>
         </div>
         <button id="closeChangelogModalBtn" type="button" class="icon-btn icon-btn-sm" title="Close">
           <span class="material-symbols-rounded">close</span>
@@ -1158,15 +1158,15 @@
           <label class="field-group">
             <span>Project Target Frame Rate</span>
             <select id="projectSettingsFpsSelect" class="input-select">
-              <option value="24">24 fps (Standard — No Auto-Interpolation)</option>
-              <option value="48">48 fps (Auto-Interpolate on Clip Add)</option>
+              <option value="24">24 fps (no interpolation)</option>
+              <option value="48">48 fps (interpolate on add)</option>
             </select>
           </label>
           <label class="field-group">
             <span>Interpolation Engine</span>
             <select id="projectSettingsEngineSelect" class="input-select">
-              <option value="ffmpeg">FFmpeg Native (CPU minterpolate)</option>
-              <option value="rife">RIFE AI (GPU rife-ncnn-vulkan)</option>
+              <option value="ffmpeg">ffmpeg native (CPU)</option>
+              <option value="rife">RIFE AI (GPU)</option>
             </select>
           </label>
         </div>
@@ -1216,6 +1216,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261208b"></script>
+  <script src="/app.js?v=20261209a"></script>
 </body>
 </html>

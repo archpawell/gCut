@@ -21,6 +21,8 @@
   --accent-purple-soft: rgba(147, 52, 230, 0.14);
   --accent-cyan: #00838F;
   --accent-cyan-soft: rgba(0, 131, 143, 0.12);
+  --accent-magenta: #C2185B;
+  --accent-magenta-soft: rgba(194, 24, 91, 0.12);
 
   --on-accent: #FFFFFF;
   --stage-bg: #0D0E10;
@@ -50,6 +52,8 @@
   --accent-purple-soft: rgba(197, 138, 249, 0.16);
   --accent-cyan: #4DD0E1;
   --accent-cyan-soft: rgba(77, 208, 225, 0.16);
+  --accent-magenta: #F472D0;
+  --accent-magenta-soft: rgba(244, 114, 208, 0.16);
 
   --on-accent: #131314;
   --stage-bg: #08080A;
@@ -244,6 +248,12 @@ code {
   font-weight: 600;
 }
 
+.project-fps-btn.is-48fps.is-rife {
+  border-color: var(--accent-magenta);
+  background: var(--accent-magenta-soft);
+  color: var(--accent-magenta);
+}
+
 .interp-badge {
   display: inline-flex;
   align-items: center;
@@ -256,6 +266,12 @@ code {
   background: var(--accent-cyan-soft);
   border: 1px solid rgba(56, 189, 248, 0.35);
   font-variant-numeric: tabular-nums;
+}
+
+.interp-badge.is-rife {
+  color: var(--accent-magenta);
+  background: var(--accent-magenta-soft);
+  border-color: rgba(244, 114, 208, 0.45);
 }
 
 .interp-badge .interp-spin {
@@ -1741,6 +1757,46 @@ code {
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 2px;
+}
+
+.project-fps-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 8px;
+  border-radius: 14px;
+  border: 1px solid transparent;
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  cursor: default;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.project-fps-icon.fps-24 {
+  border-color: var(--accent-amber);
+  background: var(--accent-amber-soft);
+  color: var(--accent-amber);
+}
+
+[data-theme="light"] .project-fps-icon.fps-24 {
+  color: #B26A00;
+}
+
+.project-fps-icon.fps-48-ffmpeg {
+  border-color: var(--accent-cyan);
+  background: var(--accent-cyan-soft);
+  color: var(--accent-cyan);
+}
+
+.project-fps-icon.fps-48-rife {
+  border-color: var(--accent-magenta);
+  background: var(--accent-magenta-soft);
+  color: var(--accent-magenta);
 }
 
 .project-svg-icon {

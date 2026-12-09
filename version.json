@@ -1,11 +1,22 @@
 {
-  "version": "1.3.0",
+  "version": "1.3.1",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.3.1",
+      "type": "tiny",
+      "date": "2026-12-09",
+      "title": "Project FPS Modal Labels, Projects Hub 24/48 Badges & RIFE Magenta",
+      "changes": [
+        "Updated Project Frame Rate & Interpolation modal option labels to '24 fps (no interpolation)', '48 fps (interpolate on add)', 'ffmpeg native (CPU)', and 'RIFE AI (GPU)'",
+        "Added non-pressable 24 / 48 FPS badges inside Projects Hub rows color-coded yellow (24), cyan (48 ffmpeg), and magenta (48 RIFE), and changed marked hover tooltip text from 'Marked (3-circle)' to 'Marked as'",
+        "Styled top toolbar '48 fps RIFE' indicator in magenta while preserving cyan styling for '48 fps FFmpeg'"
+      ]
+    },
     {
       "version": "1.3.0",
       "type": "minor",
