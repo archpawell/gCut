@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261209a" />
+  <link rel="stylesheet" href="/styles.css?v=20261209b" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -28,7 +28,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.3.1</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.3.2</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -180,10 +180,23 @@
               <div id="previewStage" class="preview-stage">
                 <video id="videoPlayerA" class="stage-video active" playsinline preload="auto"></video>
                 <video id="videoPlayerB" class="stage-video" playsinline preload="auto"></video>
+                <audio id="sourceAudioPlayer" preload="auto"></audio>
                 <div id="previewTransitionOverlay" class="preview-transition-overlay"></div>
                 <div id="previewEmptyOverlay" class="preview-empty">
                   <span class="material-symbols-rounded">videocam_off</span>
                   <p>Video Track is empty — drag a video clip from Sources to Video Track</p>
+                </div>
+                <div id="sourceAudioOverlay" class="source-audio-overlay hidden">
+                  <div class="source-audio-card">
+                    <div class="source-audio-head">
+                      <span class="material-symbols-rounded source-audio-icon">graphic_eq</span>
+                      <div class="source-audio-meta">
+                        <strong id="sourceAudioTitle" class="source-audio-title">Audio Source</strong>
+                        <span id="sourceAudioSub" class="source-audio-sub">48kHz Stereo</span>
+                      </div>
+                    </div>
+                    <canvas id="sourceAudioWaveCanvas" class="source-audio-wave-canvas" width="640" height="110" title="Click or drag to seek audio"></canvas>
+                  </div>
                 </div>
                 <div id="previewClipBadge" class="preview-clip-badge hidden"></div>
               </div>
@@ -313,7 +326,7 @@
         <div id="sourceProgressBarWrap" class="source-progress-wrap hidden" aria-label="Source Preview Progress">
           <span class="source-progress-badge">SOURCE</span>
           <span id="sourceProgressCurrent" class="source-progress-time">00:00:00:00</span>
-          <input id="sourceProgressSlider" type="range" min="0" max="100" step="0.01" value="0" class="source-progress-slider" title="Drag or click to seek source video" />
+          <input id="sourceProgressSlider" type="range" min="0" max="100" step="0.01" value="0" class="source-progress-slider" title="Drag or click to seek source preview" />
           <span id="sourceProgressDuration" class="source-progress-time">00:00:00:00</span>
           <button id="exitSourcePreviewBtn" type="button" class="btn btn-outlined btn-xs" title="Return to Timeline Preview">Timeline</button>
         </div>
@@ -1114,7 +1127,7 @@
         <div class="modal-title-row">
           <span class="material-symbols-rounded" style="color:var(--accent-blue)">history_edu</span>
           <h3 id="changelogModalTitle">gCut Changelog</h3>
-          <span id="changelogCurrentPill" class="version-pill">v1.3.1</span>
+          <span id="changelogCurrentPill" class="version-pill">v1.3.2</span>
         </div>
         <button id="closeChangelogModalBtn" type="button" class="icon-btn icon-btn-sm" title="Close">
           <span class="material-symbols-rounded">close</span>
@@ -1165,7 +1178,7 @@
           <label class="field-group">
             <span>Interpolation Engine</span>
             <select id="projectSettingsEngineSelect" class="input-select">
-              <option value="ffmpeg">ffmpeg native (CPU)</option>
+              <option value="ffmpeg">FFmpeg native (CPU)</option>
               <option value="rife">RIFE AI (GPU)</option>
             </select>
           </label>
@@ -1216,6 +1229,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261209a"></script>
+  <script src="/app.js?v=20261209b"></script>
 </body>
 </html>

@@ -34,7 +34,7 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.3.1',
+      version: '1.3.2',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -44,7 +44,7 @@
       hwSupport: { h264_videotoolbox: false, hevc_videotoolbox: false },
       downloadsDir: '',
     },
-    appVersion: '1.3.1',
+    appVersion: '1.3.2',
     changelog: [],
     updateInfo: null,
     updateCheckTimer: null,
@@ -73,6 +73,7 @@
     videoNodesReady: false,
     videoGainA: null,
     videoGainB: null,
+    sourceAudioGain: null,
     audioNodePool: new Map(), // clipId -> { clipId, sourceId, audioEl, sourceNode, upmix, splitter, merger, normalGain, swapGain, gainNode, lastMirrored, lastGain, lastPlaybackRate }
     reversedAudioBuffers: new Map(), // sourceId -> { status, buffer }
     reversedActiveSources: new Map(), // clipId -> { node, startedAtAudio, startOffsetSec, playbackRate }
@@ -114,6 +115,8 @@
     lastRenderedColorClipId: null,
     exportFilenameTouched: false,
     previewSourceId: null,
+    previewSourceType: null, // 'video' | 'audio' | null
+    sourceAudioState: { sourceId: null, streamUrl: null, pendingSeekSec: null },
     sourcePreviewPlaying: false,
     sourcePreviewRafId: null,
     sourcePreviewScrubbing: false,
@@ -174,6 +177,11 @@
     previewStage: document.getElementById('previewStage'),
     videoPlayerA: document.getElementById('videoPlayerA'),
     videoPlayerB: document.getElementById('videoPlayerB'),
+    sourceAudioPlayer: document.getElementById('sourceAudioPlayer'),
+    sourceAudioOverlay: document.getElementById('sourceAudioOverlay'),
+    sourceAudioTitle: document.getElementById('sourceAudioTitle'),
+    sourceAudioSub: document.getElementById('sourceAudioSub'),
+    sourceAudioWaveCanvas: document.getElementById('sourceAudioWaveCanvas'),
     previewTransitionOverlay: document.getElementById('previewTransitionOverlay'),
     previewEmptyOverlay: document.getElementById('previewEmptyOverlay'),
     previewClipBadge: document.getElementById('previewClipBadge'),
@@ -1572,6 +1580,7 @@
     const engine = el.projectSettingsEngineSelect?.value === 'rife' ? 'rife' : 'ffmpeg';
     const fps = el.projectSettingsFpsSelect?.value === '48' ? 48 : 24;
     if (el.projectSettingsRifeStatus && el.projectSettingsRifeText) {
+      el.projectSettingsRifeStatus.classList.toggle('is-rife', engine === 'rife' && state.systemStatus.rifeFound);
       if (engine === 'rife' && !state.systemStatus.rifeFound) {
         el.projectSettingsRifeStatus.classList.add('warn');
         el.projectSettingsRifeText.textContent =
@@ -1784,7 +1793,7 @@
       fpsIcon.className = `project-fps-icon ${is48 ? (isRife ? 'fps-48-rife' : 'fps-48-ffmpeg') : 'fps-24'}`;
       fpsIcon.textContent = is48 ? '48' : '24';
       fpsIcon.title = is48
-        ? (isRife ? '48 fps — RIFE AI (GPU)' : '48 fps — ffmpeg native (CPU)')
+        ? (isRife ? '48 fps — RIFE AI (GPU)' : '48 fps — FFmpeg native (CPU)')
         : '24 fps (no interpolation)';
       fpsIcon.setAttribute('aria-label', fpsIcon.title);
 
@@ -2332,8 +2341,11 @@
         e.dataTransfer.effectAllowed = 'copy';
       });
 
-      if (src.mediaType === 'video' && !src.missing) {
-        card.title = 'Click to preview video • Drag to add to timeline';
+      if (!src.missing && (src.mediaType === 'video' || src.mediaType === 'audio')) {
+        card.title =
+          src.mediaType === 'video'
+            ? 'Click to preview video • Drag to add to timeline'
+            : 'Click to preview audio • Drag to add to timeline';
         card.addEventListener('click', () => startSourcePreview(src.id));
       }
 
@@ -2405,10 +2417,11 @@
           natBadge.title = `Native ${src.sourceFps} fps source`;
           badges.appendChild(natBadge);
         } else if (src.interpolated48 && src.interpolated48.cacheFile) {
+          const isRifeCache = src.interpolated48.engine === 'rife';
           const rBadge = document.createElement('span');
-          rBadge.className = 'meta-badge fps48-ready';
-          rBadge.textContent = src.interpolated48.engine === 'rife' ? '48p RIFE' : '48p FFmpeg';
-          rBadge.title = `Cached 48 fps stream (${src.interpolated48.engine === 'rife' ? 'RIFE AI' : 'FFmpeg Native'})`;
+          rBadge.className = `meta-badge fps48-ready${isRifeCache ? ' is-rife' : ''}`;
+          rBadge.textContent = isRifeCache ? '48p RIFE' : '48p FFmpeg';
+          rBadge.title = `Cached 48 fps stream (${isRifeCache ? 'RIFE AI' : 'FFmpeg Native'})`;
           badges.appendChild(rBadge);
         }
       }
@@ -4468,15 +4481,17 @@
           }
           if (getProjectTargetFps() === 48 && src) {
             const projEng = getProjectInterpEngine();
+            const native48 = isSourceNatively48(src);
             const ready = isSourceReady48(src, projEng);
+            const usedRife = ready && !native48 && src.interpolated48?.engine === 'rife';
             const activeJob = state.activeInterpolations.get(src.id);
             const fpsPill = document.createElement('span');
-            fpsPill.className = `tl-clip-fps-badge${ready ? '' : ' pending'}`;
+            fpsPill.className = `tl-clip-fps-badge${ready ? (usedRife ? ' is-rife' : '') : ' pending'}`;
             fpsPill.textContent = ready ? '48p' : (activeJob ? '48p…' : '24p');
             fpsPill.title = ready
-              ? `48 fps ready (${projEng === 'rife' ? 'RIFE AI' : 'FFmpeg Native'})`
+              ? (native48 ? `Native ${src.sourceFps} fps source` : `48 fps ready (${usedRife ? 'RIFE AI' : 'FFmpeg Native'})`)
               : activeJob
-                ? 'Interpolating 48 fps in background...'
+                ? `Interpolating 48 fps in background (${activeJob.engine === 'rife' ? 'RIFE AI' : 'FFmpeg Native'})...`
                 : 'Not yet interpolated for 48 fps';
             pills.appendChild(fpsPill);
           }
@@ -5309,6 +5324,12 @@
         state.videoGainB = state.audioCtx.createGain();
         srcA.connect(state.videoGainA).connect(state.masterGain);
         srcB.connect(state.videoGainB).connect(state.masterGain);
+        if (el.sourceAudioPlayer) {
+          const srcAudio = state.audioCtx.createMediaElementSource(el.sourceAudioPlayer);
+          state.sourceAudioGain = state.audioCtx.createGain();
+          state.sourceAudioGain.gain.value = 0;
+          srcAudio.connect(state.sourceAudioGain).connect(state.masterGain);
+        }
         state.videoNodesReady = true;
       }
     }
@@ -5521,6 +5542,7 @@
       state.sourcePreviewRafId = null;
     }
     state.previewSourceId = null;
+    state.previewSourceType = null;
     state.sourcePreviewPlaying = false;
     state.sourcePreviewScrubbing = false;
     state.sourcePreviewWasPlaying = false;
@@ -5529,8 +5551,19 @@
     state.lastFadeOverlayKey = null;
     state.lastPreviewBadgeText = null;
     if (el.sourceProgressBarWrap) el.sourceProgressBarWrap.classList.add('hidden');
+    if (el.sourceAudioOverlay) el.sourceAudioOverlay.classList.add('hidden');
     el.previewClipBadge?.classList.remove('source-mode');
     updateSourcesPreviewHighlight();
+
+    if (el.sourceAudioPlayer) {
+      el.sourceAudioPlayer.pause();
+      el.sourceAudioPlayer.removeAttribute('src');
+      el.sourceAudioPlayer.load();
+    }
+    state.sourceAudioState = { sourceId: null, streamUrl: null, pendingSeekSec: null };
+    if (state.sourceAudioGain && state.audioCtx) {
+      state.sourceAudioGain.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.008);
+    }
 
     for (const cid of Array.from(state.reversedActiveSources.keys())) {
       stopReversedAudioSource(cid);
@@ -6440,7 +6473,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.2.5').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.3.2').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -6539,9 +6572,51 @@
     });
   }
 
+  function getActiveSourcePreviewPlayer() {
+    return state.previewSourceType === 'audio' ? el.sourceAudioPlayer : el.videoPlayerA;
+  }
+
+  function drawSourceAudioPreviewWaveform(curSec = 0, totalSec = 1) {
+    const canvas = el.sourceAudioWaveCanvas;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const safeTotal = Math.max(0.01, Number(totalSec) || 0.01);
+    const progressFrac = Math.max(0, Math.min(1, (Number(curSec) || 0) / safeTotal));
+    const peaks = state.previewSourceId ? state.peaksCache.get(state.previewSourceId) : null;
+    const midY = h / 2;
+
+    if (peaks && peaks.length > 0) {
+      const barCount = Math.max(1, Math.min(w, peaks.length));
+      const step = w / barCount;
+      const barW = Math.max(1, step * 0.72);
+      for (let i = 0; i < barCount; i += 1) {
+        const peakIdx = Math.min(peaks.length - 1, Math.floor((i / barCount) * peaks.length));
+        const normX = (i + 0.5) / barCount;
+        ctx.fillStyle = normX <= progressFrac ? '#81C995' : 'rgba(129, 201, 149, 0.28)';
+        const amp = Math.max(0.04, peaks[peakIdx]);
+        const barH = amp * (h * 0.84);
+        ctx.fillRect(i * step, midY - barH / 2, barW, barH);
+      }
+    } else {
+      ctx.fillStyle = 'rgba(129, 201, 149, 0.28)';
+      ctx.fillRect(0, midY - 2, w, 4);
+      ctx.fillStyle = '#81C995';
+      ctx.fillRect(0, midY - 2, Math.round(w * progressFrac), 4);
+    }
+
+    const headX = Math.max(1, Math.min(w - 1, progressFrac * w));
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(headX - 1, 2, 2, h - 4);
+  }
+
   function getSourcePreviewTotalSec() {
     const src = state.previewSourceId ? getSourceById(state.previewSourceId) : null;
-    const dur = Number(el.videoPlayerA?.duration);
+    const activePlayer = getActiveSourcePreviewPlayer();
+    const dur = Number(activePlayer?.duration);
     if (Number.isFinite(dur) && dur > 0) return dur;
     if (src && Number(src.durationSec) > 0) return Number(src.durationSec);
     return Math.max(0.1, (src?.totalFrames || 24) / FPS);
@@ -6561,6 +6636,9 @@
       }
       el.sourceProgressSlider.style.setProperty('--progress-pct', `${pct.toFixed(2)}%`);
     }
+    if (state.previewSourceType === 'audio') {
+      drawSourceAudioPreviewWaveform(clampedSec, safeTotal);
+    }
     const curTc = framesToTimecode(curFrame);
     const totTc = framesToTimecode(totalFrames);
     if (el.sourceProgressCurrent) el.sourceProgressCurrent.textContent = curTc;
@@ -6572,7 +6650,8 @@
 
   function updateSourcePreviewLoop() {
     if (!state.previewSourceId || !state.sourcePreviewPlaying) return;
-    const curSec = Number(el.videoPlayerA?.currentTime) || 0;
+    const activePlayer = getActiveSourcePreviewPlayer();
+    const curSec = Number(activePlayer?.currentTime) || 0;
     const totalSec = getSourcePreviewTotalSec();
     updateSourceProgressUI(curSec, totalSec);
     drawVuMeter();
@@ -6582,7 +6661,11 @@
   function startSourcePreview(sourceId) {
     if (!state.project) return;
     const src = getSourceById(sourceId);
-    if (!src || src.missing || src.mediaType !== 'video') return;
+    if (!src || src.missing || (src.mediaType !== 'video' && src.mediaType !== 'audio')) return;
+    if (src.mediaType === 'audio' && !src.hasAudio) {
+      showToast('Selected source has no audio stream.', 'warn');
+      return;
+    }
 
     stopPlayback();
     if (state.sourcePreviewRafId) {
@@ -6592,59 +6675,130 @@
 
     ensureAudioContext();
     state.previewSourceId = src.id;
+    state.previewSourceType = src.mediaType;
     state.sourcePreviewPlaying = true;
     state.sourcePreviewScrubbing = false;
     state.sourcePreviewWasPlaying = false;
     updateSourcesPreviewHighlight();
 
     clearBlendAndOverlay();
-    swapActiveVideoSlot('A');
-    el.videoPlayerB.pause();
-    el.videoPlayerB.classList.remove('active', 'blending');
-    if (state.videoGainB && state.audioCtx) {
-      state.videoGainB.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.008);
-    }
-
-    const player = el.videoPlayerA;
-    const url = `/api/projects/${state.project.id}/stream/${src.id}`;
-    const st = state.slotState.A;
-    if (st.sourceId !== src.id) {
-      player.pause();
-      player.src = url;
-      player.load();
-      st.sourceId = src.id;
-    }
-    st.clipId = null;
-    st.preseekedSec = null;
-    player.style.transform = '';
-    player.style.filter = '';
-    updateSlotSvgMatrix('A', null);
-    player.playbackRate = 1.0;
-    player.preservesPitch = true;
-    player.muted = !src.hasAudio;
-    if (state.videoGainA && state.audioCtx) {
-      setSlotVideoGain('A', src.hasAudio ? 1.0 : 0, 0.01);
-    }
-
-    if (player.readyState >= 1) {
-      st.pendingSeekSec = null;
-      player.currentTime = 0;
-    } else {
-      st.pendingSeekSec = 0;
-    }
-
     el.previewEmptyOverlay.classList.add('hidden');
     el.previewClipBadge.classList.add('source-mode');
     setPreviewClipBadge(`SOURCE • ${src.name}`);
     if (el.sourceProgressBarWrap) el.sourceProgressBarWrap.classList.remove('hidden');
 
+    const url = `/api/projects/${state.project.id}/stream/${src.id}`;
+
+    if (src.mediaType === 'audio') {
+      el.videoPlayerA.pause();
+      el.videoPlayerB.pause();
+      el.videoPlayerA.classList.remove('active', 'blending');
+      el.videoPlayerB.classList.remove('active', 'blending');
+      if (state.audioCtx) {
+        setSlotVideoGain('A', 0, 0.008);
+        setSlotVideoGain('B', 0, 0.008);
+        if (state.sourceAudioGain) {
+          state.sourceAudioGain.gain.setTargetAtTime(1.0, state.audioCtx.currentTime, 0.01);
+        }
+      }
+      if (el.sourceAudioTitle) el.sourceAudioTitle.textContent = src.name;
+      if (el.sourceAudioSub) {
+        const srK = Math.round((src.sampleRate || 48000) / 1000);
+        const chLabel = src.channels === 1 ? 'Mono' : 'Stereo';
+        el.sourceAudioSub.textContent = `${formatDurationShort(src.durationSec)} • ${srK}kHz ${chLabel}`;
+      }
+      if (el.sourceAudioOverlay) el.sourceAudioOverlay.classList.remove('hidden');
+
+      if (!state.peaksCache.has(src.id) && src.peaksUrl) {
+        fetch(src.peaksUrl)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data && Array.isArray(data.peaks)) {
+              state.peaksCache.set(src.id, data.peaks);
+              if (state.previewSourceId === src.id && state.previewSourceType === 'audio') {
+                drawSourceAudioPreviewWaveform(
+                  Number(el.sourceAudioPlayer?.currentTime) || 0,
+                  getSourcePreviewTotalSec()
+                );
+              }
+            }
+          })
+          .catch(() => {});
+      }
+
+      const audioPlayer = el.sourceAudioPlayer;
+      if (audioPlayer) {
+        const stAud = state.sourceAudioState;
+        if (stAud.sourceId !== src.id || stAud.streamUrl !== url) {
+          audioPlayer.pause();
+          audioPlayer.src = url;
+          audioPlayer.load();
+          stAud.sourceId = src.id;
+          stAud.streamUrl = url;
+        }
+        audioPlayer.playbackRate = 1.0;
+        audioPlayer.preservesPitch = true;
+        audioPlayer.muted = false;
+        audioPlayer.volume = 1.0;
+        if (audioPlayer.readyState >= 1) {
+          stAud.pendingSeekSec = null;
+          audioPlayer.currentTime = 0;
+        } else {
+          stAud.pendingSeekSec = 0;
+        }
+        audioPlayer.play().catch(() => {});
+      }
+    } else {
+      if (el.sourceAudioPlayer) {
+        el.sourceAudioPlayer.pause();
+      }
+      if (state.sourceAudioGain && state.audioCtx) {
+        state.sourceAudioGain.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.008);
+      }
+      if (el.sourceAudioOverlay) el.sourceAudioOverlay.classList.add('hidden');
+      if (el.previewStage) el.previewStage.style.background = '';
+
+      swapActiveVideoSlot('A');
+      el.videoPlayerB.pause();
+      el.videoPlayerB.classList.remove('active', 'blending');
+      if (state.videoGainB && state.audioCtx) {
+        setSlotVideoGain('B', 0, 0.008);
+      }
+
+      const player = el.videoPlayerA;
+      const st = state.slotState.A;
+      if (st.sourceId !== src.id || st.streamUrl !== url) {
+        player.pause();
+        player.src = url;
+        player.load();
+        st.sourceId = src.id;
+        st.streamUrl = url;
+      }
+      st.clipId = null;
+      st.preseekedSec = null;
+      player.style.transform = '';
+      player.style.filter = '';
+      updateSlotSvgMatrix('A', null);
+      player.playbackRate = 1.0;
+      player.preservesPitch = true;
+      player.muted = !src.hasAudio;
+      if (state.videoGainA && state.audioCtx) {
+        setSlotVideoGain('A', src.hasAudio ? 1.0 : 0, 0.01);
+      }
+
+      if (player.readyState >= 1) {
+        st.pendingSeekSec = null;
+        player.currentTime = 0;
+      } else {
+        st.pendingSeekSec = 0;
+      }
+      player.play().catch(() => {});
+    }
+
     el.playPauseIcon.textContent = 'pause';
     updateFullscreenHudPlayIcon();
     showFullscreenHudTemporarily();
 
-    if (player.readyState >= 2) {
-      player.play().catch(() => {});
-    }
     updateSourceProgressUI(0, getSourcePreviewTotalSec(), { forceSliderValue: true });
     state.sourcePreviewRafId = requestAnimationFrame(updateSourcePreviewLoop);
   }
@@ -6655,7 +6809,8 @@
       cancelAnimationFrame(state.sourcePreviewRafId);
       state.sourcePreviewRafId = null;
     }
-    el.videoPlayerA.pause();
+    const activePlayer = getActiveSourcePreviewPlayer();
+    if (activePlayer) activePlayer.pause();
     el.playPauseIcon.textContent = 'play_arrow';
     updateFullscreenHudPlayIcon();
     showFullscreenHudTemporarily();
@@ -6665,15 +6820,22 @@
   function resumeSourcePreview() {
     if (!state.previewSourceId) return;
     ensureAudioContext();
-    const player = el.videoPlayerA;
-    if (player.ended || (Number.isFinite(player.duration) && player.duration > 0 && player.currentTime >= player.duration - 0.02)) {
-      player.currentTime = 0;
+    const activePlayer = getActiveSourcePreviewPlayer();
+    if (!activePlayer) return;
+    if (state.previewSourceType === 'audio' && state.sourceAudioGain && state.audioCtx) {
+      state.sourceAudioGain.gain.setTargetAtTime(1.0, state.audioCtx.currentTime, 0.01);
+    }
+    if (
+      activePlayer.ended ||
+      (Number.isFinite(activePlayer.duration) && activePlayer.duration > 0 && activePlayer.currentTime >= activePlayer.duration - 0.02)
+    ) {
+      activePlayer.currentTime = 0;
     }
     state.sourcePreviewPlaying = true;
     el.playPauseIcon.textContent = 'pause';
     updateFullscreenHudPlayIcon();
     showFullscreenHudTemporarily();
-    player.play().catch(() => {});
+    activePlayer.play().catch(() => {});
     state.sourcePreviewRafId = requestAnimationFrame(updateSourcePreviewLoop);
   }
 
@@ -6684,19 +6846,26 @@
       state.sourcePreviewRafId = null;
     }
     state.previewSourceId = null;
+    state.previewSourceType = null;
     state.sourcePreviewPlaying = false;
     state.sourcePreviewScrubbing = false;
     state.sourcePreviewWasPlaying = false;
     el.videoPlayerA.pause();
+    if (el.sourceAudioPlayer) el.sourceAudioPlayer.pause();
+    if (state.sourceAudioGain && state.audioCtx) {
+      state.sourceAudioGain.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.008);
+    }
     state.slotState.A.clipId = null;
     state.slotState.A.preseekedSec = null;
+    state.sourceAudioState.pendingSeekSec = null;
+    if (el.sourceAudioOverlay) el.sourceAudioOverlay.classList.add('hidden');
     if (el.sourceProgressBarWrap) el.sourceProgressBarWrap.classList.add('hidden');
     el.previewClipBadge?.classList.remove('source-mode');
     el.playPauseIcon.textContent = 'play_arrow';
     updateFullscreenHudPlayIcon();
     drawVuMeter(true);
     updateSourcesPreviewHighlight();
-    updatePlayheadUI();
+    updatePlayheadUI(true);
     if (restorePreview) {
       syncPreviewAtCurrentFrame();
     }
@@ -6925,6 +7094,10 @@
         el.exportInterpNoteText.textContent =
           'FFmpeg Native reuses cached 48 fps clips and applies per-clip minterpolate AOBMC (scene-cut guarded) on uncached clips.';
       }
+      el.exportInterpNote.classList.toggle(
+        'is-rife',
+        targetFps === 48 && interpEngine === 'rife' && !el.exportInterpNote.classList.contains('warn')
+      );
     }
 
     el.exportCrfRow?.classList.toggle('hidden', rateMode !== 'crf');
@@ -7222,7 +7395,7 @@
           player.currentTime = pending;
           state.slotState[slot].pendingSeekSec = null;
         }
-        if (slot === 'A' && state.previewSourceId) {
+        if (slot === 'A' && state.previewSourceId && state.previewSourceType === 'video') {
           updateSourceProgressUI(player.currentTime || 0, getSourcePreviewTotalSec());
           if (state.sourcePreviewPlaying && player.paused) {
             player.play().catch(() => {});
@@ -7231,7 +7404,7 @@
       });
       if (slot === 'A') {
         player.addEventListener('ended', () => {
-          if (state.previewSourceId) {
+          if (state.previewSourceId && state.previewSourceType === 'video') {
             updateSourceProgressUI(getSourcePreviewTotalSec(), getSourcePreviewTotalSec(), { forceSliderValue: true });
             pauseSourcePreview();
           }
@@ -7239,9 +7412,45 @@
       }
     });
 
+    if (el.sourceAudioPlayer) {
+      el.sourceAudioPlayer.addEventListener('loadedmetadata', () => {
+        const pending = state.sourceAudioState?.pendingSeekSec;
+        if (pending !== null && pending !== undefined && !el.sourceAudioPlayer.seeking) {
+          el.sourceAudioPlayer.currentTime = pending;
+          state.sourceAudioState.pendingSeekSec = null;
+        }
+        if (state.previewSourceId && state.previewSourceType === 'audio') {
+          updateSourceProgressUI(el.sourceAudioPlayer.currentTime || 0, getSourcePreviewTotalSec());
+          if (state.sourcePreviewPlaying && el.sourceAudioPlayer.paused) {
+            el.sourceAudioPlayer.play().catch(() => {});
+          }
+        }
+      });
+      el.sourceAudioPlayer.addEventListener('ended', () => {
+        if (state.previewSourceId && state.previewSourceType === 'audio') {
+          updateSourceProgressUI(getSourcePreviewTotalSec(), getSourcePreviewTotalSec(), { forceSliderValue: true });
+          pauseSourcePreview();
+        }
+      });
+    }
+
     if (el.exitSourcePreviewBtn) {
       el.exitSourcePreviewBtn.onclick = () => exitSourcePreview({ restorePreview: true });
     }
+    const seekActiveSourcePreview = (targetSec) => {
+      if (!state.previewSourceId) return;
+      const totalSec = getSourcePreviewTotalSec();
+      const clampedSec = Math.max(0, Math.min(totalSec, Number(targetSec) || 0));
+      const activePlayer = getActiveSourcePreviewPlayer();
+      const pendingTarget = state.previewSourceType === 'audio' ? state.sourceAudioState : state.slotState.A;
+      if (activePlayer && activePlayer.readyState >= 1) {
+        activePlayer.currentTime = clampedSec;
+        if (pendingTarget) pendingTarget.pendingSeekSec = null;
+      } else if (pendingTarget) {
+        pendingTarget.pendingSeekSec = clampedSec;
+      }
+      updateSourceProgressUI(clampedSec, totalSec, { forceSliderValue: true });
+    };
     if (el.sourceProgressSlider) {
       const finishSourceScrub = () => {
         if (!state.sourcePreviewScrubbing) return;
@@ -7262,19 +7471,44 @@
       });
       el.sourceProgressSlider.addEventListener('input', () => {
         if (!state.previewSourceId) return;
-        const totalSec = getSourcePreviewTotalSec();
-        const targetSec = Math.max(0, Math.min(totalSec, Number(el.sourceProgressSlider.value) || 0));
-        if (el.videoPlayerA.readyState >= 1) {
-          el.videoPlayerA.currentTime = targetSec;
-          state.slotState.A.pendingSeekSec = null;
-        } else {
-          state.slotState.A.pendingSeekSec = targetSec;
-        }
-        updateSourceProgressUI(targetSec, totalSec, { forceSliderValue: true });
+        seekActiveSourcePreview(el.sourceProgressSlider.value);
       });
       el.sourceProgressSlider.addEventListener('pointerup', finishSourceScrub);
       el.sourceProgressSlider.addEventListener('change', finishSourceScrub);
       window.addEventListener('mouseup', finishSourceScrub);
+    }
+    if (el.sourceAudioWaveCanvas) {
+      const seekCanvasClientX = (clientX) => {
+        if (!state.previewSourceId || state.previewSourceType !== 'audio') return;
+        const rect = el.sourceAudioWaveCanvas.getBoundingClientRect();
+        const frac = rect.width > 0 ? Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) : 0;
+        seekActiveSourcePreview(frac * getSourcePreviewTotalSec());
+      };
+      el.sourceAudioWaveCanvas.addEventListener('pointerdown', (e) => {
+        if (!state.previewSourceId || state.previewSourceType !== 'audio') return;
+        e.preventDefault();
+        state.sourcePreviewScrubbing = true;
+        state.sourcePreviewWasPlaying = state.sourcePreviewPlaying;
+        if (state.sourcePreviewPlaying) {
+          pauseSourcePreview();
+        }
+        seekCanvasClientX(e.clientX);
+        const onMove = (me) => seekCanvasClientX(me.clientX);
+        const onUp = () => {
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          window.removeEventListener('pointercancel', onUp);
+          const shouldResume = state.sourcePreviewWasPlaying && Boolean(state.previewSourceId);
+          state.sourcePreviewScrubbing = false;
+          state.sourcePreviewWasPlaying = false;
+          if (shouldResume) {
+            resumeSourcePreview();
+          }
+        };
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
+      });
     }
 
     if (el.timelineSection) {
