@@ -1,11 +1,22 @@
 {
-  "version": "1.3.2",
+  "version": "1.4.0",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.4.0",
+      "type": "minor",
+      "date": "2026-12-10",
+      "title": "Slide Transitions, Fast Forward/Backward & 5px Video Filters Strip",
+      "changes": [
+        "Added Slide connection transitions (Slide Left, Slide Right, Slide Up, Slide Down) with simultaneous Video 1 out / Video 2 in cubic ease-in-out motion, 0.5s (12f) default duration, and adjustable overlap length",
+        "Added Fast Forward and Fast Backward connection effects featuring 4x speed-burst scrub with subtle motion blur and dipped Track 1 / A0 audio during bursts",
+        "Added a 5px Video Filters (FX) line directly above VID supporting Fog (with atmospheric mist veil), Sepia, and Black & White segments (1.0s default on click, click-and-drag move, and edge-drag resize with MagSnap) rendered live in preview and post-concat in FFmpeg export"
+      ]
+    },
     {
       "version": "1.3.2",
       "type": "tiny",

@@ -43,7 +43,20 @@ VIDEO_EXTENSIONS = {'.mp4', '.mov', '.mkv'}
 MANUAL_AUDIO_TRACK_KEYS = ('track2', 'track3', 'track4')
 AUDIO_TRACK_KEYS = ('track0', 'track2', 'track3', 'track4')
 ALL_TRACK_KEYS = ('track1', 'track0', 'track2', 'track3', 'track4')
-ALLOWED_TRACK_TRANSITIONS = {'transform', 'fade_black', 'fade_white'}
+FADE_TRANSITIONS = ('fade_black', 'fade_white')
+SLIDE_TRANSITIONS = ('slide_left', 'slide_right', 'slide_up', 'slide_down')
+ALLOWED_TRACK_TRANSITIONS = {
+    'transform',
+    'fade_black',
+    'fade_white',
+    'slide_left',
+    'slide_right',
+    'slide_up',
+    'slide_down',
+    'fast_forward',
+    'fast_backward',
+}
+ALLOWED_VIDEO_FILTERS = {'fog', 'sepia', 'bw'}
 ALLOWED_EXPORT_RESOLUTIONS = {'1920x1080', '1280x720', '2560x1440', '3840x2160'}
 ALLOWED_AUDIO_BITRATES = {'128k', '192k', '256k', '320k'}
 ALLOWED_TARGET_FPS = {24, 48}
@@ -68,7 +81,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.3.2',
+        'version': '1.4.0',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -77,7 +90,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.3.2').lstrip('vV').strip() or '1.3.2'
+                ver = str(data.get('version') or '1.4.0').lstrip('vV').strip() or '1.4.0'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -534,11 +547,25 @@ def clamp_hue_grade(val):
     return max(-180, min(180, n))
 
 
-def get_transition_net_delta(trans_type):
+def get_transition_net_delta(trans):
+    if not trans:
+        return 0
+    if isinstance(trans, dict):
+        trans_type = trans.get('type')
+        r = max(1, js_round(to_number(trans.get('rampFrames'), 1)))
+    else:
+        trans_type = trans
+        r = 1
     if trans_type == 'transform':
         return -1
-    if trans_type in ('fade_black', 'fade_white'):
+    if trans_type in FADE_TRANSITIONS:
         return 1
+    if trans_type in SLIDE_TRANSITIONS:
+        return -r
+    if trans_type == 'fast_forward':
+        return -6 * r
+    if trans_type == 'fast_backward':
+        return r
     return 0
 
 
@@ -584,7 +611,7 @@ def resolve_track1_layout_and_transitions(track1, raw_transitions):
         if isinstance(from_id, str) and isinstance(to_id, str):
             trans_map[from_id + '::' + to_id] = t
 
-    # First pass: fixed 1-frame footprint for eligible transforms so ramp caps see them
+    # First pass: validate per-type eligibility and assign fixed Transform footprints
     junction_raw = []
     for i in range(max(0, len(clips) - 1)):
         a = clips[i]
@@ -596,6 +623,7 @@ def resolve_track1_layout_and_transitions(track1, raw_transitions):
             junction_raw.append(None)
             continue
         c_type = candidate.get('type')
+        rf = js_round(to_number(candidate.get('rampFrames'), 0))
         if c_type == 'transform' and a['durationFrames'] >= 3 and b['durationFrames'] >= 3:
             junction_raw.append({
                 'fromClipId': a_id,
@@ -605,43 +633,101 @@ def resolve_track1_layout_and_transitions(track1, raw_transitions):
             })
             a['rightTransitionFrames'] = 1
             b['leftTransitionFrames'] = 1
-        elif c_type in ('fade_black', 'fade_white') and a['durationFrames'] >= 7 and b['durationFrames'] >= 7:
-            rf = js_round(to_number(candidate.get('rampFrames'), 1))
+        elif c_type in FADE_TRANSITIONS and a['durationFrames'] >= 7 and b['durationFrames'] >= 7:
             junction_raw.append({
                 'fromClipId': a_id,
                 'toClipId': b_id,
                 'type': c_type,
                 'rampFrames': max(1, rf if rf > 0 else 1),
             })
+        elif c_type in SLIDE_TRANSITIONS and a['durationFrames'] >= 4 and b['durationFrames'] >= 4:
+            junction_raw.append({
+                'fromClipId': a_id,
+                'toClipId': b_id,
+                'type': c_type,
+                'rampFrames': max(2, min(48, rf if rf > 0 else 12)),
+            })
+        elif c_type == 'fast_forward' and a['durationFrames'] >= 9 and b['durationFrames'] >= 9:
+            junction_raw.append({
+                'fromClipId': a_id,
+                'toClipId': b_id,
+                'type': 'fast_forward',
+                'rampFrames': max(2, min(12, rf if rf > 0 else 4)),
+            })
+        elif c_type == 'fast_backward' and a['durationFrames'] >= 8 and b['durationFrames'] >= 1:
+            junction_raw.append({
+                'fromClipId': a_id,
+                'toClipId': b_id,
+                'type': 'fast_backward',
+                'rampFrames': max(2, min(16, rf if rf > 0 else 6)),
+            })
         else:
             junction_raw.append(None)
 
-    # Second pass: clamp fade rampFrames leaving >= 1 body frame per clip
+    # Second pass: clamp transition footprints leaving >= 1 body frame per clip
     resolved_transitions = []
     for i, t in enumerate(junction_raw):
         if not t:
             resolved_transitions.append(None)
             continue
-        if t['type'] == 'transform':
+        t_type = t['type']
+        if t_type == 'transform':
             resolved_transitions.append(t)
             continue
         a = clips[i]
         b = clips[i + 1]
+        if t_type == 'fast_backward':
+            max_fb = min(16, a['durationFrames'] // 4)
+            if max_fb < 2:
+                resolved_transitions.append(None)
+                continue
+            ramp = max(2, min(t['rampFrames'], max_fb))
+            resolved_t = dict(t)
+            resolved_t['rampFrames'] = ramp
+            resolved_transitions.append(resolved_t)
+            continue
+
         b_next = junction_raw[i + 1] if (i + 1) < len(junction_raw) else None
-        if b_next and b_next['type'] in ('fade_black', 'fade_white'):
-            b_reserved_right = 1
+        b_reserved_right = b['rightTransitionFrames']
+        if b_next:
+            nt = b_next['type']
+            if nt in FADE_TRANSITIONS:
+                b_reserved_right = 1
+            elif nt in SLIDE_TRANSITIONS:
+                b_reserved_right = 2
+            elif nt == 'fast_forward':
+                b_reserved_right = 8
+        avail_a = a['durationFrames'] - 1 - a['leftTransitionFrames']
+        avail_b = b['durationFrames'] - 1 - b_reserved_right
+
+        if t_type in FADE_TRANSITIONS:
+            max_ramp = min(avail_a, avail_b)
+            if max_ramp < 1:
+                resolved_transitions.append(None)
+                continue
+            ramp = max(1, min(t['rampFrames'], max_ramp))
+            a['rightTransitionFrames'] = ramp
+            b['leftTransitionFrames'] = ramp
+        elif t_type in SLIDE_TRANSITIONS:
+            max_ramp = min(48, avail_a, avail_b)
+            if max_ramp < 2:
+                resolved_transitions.append(None)
+                continue
+            ramp = max(2, min(t['rampFrames'], max_ramp))
+            a['rightTransitionFrames'] = ramp
+            b['leftTransitionFrames'] = ramp
+        elif t_type == 'fast_forward':
+            max_ramp = min(12, avail_a // 4, avail_b // 4)
+            if max_ramp < 2:
+                resolved_transitions.append(None)
+                continue
+            ramp = max(2, min(t['rampFrames'], max_ramp))
+            a['rightTransitionFrames'] = 4 * ramp
+            b['leftTransitionFrames'] = 4 * ramp
         else:
-            b_reserved_right = b['rightTransitionFrames']
-        max_ramp = min(
-            a['durationFrames'] - 1 - a['leftTransitionFrames'],
-            b['durationFrames'] - 1 - b_reserved_right,
-        )
-        if max_ramp < 1:
             resolved_transitions.append(None)
             continue
-        ramp = max(1, min(t['rampFrames'], max_ramp))
-        a['rightTransitionFrames'] = ramp
-        b['leftTransitionFrames'] = ramp
+
         resolved_t = dict(t)
         resolved_t['rampFrames'] = ramp
         resolved_transitions.append(resolved_t)
@@ -651,7 +737,7 @@ def resolve_track1_layout_and_transitions(track1, raw_transitions):
         clip['timelineStartFrame'] = cursor_frames
         cursor_frames += clip['durationFrames']
         if i < len(resolved_transitions) and resolved_transitions[i]:
-            cursor_frames += get_transition_net_delta(resolved_transitions[i]['type'])
+            cursor_frames += get_transition_net_delta(resolved_transitions[i])
 
     return {
         'clips': clips,
@@ -770,9 +856,34 @@ def normalize_project_data(project):
                 and isinstance(t.get('toClipId'), str)
                 and t.get('type') in ALLOWED_TRACK_TRANSITIONS
             ):
-                norm_trans.append(t)
+                tc = dict(t)
+                tc['rampFrames'] = max(1, js_round(to_number(t.get('rampFrames'), 1)))
+                norm_trans.append(tc)
     project['transitions'] = norm_trans
+    project['filters'] = normalize_video_filters(project.get('filters'))
     return project
+
+
+def normalize_video_filters(raw):
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        f_type = str(item.get('type') or '').strip().lower()
+        if f_type not in ALLOWED_VIDEO_FILTERS:
+            continue
+        fid = str(item.get('id') or '').strip() or generate_id('flt', 5)
+        start_f = max(0, js_round(to_number(item.get('startFrame'), 0)))
+        dur_f = max(1, js_round(to_number(item.get('durationFrames'), FPS)))
+        out.append({
+            'id': fid,
+            'type': f_type,
+            'startFrame': start_f,
+            'durationFrames': dur_f,
+        })
+    return out
 
 
 def compute_track1_duration_frames(track1, transitions=None):
@@ -805,6 +916,7 @@ def make_default_project(project_id, name, target_fps=24, interpolation_engine='
             'track4': [],
         },
         'transitions': [],
+        'filters': [],
     }
 
 
@@ -1537,6 +1649,26 @@ def build_export_pipeline(project, paths_obj, options):
         if isinstance(c, dict) and isinstance(c.get('linkedVideoClipId'), str) and c.get('linkedVideoClipId')
     }
 
+    # Track 1 & linked A0 audio dip windows during fast_forward bursts
+    ff_audio_bounds_by_video_id = {}
+    for idx_c, v_clip in enumerate(t1_resolved):
+        vid = v_clip.get('id')
+        if not vid:
+            continue
+        mute_before = None
+        mute_after = None
+        prev_t = junction_transitions[idx_c - 1] if idx_c > 0 else None
+        next_t = junction_transitions[idx_c] if idx_c < len(junction_transitions) else None
+        if prev_t and prev_t['type'] == 'fast_forward':
+            mute_before = v_clip['timelineStartFrame'] + 4 * prev_t['rampFrames']
+        if next_t and next_t['type'] == 'fast_forward':
+            mute_after = v_clip['timelineStartFrame'] + v_clip['durationFrames'] - 4 * next_t['rampFrames']
+        if mute_before is not None or mute_after is not None:
+            ff_audio_bounds_by_video_id[vid] = {
+                'muteBeforeFrame': mute_before,
+                'muteAfterFrame': mute_after,
+            }
+
     # Collect active audio segments from unlinked Track 1 clips and Tracks A0, A1, A2, A3
     audio_jobs = []
     for clip in t1_resolved:
@@ -1553,6 +1685,7 @@ def build_export_pipeline(project, paths_obj, options):
                 'inFrame': clip['inFrame'],
                 'outFrame': clip['outFrame'],
                 'timelineStartFrame': clip['timelineStartFrame'],
+                'ffBounds': ff_audio_bounds_by_video_id.get(clip.get('id')),
                 'volume': vol,
                 'fadeInSec': max(0.0, to_number(clip.get('fadeInSec'), 0.0)),
                 'fadeOutSec': max(0.0, to_number(clip.get('fadeOutSec'), 0.0)),
@@ -1567,7 +1700,7 @@ def build_export_pipeline(project, paths_obj, options):
                 continue
             if bool(clip.get('muted')):
                 continue
-            start_frame = max(0, js_round(to_number(clip.get('timelineStartFrame'), 0)))
+            start_frame = js_round(to_number(clip.get('timelineStartFrame'), 0)) if tk == 'track0' else max(0, js_round(to_number(clip.get('timelineStartFrame'), 0)))
             if start_frame >= total_track1_frames:
                 continue
             src_id = clip.get('sourceId')
@@ -1587,6 +1720,8 @@ def build_export_pipeline(project, paths_obj, options):
             out_frame = max(in_frame + 1, js_round(raw_out if raw_out > 0 else in_frame + 1))
             raw_sp = to_number(clip.get('speed'), 1.0)
             sp = raw_sp if raw_sp > 0 else 1.0
+            linked_vid = clip.get('linkedVideoClipId')
+            ff_bounds = ff_audio_bounds_by_video_id.get(linked_vid) if (tk == 'track0' and isinstance(linked_vid, str)) else None
             audio_jobs.append({
                 'clip': clip,
                 'source': source,
@@ -1596,6 +1731,7 @@ def build_export_pipeline(project, paths_obj, options):
                 'inFrame': in_frame,
                 'outFrame': out_frame,
                 'timelineStartFrame': start_frame,
+                'ffBounds': ff_bounds,
                 'volume': vol,
                 'fadeInSec': max(0.0, to_number(clip.get('fadeInSec'), 0.0)),
                 'fadeOutSec': max(0.0, to_number(clip.get('fadeOutSec'), 0.0)),
@@ -1722,7 +1858,9 @@ def build_export_pipeline(project, paths_obj, options):
         right_out = clip['rightTransitionFrames'] * fps_mult
         has_left = left_out > 0
         has_right = right_out > 0
-        slice_count = (1 if has_left else 0) + 1 + (1 if has_right else 0)
+        out_trans_i = junction_transitions[i] if i < len(junction_transitions) else None
+        has_fb_right = bool(out_trans_i and out_trans_i['type'] == 'fast_backward')
+        slice_count = (1 if has_left else 0) + 1 + (1 if has_right else 0) + (1 if has_fb_right else 0)
 
         if slice_count == 1:
             filter_lines.append('{}{}[v_body_{}]'.format(in_pad, ','.join(parts), i))
@@ -1737,6 +1875,8 @@ def build_export_pipeline(project, paths_obj, options):
         split_pads.append('[vsp_b_{}]'.format(i))
         if has_right:
             split_pads.append('[vsp_r_{}]'.format(i))
+        if has_fb_right:
+            split_pads.append('[vsp_fb_{}]'.format(i))
         filter_lines.append('{}split={}{}'.format(norm_pad, slice_count, ''.join(split_pads)))
 
         left_end = left_out
@@ -1744,7 +1884,7 @@ def build_export_pipeline(project, paths_obj, options):
 
         if has_left:
             in_trans = junction_transitions[i - 1]
-            if in_trans and in_trans['type'] in ('fade_black', 'fade_white'):
+            if in_trans and in_trans['type'] in FADE_TRANSITIONS:
                 fade_color = 'white' if in_trans['type'] == 'fade_white' else 'black'
                 ramp = left_end
                 filter_lines.append(
@@ -1768,9 +1908,8 @@ def build_export_pipeline(project, paths_obj, options):
         )
 
         if has_right:
-            out_trans = junction_transitions[i]
-            if out_trans and out_trans['type'] in ('fade_black', 'fade_white'):
-                fade_color = 'white' if out_trans['type'] == 'fade_white' else 'black'
+            if out_trans_i and out_trans_i['type'] in FADE_TRANSITIONS:
+                fade_color = 'white' if out_trans_i['type'] == 'fade_white' else 'black'
                 ramp = right_out
                 filter_lines.append(
                     '[vsp_r_{i}]trim=start_frame={rs}:end_frame={dur},setpts=PTS-STARTPTS,'
@@ -1786,12 +1925,24 @@ def build_export_pipeline(project, paths_obj, options):
                     )
                 )
 
+        if has_fb_right:
+            fb_out = out_trans_i['rampFrames'] * fps_mult
+            fb_src_span = 4 * fb_out
+            fb_start = max(0, dur_out - fb_src_span)
+            filter_lines.append(
+                "[vsp_fb_{i}]trim=start_frame={fs}:end_frame={dur},setpts=PTS-STARTPTS,"
+                "reverse,setpts=PTS-STARTPTS,tmix=frames=3:weights='1 2 1',setpts=0.25*PTS,"
+                "fps={fps},trim=start_frame=0:end_frame={fout},setpts=PTS-STARTPTS[v_fb_{i}]".format(
+                    i=i, fs=fb_start, dur=dur_out, fps=out_fps, fout=fb_out
+                )
+            )
+
     # Assemble ordered video segments across clips and junctions
     v_concat_pads = []
     for i in range(len(t1_resolved)):
         if i > 0:
             prev_trans = junction_transitions[i - 1]
-            if prev_trans and prev_trans['type'] in ('fade_black', 'fade_white'):
+            if prev_trans and prev_trans['type'] in FADE_TRANSITIONS:
                 v_concat_pads.append('[v_left_{}]'.format(i))
         v_concat_pads.append('[v_body_{}]'.format(i))
         if i < len(t1_resolved) - 1:
@@ -1803,7 +1954,7 @@ def build_export_pipeline(project, paths_obj, options):
                     )
                 )
                 v_concat_pads.append('[vtrans_{}]'.format(i))
-            elif next_trans and next_trans['type'] in ('fade_black', 'fade_white'):
+            elif next_trans and next_trans['type'] in FADE_TRANSITIONS:
                 fade_color = 'white' if next_trans['type'] == 'fade_white' else 'black'
                 filter_lines.append(
                     'color=c={}:s={}x{}:r={}:d=0.1,trim=start_frame=0:end_frame={},'
@@ -1812,11 +1963,94 @@ def build_export_pipeline(project, paths_obj, options):
                     )
                 )
                 v_concat_pads.extend(['[v_right_{}]'.format(i), '[vcenter_{}]'.format(i)])
+            elif next_trans and next_trans['type'] in SLIDE_TRANSITIONS:
+                n_frames = next_trans['rampFrames'] * fps_mult
+                d1 = n_frames + 1
+                ease_expr = "if(lt((n+1)/{d1},0.5),4*pow((n+1)/{d1},3),1-pow(-2*(n+1)/{d1}+2,3)/2)".format(d1=d1)
+                nt_type = next_trans['type']
+                if nt_type == 'slide_left':
+                    filter_lines.append(
+                        "[v_right_{i}][v_left_{n}]hstack=inputs=2,crop=w={w}:h={h}:x='{w}*({ease})':y=0,setpts=PTS-STARTPTS[vtrans_{i}]".format(
+                            i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr
+                        )
+                    )
+                elif nt_type == 'slide_right':
+                    filter_lines.append(
+                        "[v_left_{n}][v_right_{i}]hstack=inputs=2,crop=w={w}:h={h}:x='{w}*(1-({ease}))':y=0,setpts=PTS-STARTPTS[vtrans_{i}]".format(
+                            i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr
+                        )
+                    )
+                elif nt_type == 'slide_up':
+                    filter_lines.append(
+                        "[v_right_{i}][v_left_{n}]vstack=inputs=2,crop=w={w}:h={h}:x=0:y='{h}*({ease})',setpts=PTS-STARTPTS[vtrans_{i}]".format(
+                            i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr
+                        )
+                    )
+                else:
+                    filter_lines.append(
+                        "[v_left_{n}][v_right_{i}]vstack=inputs=2,crop=w={w}:h={h}:x=0:y='{h}*(1-({ease}))',setpts=PTS-STARTPTS[vtrans_{i}]".format(
+                            i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr
+                        )
+                    )
+                v_concat_pads.append('[vtrans_{}]'.format(i))
+            elif next_trans and next_trans['type'] == 'fast_forward':
+                half_out = next_trans['rampFrames'] * fps_mult
+                filter_lines.append(
+                    "[v_right_{i}]tmix=frames=3:weights='1 2 1',setpts=0.25*PTS,fps={fps},trim=start_frame=0:end_frame={ho},setpts=PTS-STARTPTS[vff_a_{i}]".format(
+                        i=i, fps=out_fps, ho=half_out
+                    )
+                )
+                filter_lines.append(
+                    "[v_left_{n}]tmix=frames=3:weights='1 2 1',setpts=0.25*PTS,fps={fps},trim=start_frame=0:end_frame={ho},setpts=PTS-STARTPTS[vff_b_{i}]".format(
+                        i=i, n=i + 1, fps=out_fps, ho=half_out
+                    )
+                )
+                v_concat_pads.extend(['[vff_a_{}]'.format(i), '[vff_b_{}]'.format(i)])
+            elif next_trans and next_trans['type'] == 'fast_backward':
+                v_concat_pads.append('[v_fb_{}]'.format(i))
+
+    # Post-concat global Video Filters strip (Fog, Sepia, Black & White)
+    norm_filters = normalize_video_filters(project.get('filters'))
+    filter_intervals = {'fog': [], 'sepia': [], 'bw': []}
+    for flt in norm_filters:
+        s_f = max(0, flt['startFrame'])
+        e_f = min(total_track1_frames, flt['startFrame'] + flt['durationFrames'])
+        if e_f <= s_f or total_track1_frames <= 0:
+            continue
+        t0 = s_f / float(FPS)
+        t1 = max(t0 + 0.001, (e_f - 0.05) / float(FPS))
+        filter_intervals[flt['type']].append('between(t,{:.6f},{:.6f})'.format(t0, t1))
+
+    sepia_expr = '+'.join(filter_intervals['sepia'])
+    bw_expr = '+'.join(filter_intervals['bw'])
+    fog_expr = '+'.join(filter_intervals['fog'])
+    has_any_filter = bool(sepia_expr or bw_expr or fog_expr)
+    v_concat_out = '[vout_raw]' if has_any_filter else '[vout]'
 
     if len(v_concat_pads) == 1:
-        filter_lines.append('{}null[vout]'.format(v_concat_pads[0]))
+        filter_lines.append('{}null{}'.format(v_concat_pads[0], v_concat_out))
     else:
-        filter_lines.append('{}concat=n={}:v=1:a=0[vout]'.format(''.join(v_concat_pads), len(v_concat_pads)))
+        filter_lines.append('{}concat=n={}:v=1:a=0{}'.format(''.join(v_concat_pads), len(v_concat_pads), v_concat_out))
+
+    if has_any_filter:
+        fx_chain = []
+        if sepia_expr:
+            fx_chain.append("colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131:0:enable='{}'".format(sepia_expr))
+        if bw_expr:
+            fx_chain.append("hue=s=0:enable='{}'".format(bw_expr))
+        if fog_expr:
+            fx_chain.append("eq=brightness=0.08:contrast=0.76:saturation=0.68:enable='{}'".format(fog_expr))
+            filter_lines.append('[vout_raw]{},format=yuv420p[v_fog_base]'.format(','.join(fx_chain)))
+            filter_lines.append(
+                "color=c=black@0.0:s=160x90:r={fps}:d=0.1,format=rgba,"
+                "geq=r='220':g='232':b='244':a='clip(255*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,165)',"
+                "trim=start_frame=0:end_frame=1,scale={w}:{h}:flags=bilinear[v_fog_veil]".format(
+                    fps=out_fps, w=out_w, h=out_h
+                )
+            )
+            filter_lines.append("[v_fog_base][v_fog_veil]overlay=0:0:repeatlast=1:enable='{}',format=yuv420p[vout]".format(fog_expr))
+        else:
+            filter_lines.append('[vout_raw]{},format=yuv420p[vout]'.format(','.join(fx_chain)))
 
     # Audio filter chains (48kHz stereo, exact sample trim, fades, adelay, amix + alimiter)
     a_seg_pads = []
@@ -1833,7 +2067,7 @@ def build_export_pipeline(project, paths_obj, options):
 
         fade_in = min(aj['fadeInSec'], clip_dur_sec)
         fade_out = min(aj['fadeOutSec'], max(0.0, clip_dur_sec - fade_in))
-        delay_ms = max(0, js_round((aj['timelineStartFrame'] / float(FPS)) * 1000.0))
+        raw_start_frame = aj['timelineStartFrame']
 
         parts = [
             'aresample={}'.format(SAMPLE_RATE),
@@ -1856,8 +2090,25 @@ def build_export_pipeline(project, paths_obj, options):
         if fade_out > 0.001:
             fade_out_start = max(0.0, clip_dur_sec - fade_out)
             parts.append('afade=t=out:st={:.3f}:d={:.3f}'.format(fade_out_start, fade_out))
-        if delay_ms > 0:
-            parts.append('adelay={}|{}'.format(delay_ms, delay_ms))
+        if raw_start_frame < 0:
+            skip_sec = (-raw_start_frame) / float(FPS)
+            parts.extend(['atrim=start={:.6f}'.format(skip_sec), 'asetpts=PTS-STARTPTS'])
+        elif raw_start_frame > 0:
+            delay_ms = max(0, js_round((raw_start_frame / float(FPS)) * 1000.0))
+            if delay_ms > 0:
+                parts.append('adelay={}|{}'.format(delay_ms, delay_ms))
+
+        ff_bounds = aj.get('ffBounds')
+        if isinstance(ff_bounds, dict):
+            mute_exprs = []
+            mb_f = ff_bounds.get('muteBeforeFrame')
+            ma_f = ff_bounds.get('muteAfterFrame')
+            if mb_f is not None and mb_f > 0:
+                mute_exprs.append('lt(t,{:.6f})'.format(max(0.0, (mb_f - 0.05) / float(FPS))))
+            if ma_f is not None:
+                mute_exprs.append('gte(t,{:.6f})'.format(max(0.0, (ma_f - 0.05) / float(FPS))))
+            if mute_exprs:
+                parts.append("volume=0:enable='{}'".format('+'.join(mute_exprs)))
 
         filter_lines.append('{}{}{}'.format(in_pad, ','.join(parts), out_pad))
         a_seg_pads.append(out_pad)
@@ -3535,6 +3786,11 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     if isinstance(payload.get('transitions'), list)
                     else (existing.get('transitions') or [])
                 )
+                merged['filters'] = (
+                    payload['filters']
+                    if isinstance(payload.get('filters'), list)
+                    else (existing.get('filters') or [])
+                )
                 merged['trackMuted'] = normalize_track_muted(
                     payload['trackMuted']
                     if isinstance(payload.get('trackMuted'), dict)
@@ -3856,6 +4112,21 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                         new_trans['fromClipId'] = f_id
                         new_trans['toClipId'] = t_id
                         dst_proj['transitions'].append(new_trans)
+
+                if not isinstance(dst_proj.get('filters'), list):
+                    dst_proj['filters'] = []
+                for flt in (src_proj.get('filters') or []):
+                    if not isinstance(flt, dict):
+                        continue
+                    f_type = str(flt.get('type') or '').strip().lower()
+                    if f_type not in ALLOWED_VIDEO_FILTERS:
+                        continue
+                    dst_proj['filters'].append({
+                        'id': generate_id('flt', 5),
+                        'type': f_type,
+                        'startFrame': max(0, js_round(to_number(flt.get('startFrame'), 0))) + offset_frames,
+                        'durationFrames': max(1, js_round(to_number(flt.get('durationFrames'), FPS))),
+                    })
 
                 resolved_t1 = resolve_track1_layout_and_transitions(
                     dst_tracks['track1'],

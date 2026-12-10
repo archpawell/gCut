@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261209b" />
+  <link rel="stylesheet" href="/styles.css?v=20261210a" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -28,7 +28,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.3.2</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.4.0</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -178,9 +178,12 @@
           <div class="stage-wrapper">
             <div id="previewFullscreenContainer" class="preview-fullscreen-container">
               <div id="previewStage" class="preview-stage">
-                <video id="videoPlayerA" class="stage-video active" playsinline preload="auto"></video>
-                <video id="videoPlayerB" class="stage-video" playsinline preload="auto"></video>
+                <div id="previewVideoLayer" class="preview-video-layer">
+                  <video id="videoPlayerA" class="stage-video active" playsinline preload="auto"></video>
+                  <video id="videoPlayerB" class="stage-video" playsinline preload="auto"></video>
+                </div>
                 <audio id="sourceAudioPlayer" preload="auto"></audio>
+                <div id="previewFilterOverlay" class="preview-filter-overlay"></div>
                 <div id="previewTransitionOverlay" class="preview-transition-overlay"></div>
                 <div id="previewEmptyOverlay" class="preview-empty">
                   <span class="material-symbols-rounded">videocam_off</span>
@@ -452,6 +455,19 @@
           </label>
         </div>
 
+        <!-- Video Filter Segment Inspector (5px FX Strip) -->
+        <div id="filterInspectorGroup" class="inspector-group hidden">
+          <label class="ctrl-label">
+            <span>Filter Type</span>
+            <select id="filterTypeSelect" class="select-sm">
+              <option value="fog">Fog</option>
+              <option value="sepia">Sepia</option>
+              <option value="bw">Black &amp; White</option>
+            </select>
+          </label>
+          <span class="inspector-sub">Drag bar to move • Drag edges to resize</span>
+        </div>
+
         <div class="inspector-actions">
           <button id="deleteClipBtn" class="btn btn-danger btn-sm" title="Delete Selected Clip (Delete / Backspace)">
             <span class="material-symbols-rounded">delete</span>
@@ -484,6 +500,9 @@
         <!-- Track Headers -->
         <div class="track-headers">
           <div class="ruler-corner">24fps</div>
+          <div class="track-header track-header-fx">
+            <button id="trackBtnFx" type="button" class="track-btn badge-fx" title="Video Filters (Fog, Sepia, Black &amp; White) — Click to add 1s filter at playhead">FX</button>
+          </div>
           <div class="track-header track-header-v1">
             <button id="trackBtnV1" type="button" class="track-btn badge-v1" title="Video Track (Magnetic Ripple)">VID</button>
           </div>
@@ -506,6 +525,9 @@
           <div id="timelineInner" class="timeline-inner">
             <canvas id="timelineRuler" class="timeline-ruler" height="28"></canvas>
 
+            <div id="filterLane" class="track-lane track-lane-fx" data-track="filters" title="Video Filters Line — Click to add Fog, Sepia, or Black &amp; White">
+              <div class="fx-lane-rail"></div>
+            </div>
             <div id="track1Lane" class="track-lane track-lane-v1" data-track="track1">
               <div class="lane-drop-hint">Drop Video Clips Here (Sequential Magnetic Track)</div>
             </div>
@@ -1058,10 +1080,58 @@
           <small id="transOptFadeWhiteHint">Symmetrical ramp + 1f white (+1f duration)</small>
         </span>
       </button>
+      <div class="transition-section-label">Slide (Simultaneous Push)</div>
+      <div class="transition-grid-2">
+        <button type="button" id="transOptSlideLeftBtn" class="transition-opt-btn" data-transition-type="slide_left">
+          <span class="material-symbols-rounded">arrow_back</span>
+          <span class="transition-opt-text">
+            <strong>Slide Left</strong>
+            <small id="transOptSlideLeftHint">Push left</small>
+          </span>
+        </button>
+        <button type="button" id="transOptSlideRightBtn" class="transition-opt-btn" data-transition-type="slide_right">
+          <span class="material-symbols-rounded">arrow_forward</span>
+          <span class="transition-opt-text">
+            <strong>Slide Right</strong>
+            <small id="transOptSlideRightHint">Push right</small>
+          </span>
+        </button>
+        <button type="button" id="transOptSlideUpBtn" class="transition-opt-btn" data-transition-type="slide_up">
+          <span class="material-symbols-rounded">arrow_upward</span>
+          <span class="transition-opt-text">
+            <strong>Slide Up</strong>
+            <small id="transOptSlideUpHint">Push up</small>
+          </span>
+        </button>
+        <button type="button" id="transOptSlideDownBtn" class="transition-opt-btn" data-transition-type="slide_down">
+          <span class="material-symbols-rounded">arrow_downward</span>
+          <span class="transition-opt-text">
+            <strong>Slide Down</strong>
+            <small id="transOptSlideDownHint">Push down</small>
+          </span>
+        </button>
+      </div>
+      <div class="transition-section-label">Speed Burst (4x Motion Blur)</div>
+      <div class="transition-grid-2">
+        <button type="button" id="transOptFastForwardBtn" class="transition-opt-btn" data-transition-type="fast_forward">
+          <span class="material-symbols-rounded">fast_forward</span>
+          <span class="transition-opt-text">
+            <strong>Fast Forward</strong>
+            <small id="transOptFastForwardHint">4x tail + head</small>
+          </span>
+        </button>
+        <button type="button" id="transOptFastBackwardBtn" class="transition-opt-btn" data-transition-type="fast_backward">
+          <span class="material-symbols-rounded">fast_rewind</span>
+          <span class="transition-opt-text">
+            <strong>Fast Backward</strong>
+            <small id="transOptFastBackwardHint">4x rewind burst</small>
+          </span>
+        </button>
+      </div>
     </div>
     <div id="transitionRampRow" class="transition-ramp-row hidden">
       <div class="transition-ramp-label">
-        <span>Ramp (each side)</span>
+        <span id="transitionRampLabelText">Ramp (each side)</span>
         <small id="transitionRampMaxHint">Max: 1f</small>
       </div>
       <div class="transition-ramp-controls">
@@ -1071,6 +1141,23 @@
         <span class="transition-ramp-unit">f</span>
       </div>
     </div>
+  </div>
+
+  <!-- Video Filters (FX) Add Menu Popover -->
+  <div id="fxMenuPopover" class="fx-menu-popover hidden" role="menu" aria-label="Add Video Filter">
+    <div class="fx-menu-header">Add Video Filter (+1.0s)</div>
+    <button id="fxAddFogBtn" type="button" class="context-menu-btn" role="menuitem" data-filter-type="fog">
+      <span class="fx-swatch fx-fog"></span>
+      <span>Fog (Mist Veil)</span>
+    </button>
+    <button id="fxAddSepiaBtn" type="button" class="context-menu-btn" role="menuitem" data-filter-type="sepia">
+      <span class="fx-swatch fx-sepia"></span>
+      <span>Sepia</span>
+    </button>
+    <button id="fxAddBwBtn" type="button" class="context-menu-btn" role="menuitem" data-filter-type="bw">
+      <span class="fx-swatch fx-bw"></span>
+      <span>Black &amp; White</span>
+    </button>
   </div>
 
   <!-- Modal 9B: Add Project to Marked (3-Circle) Target Project -->
@@ -1127,7 +1214,7 @@
         <div class="modal-title-row">
           <span class="material-symbols-rounded" style="color:var(--accent-blue)">history_edu</span>
           <h3 id="changelogModalTitle">gCut Changelog</h3>
-          <span id="changelogCurrentPill" class="version-pill">v1.3.2</span>
+          <span id="changelogCurrentPill" class="version-pill">v1.4.0</span>
         </div>
         <button id="closeChangelogModalBtn" type="button" class="icon-btn icon-btn-sm" title="Close">
           <span class="material-symbols-rounded">close</span>
@@ -1229,6 +1316,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261209b"></script>
+  <script src="/app.js?v=20261210a"></script>
 </body>
 </html>
