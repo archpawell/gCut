@@ -81,7 +81,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.4.0',
+        'version': '1.4.1',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -90,7 +90,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.4.0').lstrip('vV').strip() or '1.4.0'
+                ver = str(data.get('version') or '1.4.1').lstrip('vV').strip() or '1.4.1'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -864,6 +864,18 @@ def normalize_project_data(project):
     return project
 
 
+def normalize_filter_opacity(val):
+    if val is None or val == '' or isinstance(val, bool):
+        return 100
+    try:
+        n = float(val)
+    except (TypeError, ValueError):
+        return 100
+    if not math.isfinite(n):
+        return 100
+    return max(0, min(100, js_round(n / 5.0) * 5))
+
+
 def normalize_video_filters(raw):
     if not isinstance(raw, list):
         return []
@@ -882,6 +894,7 @@ def normalize_video_filters(raw):
             'type': f_type,
             'startFrame': start_f,
             'durationFrames': dur_f,
+            'opacity': normalize_filter_opacity(item.get('opacity')),
         })
     return out
 
@@ -2009,22 +2022,25 @@ def build_export_pipeline(project, paths_obj, options):
             elif next_trans and next_trans['type'] == 'fast_backward':
                 v_concat_pads.append('[v_fb_{}]'.format(i))
 
-    # Post-concat global Video Filters strip (Fog, Sepia, Black & White)
+    # Post-concat global Video Filters strip (Fog, Sepia, Black & White with 0-100% opacity)
     norm_filters = normalize_video_filters(project.get('filters'))
-    filter_intervals = {'fog': [], 'sepia': [], 'bw': []}
+    filter_by_op = {'fog': {}, 'sepia': {}, 'bw': {}}
     for flt in norm_filters:
+        op = flt.get('opacity', 100)
+        if op <= 0:
+            continue
         s_f = max(0, flt['startFrame'])
         e_f = min(total_track1_frames, flt['startFrame'] + flt['durationFrames'])
         if e_f <= s_f or total_track1_frames <= 0:
             continue
         t0 = s_f / float(FPS)
         t1 = max(t0 + 0.001, (e_f - 0.05) / float(FPS))
-        filter_intervals[flt['type']].append('between(t,{:.6f},{:.6f})'.format(t0, t1))
+        filter_by_op[flt['type']].setdefault(op, []).append('between(t,{:.6f},{:.6f})'.format(t0, t1))
 
-    sepia_expr = '+'.join(filter_intervals['sepia'])
-    bw_expr = '+'.join(filter_intervals['bw'])
-    fog_expr = '+'.join(filter_intervals['fog'])
-    has_any_filter = bool(sepia_expr or bw_expr or fog_expr)
+    sepia_by_op = filter_by_op['sepia']
+    bw_by_op = filter_by_op['bw']
+    fog_by_op = filter_by_op['fog']
+    has_any_filter = bool(sepia_by_op or bw_by_op or fog_by_op)
     v_concat_out = '[vout_raw]' if has_any_filter else '[vout]'
 
     if len(v_concat_pads) == 1:
@@ -2034,21 +2050,61 @@ def build_export_pipeline(project, paths_obj, options):
 
     if has_any_filter:
         fx_chain = []
-        if sepia_expr:
-            fx_chain.append("colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131:0:enable='{}'".format(sepia_expr))
-        if bw_expr:
-            fx_chain.append("hue=s=0:enable='{}'".format(bw_expr))
-        if fog_expr:
-            fx_chain.append("eq=brightness=0.08:contrast=0.76:saturation=0.68:enable='{}'".format(fog_expr))
-            filter_lines.append('[vout_raw]{},format=yuv420p[v_fog_base]'.format(','.join(fx_chain)))
-            filter_lines.append(
-                "color=c=black@0.0:s=160x90:r={fps}:d=0.1,format=rgba,"
-                "geq=r='220':g='232':b='244':a='clip(255*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,165)',"
-                "trim=start_frame=0:end_frame=1,scale={w}:{h}:flags=bilinear[v_fog_veil]".format(
-                    fps=out_fps, w=out_w, h=out_h
+        for op, exprs in sepia_by_op.items():
+            expr = '+'.join(exprs)
+            if op == 100:
+                fx_chain.append("colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131:0:enable='{}'".format(expr))
+            else:
+                p = op / 100.0
+                fx_chain.append(
+                    "colorchannelmixer={rr:.3f}:{rg:.3f}:{rb:.3f}:0:{gr:.3f}:{gg:.3f}:{gb:.3f}:0:{br:.3f}:{bg:.3f}:{bb:.3f}:0:enable='{expr}'".format(
+                        rr=1.0 - p + 0.393 * p, rg=0.769 * p, rb=0.189 * p,
+                        gr=0.349 * p, gg=1.0 - p + 0.686 * p, gb=0.168 * p,
+                        br=0.272 * p, bg=0.534 * p, bb=1.0 - p + 0.131 * p,
+                        expr=expr,
+                    )
                 )
-            )
-            filter_lines.append("[v_fog_base][v_fog_veil]overlay=0:0:repeatlast=1:enable='{}',format=yuv420p[vout]".format(fog_expr))
+        for op, exprs in bw_by_op.items():
+            expr = '+'.join(exprs)
+            if op == 100:
+                fx_chain.append("hue=s=0:enable='{}'".format(expr))
+            else:
+                fx_chain.append("hue=s={:.2f}:enable='{}'".format(max(0.0, 1.0 - op / 100.0), expr))
+        for op, exprs in fog_by_op.items():
+            expr = '+'.join(exprs)
+            p = op / 100.0
+            if op == 100:
+                fx_chain.append("eq=brightness=0.08:contrast=0.76:saturation=0.68:enable='{}'".format(expr))
+            else:
+                fx_chain.append(
+                    "eq=brightness={:.4f}:contrast={:.4f}:saturation={:.4f}:enable='{}'".format(
+                        0.08 * p, 1.0 - 0.24 * p, 1.0 - 0.32 * p, expr
+                    )
+                )
+        if fog_by_op:
+            filter_lines.append('[vout_raw]{},format=yuv420p[v_fog_base_0]'.format(','.join(fx_chain)))
+            fog_items = list(fog_by_op.items())
+            for k, (op, exprs) in enumerate(fog_items):
+                expr = '+'.join(exprs)
+                p = op / 100.0
+                veil_pad = 'v_fog_veil' if k == 0 else 'v_fog_veil_{}'.format(k)
+                in_pad = 'v_fog_base_{}'.format(k)
+                out_pad = 'vout' if k == len(fog_items) - 1 else 'v_fog_base_{}'.format(k + 1)
+                if op == 100:
+                    alpha_expr = "clip(255*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,165)"
+                else:
+                    max_a = max(1, js_round(165 * p))
+                    alpha_expr = "clip(255*{:.4f}*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,{})".format(p, max_a)
+                filter_lines.append(
+                    "color=c=black@0.0:s=160x90:r={fps}:d=0.1,format=rgba,"
+                    "geq=r='220':g='232':b='244':a='{alpha}',"
+                    "trim=start_frame=0:end_frame=1,scale={w}:{h}:flags=bilinear[{vp}]".format(
+                        fps=out_fps, alpha=alpha_expr, w=out_w, h=out_h, vp=veil_pad
+                    )
+                )
+                filter_lines.append("[{ip}][{vp}]overlay=0:0:repeatlast=1:enable='{expr}',format=yuv420p[{opad}]".format(
+                    ip=in_pad, vp=veil_pad, expr=expr, opad=out_pad
+                ))
         else:
             filter_lines.append('[vout_raw]{},format=yuv420p[vout]'.format(','.join(fx_chain)))
 
@@ -4126,6 +4182,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                         'type': f_type,
                         'startFrame': max(0, js_round(to_number(flt.get('startFrame'), 0))) + offset_frames,
                         'durationFrames': max(1, js_round(to_number(flt.get('durationFrames'), FPS))),
+                        'opacity': normalize_filter_opacity(flt.get('opacity')),
                     })
 
                 resolved_t1 = resolve_track1_layout_and_transitions(

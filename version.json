@@ -1,11 +1,22 @@
 {
-  "version": "1.4.0",
+  "version": "1.4.1",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.4.1",
+      "type": "tiny",
+      "date": "2026-12-10",
+      "title": "Add FX Toolbar Button, Inline Selection Hint & FX Transparency (0%–100%)",
+      "changes": [
+        "Moved the oversized 'FX' track button into the Timeline toolbar right after 'Timeline (24 fps Magnetic & Audio Layers)' and renamed it to 'Add FX'",
+        "Moved the idle selection hint ('Select any clip on Video Track or Audio 1–3...') into the Timeline toolbar right after 'Add FX' and auto-collapsed the empty Inspector row when nothing is selected",
+        "Added 0%–100% Transparency (step 5%, default 100%) for Video Filters (Fog, Sepia, Black & White) with live preview scaling and matching single-pass FFmpeg export attenuation"
+      ]
+    },
     {
       "version": "1.4.0",
       "type": "minor",

@@ -55,7 +55,7 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.4.0',
+      version: '1.4.1',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -65,7 +65,7 @@
       hwSupport: { h264_videotoolbox: false, hevc_videotoolbox: false },
       downloadsDir: '',
     },
-    appVersion: '1.4.0',
+    appVersion: '1.4.1',
     changelog: [],
     updateInfo: null,
     updateCheckTimer: null,
@@ -251,6 +251,7 @@
     trimRightBtn: document.getElementById('trimRightBtn'),
     fullscreenBtn: document.getElementById('fullscreenBtn'),
 
+    clipInspector: document.getElementById('clipInspector'),
     inspectorEmpty: document.getElementById('inspectorEmpty'),
     inspectorControls: document.getElementById('inspectorControls'),
     inspectorTrackBadge: document.getElementById('inspectorTrackBadge'),
@@ -271,6 +272,8 @@
     fadeOutInput: document.getElementById('fadeOutInput'),
     filterInspectorGroup: document.getElementById('filterInspectorGroup'),
     filterTypeSelect: document.getElementById('filterTypeSelect'),
+    filterOpacityRange: document.getElementById('filterOpacityRange'),
+    filterOpacityLabel: document.getElementById('filterOpacityLabel'),
     deleteClipBtn: document.getElementById('deleteClipBtn'),
 
     zoomFitBtn: document.getElementById('zoomFitBtn'),
@@ -666,6 +669,13 @@
     return `flt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   }
 
+  function clampFilterOpacity(val) {
+    if (val === undefined || val === null || val === '' || typeof val === 'boolean') return 100;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return 100;
+    return Math.max(0, Math.min(100, Math.round(n / 5) * 5));
+  }
+
   function normalizeVideoFilters(rawFilters) {
     if (!Array.isArray(rawFilters)) return [];
     const seenIds = new Set();
@@ -682,7 +692,7 @@
       let fid = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : makeFilterId();
       while (seenIds.has(fid)) fid = makeFilterId();
       seenIds.add(fid);
-      out.push({ id: fid, type, startFrame, durationFrames });
+      out.push({ id: fid, type, startFrame, durationFrames, opacity: clampFilterOpacity(item.opacity) });
     }
     out.sort((a, b) => a.startFrame - b.startFrame || a.durationFrames - b.durationFrames || a.id.localeCompare(b.id));
     return out;
@@ -5401,38 +5411,45 @@
   }
 
   function getActiveVideoFiltersAtFrame(frame) {
-    if (!state.project) return { fog: false, sepia: false, bw: false };
-    let fog = false;
-    let sepia = false;
-    let bw = false;
+    if (!state.project) return { fog: 0, sepia: 0, bw: 0 };
+    let fog = 0;
+    let sepia = 0;
+    let bw = 0;
     for (const f of state.project.filters || []) {
       const sf = f.startFrame || 0;
       const ef = sf + Math.max(1, f.durationFrames || 1);
       if (frame >= sf && frame < ef) {
-        if (f.type === 'fog') fog = true;
-        else if (f.type === 'sepia') sepia = true;
-        else if (f.type === 'bw') bw = true;
+        const op = clampFilterOpacity(f.opacity);
+        if (f.type === 'fog') fog = Math.max(fog, op);
+        else if (f.type === 'sepia') sepia = Math.max(sepia, op);
+        else if (f.type === 'bw') bw = Math.max(bw, op);
       }
     }
     return { fog, sepia, bw };
   }
 
   function applyVideoFiltersOverlay(activeFilters) {
-    const hasAny = Boolean(activeFilters && (activeFilters.fog || activeFilters.sepia || activeFilters.bw));
-    const key = hasAny
-      ? `${activeFilters.sepia ? 1 : 0}${activeFilters.bw ? 1 : 0}${activeFilters.fog ? 1 : 0}`
-      : 'none';
+    const sep = Math.max(0, Math.min(100, Number(activeFilters?.sepia) || 0));
+    const bw = Math.max(0, Math.min(100, Number(activeFilters?.bw) || 0));
+    const fog = Math.max(0, Math.min(100, Number(activeFilters?.fog) || 0));
+    const key = `${sep}|${bw}|${fog}`;
     if (state.lastVideoFilterKey === key) return;
     state.lastVideoFilterKey = key;
     if (el.previewVideoLayer) {
       const parts = [];
-      if (activeFilters?.sepia) parts.push('sepia(1)');
-      if (activeFilters?.bw) parts.push('grayscale(1)');
-      if (activeFilters?.fog) parts.push('brightness(1.08) contrast(0.76) saturate(0.68)');
+      if (sep > 0) parts.push(`sepia(${(sep / 100).toFixed(2)})`);
+      if (bw > 0) parts.push(`grayscale(${(bw / 100).toFixed(2)})`);
+      if (fog > 0) {
+        const p = fog / 100;
+        parts.push(
+          `brightness(${(1 + 0.08 * p).toFixed(4)}) contrast(${(1 - 0.24 * p).toFixed(4)}) saturate(${(1 - 0.32 * p).toFixed(4)})`
+        );
+      }
       el.previewVideoLayer.style.filter = parts.join(' ');
     }
     if (el.previewFilterOverlay) {
-      el.previewFilterOverlay.classList.toggle('is-fog', Boolean(activeFilters?.fog));
+      el.previewFilterOverlay.classList.toggle('is-fog', fog > 0);
+      el.previewFilterOverlay.style.opacity = fog > 0 ? (fog / 100).toFixed(2) : '0';
     }
   }
 
@@ -5458,7 +5475,7 @@
     const popH = el.fxMenuPopover.offsetHeight || 140;
     const rect = anchorEl ? anchorEl.getBoundingClientRect() : { left: 80, right: 120, top: 200, bottom: 214 };
 
-    let left = clientX !== null ? Math.round(clientX - popW / 2) : Math.round(rect.right + 8);
+    let left = clientX !== null ? Math.round(clientX - popW / 2) : Math.round(rect.left);
     let top = Math.round(rect.top - popH - 6);
     if (top < 8) top = Math.round(rect.bottom + 6);
     left = Math.max(8, Math.min(window.innerWidth - popW - 8, left));
@@ -5480,6 +5497,7 @@
       type,
       startFrame: safeStart,
       durationFrames: DEFAULT_FILTER_DURATION_FRAMES,
+      opacity: 100,
     };
     state.project.filters.push(flt);
     state.project.filters.sort((a, b) => a.startFrame - b.startFrame || a.durationFrames - b.durationFrames);
@@ -5621,6 +5639,7 @@
     for (const flt of filters) {
       const startF = flt.startFrame || 0;
       const durF = Math.max(1, flt.durationFrames || 1);
+      const op = clampFilterOpacity(flt.opacity);
       const leftPx = startF * state.pxPerFrame;
       const widthPx = Math.max(10, durF * state.pxPerFrame);
 
@@ -5629,10 +5648,11 @@
       fltEl.dataset.filterId = flt.id;
       fltEl.style.left = `${leftPx}px`;
       fltEl.style.width = `${widthPx}px`;
-      fltEl.title = `${getFilterDisplayLabel(flt.type)}: ${startF}f → ${startF + durF}f (${durF}f / ${formatDurationShort(durF / FPS)}) — Drag to move, drag edges to resize`;
+      fltEl.title = `${getFilterDisplayLabel(flt.type)} (${op}%): ${startF}f → ${startF + durF}f (${durF}f / ${formatDurationShort(durF / FPS)}) — Drag to move, drag edges to resize`;
 
       const bar = document.createElement('div');
       bar.className = `tl-filter-bar fx-${flt.type}`;
+      bar.style.opacity = String((0.25 + 0.75 * (op / 100)).toFixed(2));
       const leftHandle = document.createElement('div');
       leftHandle.className = 'fx-trim-handle left';
       const rightHandle = document.createElement('div');
@@ -5681,6 +5701,7 @@
   function renderInspector() {
     const selFilter = getSelectedFilterObj();
     if (selFilter) {
+      el.clipInspector?.classList.remove('hidden');
       el.inspectorEmpty.classList.add('hidden');
       el.inspectorControls.classList.remove('hidden');
       el.videoInspectorGroup.classList.add('hidden');
@@ -5694,6 +5715,9 @@
       const df = Math.max(1, selFilter.durationFrames || 1);
       el.inspectorClipRange.textContent = `${sf}f → ${sf + df}f (${df}f, ${formatDurationShort(df / FPS)})`;
       if (el.filterTypeSelect) el.filterTypeSelect.value = selFilter.type;
+      const op = clampFilterOpacity(selFilter.opacity);
+      if (el.filterOpacityRange) el.filterOpacityRange.value = String(op);
+      if (el.filterOpacityLabel) el.filterOpacityLabel.textContent = `${op}%`;
       if (el.deleteClipBtn) {
         el.deleteClipBtn.disabled = false;
         el.deleteClipBtn.title = 'Delete Selected Filter (Delete / Backspace)';
@@ -5705,6 +5729,7 @@
     if (el.filterInspectorGroup) el.filterInspectorGroup.classList.add('hidden');
     const sel = getSelectedClipObj();
     if (!sel) {
+      el.clipInspector?.classList.add('hidden');
       el.inspectorEmpty.classList.remove('hidden');
       el.inspectorControls.classList.add('hidden');
       renderColorGradingPanel();
@@ -5712,6 +5737,7 @@
     }
 
     const { trackKey, clip, source } = sel;
+    el.clipInspector?.classList.remove('hidden');
     el.inspectorEmpty.classList.add('hidden');
     el.inspectorControls.classList.remove('hidden');
 
@@ -7452,7 +7478,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.4.0').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.4.1').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -9065,6 +9091,34 @@
         flt.type = nextType;
         renderTimelineAndInspector();
         syncPreviewAtCurrentFrame();
+        scheduleAutoSave();
+      };
+    }
+    let filterOpacityUndoPending = false;
+    if (el.filterOpacityRange) {
+      el.filterOpacityRange.oninput = () => {
+        const flt = getSelectedFilterObj();
+        if (!flt) return;
+        if (!filterOpacityUndoPending) {
+          pushUndoState();
+          filterOpacityUndoPending = true;
+        }
+        const op = clampFilterOpacity(el.filterOpacityRange.value);
+        flt.opacity = op;
+        if (el.filterOpacityLabel) el.filterOpacityLabel.textContent = `${op}%`;
+        const fltEl = el.filterLane?.querySelector(`.tl-filter-clip[data-filter-id="${flt.id}"]`);
+        if (fltEl) {
+          const bar = fltEl.querySelector('.tl-filter-bar');
+          if (bar) bar.style.opacity = String((0.25 + 0.75 * (op / 100)).toFixed(2));
+          const sf = flt.startFrame || 0;
+          const df = Math.max(1, flt.durationFrames || 1);
+          fltEl.title = `${getFilterDisplayLabel(flt.type)} (${op}%): ${sf}f → ${sf + df}f (${df}f / ${formatDurationShort(df / FPS)}) — Drag to move, drag edges to resize`;
+        }
+        applyVideoFiltersOverlay(getActiveVideoFiltersAtFrame(state.playheadFrame));
+      };
+      el.filterOpacityRange.onchange = () => {
+        filterOpacityUndoPending = false;
+        renderFilterLaneClips();
         scheduleAutoSave();
       };
     }

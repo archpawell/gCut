@@ -558,6 +558,13 @@ function computeAudioMaxEndFrame(tracks) {
   return maxEnd;
 }
 
+function normalizeFilterOpacity(val) {
+  if (val === undefined || val === null || val === '' || typeof val === 'boolean') return 100;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 100;
+  return Math.max(0, Math.min(100, Math.round(n / 5) * 5));
+}
+
 function normalizeVideoFilters(raw) {
   if (!Array.isArray(raw)) return [];
   const out = [];
@@ -569,7 +576,7 @@ function normalizeVideoFilters(raw) {
     const startFrame = Math.max(0, Math.round(Number(item.startFrame) || 0));
     const rawDur = Number(item.durationFrames);
     const durationFrames = Math.max(1, Math.round(Number.isFinite(rawDur) && rawDur > 0 ? rawDur : FPS));
-    out.push({ id, type: fType, startFrame, durationFrames });
+    out.push({ id, type: fType, startFrame, durationFrames, opacity: normalizeFilterOpacity(item.opacity) });
   }
   return out;
 }
@@ -949,7 +956,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.4.0',
+    version: '1.4.1',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -957,7 +964,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.4.0').replace(/^v/i, '').trim() || '1.4.0';
+        const version = String(data.version || '1.4.1').replace(/^v/i, '').trim() || '1.4.1';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -2234,6 +2241,7 @@ app.post('/api/projects/:id/merge-into', (req, res) => {
         type: fType,
         startFrame: startF,
         durationFrames: durF,
+        opacity: normalizeFilterOpacity(flt.opacity),
       });
     }
 
@@ -3886,21 +3894,24 @@ function buildExportPipeline(project, pathsObj, options) {
     }
   }
 
-  // Post-concat global Video Filters strip (Fog, Sepia, Black & White)
+  // Post-concat global Video Filters strip (Fog, Sepia, Black & White with 0-100% opacity)
   const normFilters = normalizeVideoFilters(project.filters);
-  const filterIntervals = { fog: [], sepia: [], bw: [] };
+  const filterByOp = { fog: new Map(), sepia: new Map(), bw: new Map() };
   for (const flt of normFilters) {
+    const op = Number.isFinite(flt.opacity) ? flt.opacity : 100;
+    if (op <= 0) continue;
     const sF = Math.max(0, flt.startFrame);
     const eF = Math.min(totalTrack1Frames, flt.startFrame + flt.durationFrames);
     if (eF <= sF || totalTrack1Frames <= 0) continue;
     const t0 = sF / FPS;
     const t1 = Math.max(t0 + 0.001, (eF - 0.05) / FPS);
-    filterIntervals[flt.type].push(`between(t,${t0.toFixed(6)},${t1.toFixed(6)})`);
+    if (!filterByOp[flt.type].has(op)) filterByOp[flt.type].set(op, []);
+    filterByOp[flt.type].get(op).push(`between(t,${t0.toFixed(6)},${t1.toFixed(6)})`);
   }
-  const sepiaExpr = filterIntervals.sepia.join('+');
-  const bwExpr = filterIntervals.bw.join('+');
-  const fogExpr = filterIntervals.fog.join('+');
-  const hasAnyFilter = Boolean(sepiaExpr || bwExpr || fogExpr);
+  const sepiaByOp = filterByOp.sepia;
+  const bwByOp = filterByOp.bw;
+  const fogByOp = filterByOp.fog;
+  const hasAnyFilter = sepiaByOp.size > 0 || bwByOp.size > 0 || fogByOp.size > 0;
   const vConcatOut = hasAnyFilter ? '[vout_raw]' : '[vout]';
 
   if (vConcatPads.length === 1) {
@@ -3911,21 +3922,63 @@ function buildExportPipeline(project, pathsObj, options) {
 
   if (hasAnyFilter) {
     const fxChain = [];
-    if (sepiaExpr) {
-      fxChain.push(`colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131:0:enable='${sepiaExpr}'`);
+    for (const [op, exprs] of sepiaByOp.entries()) {
+      const expr = exprs.join('+');
+      if (op === 100) {
+        fxChain.push(`colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131:0:enable='${expr}'`);
+      } else {
+        const p = op / 100;
+        const rr = (1 - p + 0.393 * p).toFixed(3);
+        const rg = (0.769 * p).toFixed(3);
+        const rb = (0.189 * p).toFixed(3);
+        const gr = (0.349 * p).toFixed(3);
+        const gg = (1 - p + 0.686 * p).toFixed(3);
+        const gb = (0.168 * p).toFixed(3);
+        const br = (0.272 * p).toFixed(3);
+        const bg = (0.534 * p).toFixed(3);
+        const bb = (1 - p + 0.131 * p).toFixed(3);
+        fxChain.push(`colorchannelmixer=${rr}:${rg}:${rb}:0:${gr}:${gg}:${gb}:0:${br}:${bg}:${bb}:0:enable='${expr}'`);
+      }
     }
-    if (bwExpr) {
-      fxChain.push(`hue=s=0:enable='${bwExpr}'`);
+    for (const [op, exprs] of bwByOp.entries()) {
+      const expr = exprs.join('+');
+      if (op === 100) {
+        fxChain.push(`hue=s=0:enable='${expr}'`);
+      } else {
+        fxChain.push(`hue=s=${Math.max(0, 1 - op / 100).toFixed(2)}:enable='${expr}'`);
+      }
     }
-    if (fogExpr) {
-      fxChain.push(`eq=brightness=0.08:contrast=0.76:saturation=0.68:enable='${fogExpr}'`);
-      filterLines.push(`[vout_raw]${fxChain.join(',')},format=yuv420p[v_fog_base]`);
-      filterLines.push(
-        `color=c=black@0.0:s=160x90:r=${outFps}:d=0.1,format=rgba,` +
-        `geq=r='220':g='232':b='244':a='clip(255*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,165)',` +
-        `trim=start_frame=0:end_frame=1,scale=${outW}:${outH}:flags=bilinear[v_fog_veil]`
-      );
-      filterLines.push(`[v_fog_base][v_fog_veil]overlay=0:0:repeatlast=1:enable='${fogExpr}',format=yuv420p[vout]`);
+    for (const [op, exprs] of fogByOp.entries()) {
+      const expr = exprs.join('+');
+      const p = op / 100;
+      if (op === 100) {
+        fxChain.push(`eq=brightness=0.08:contrast=0.76:saturation=0.68:enable='${expr}'`);
+      } else {
+        fxChain.push(
+          `eq=brightness=${(0.08 * p).toFixed(4)}:contrast=${(1 - 0.24 * p).toFixed(4)}:saturation=${(1 - 0.32 * p).toFixed(4)}:enable='${expr}'`
+        );
+      }
+    }
+    if (fogByOp.size > 0) {
+      filterLines.push(`[vout_raw]${fxChain.join(',')},format=yuv420p[v_fog_base_0]`);
+      const fogItems = Array.from(fogByOp.entries());
+      fogItems.forEach(([op, exprs], k) => {
+        const expr = exprs.join('+');
+        const p = op / 100;
+        const veilPad = k === 0 ? 'v_fog_veil' : `v_fog_veil_${k}`;
+        const inPad = `v_fog_base_${k}`;
+        const outPad = k === fogItems.length - 1 ? 'vout' : `v_fog_base_${k + 1}`;
+        const alphaExpr =
+          op === 100
+            ? `clip(255*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,165)`
+            : `clip(255*${p.toFixed(4)}*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,${Math.max(1, Math.round(165 * p))})`;
+        filterLines.push(
+          `color=c=black@0.0:s=160x90:r=${outFps}:d=0.1,format=rgba,` +
+          `geq=r='220':g='232':b='244':a='${alphaExpr}',` +
+          `trim=start_frame=0:end_frame=1,scale=${outW}:${outH}:flags=bilinear[${veilPad}]`
+        );
+        filterLines.push(`[${inPad}][${veilPad}]overlay=0:0:repeatlast=1:enable='${expr}',format=yuv420p[${outPad}]`);
+      });
     } else {
       filterLines.push(`[vout_raw]${fxChain.join(',')},format=yuv420p[vout]`);
     }
