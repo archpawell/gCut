@@ -55,7 +55,7 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.5.3',
+      version: '1.5.4',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -68,7 +68,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.5.3',
+    appVersion: '1.5.4',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -7658,7 +7658,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.5.3').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.5.4').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -7897,8 +7897,8 @@
 
     if (wantMatchering) {
       lines.push(
-        '# --- Matchering Reference Mastering CLI Wrapper (pinned numpy==1.26.4) ---',
-        '"$LOCAL_TOOLS_DIR/venv/bin/python" -m pip install "numpy==1.26.4" "soundfile>=0.12.1" matchering',
+        '# --- Matchering Reference Mastering CLI Wrapper (pinned prebuilt wheels) ---',
+        '"$LOCAL_TOOLS_DIR/venv/bin/python" -m pip install --only-binary=llvmlite,numba "numpy==1.26.4" "llvmlite==0.45.1" "numba==0.62.1" "soundfile>=0.12.1" matchering',
         'rm -f "$LOCAL_TOOLS_DIR/bin/matchering"',
         'cat > "$LOCAL_TOOLS_DIR/bin/matchering" <<EOF',
         '#!/usr/bin/env bash',

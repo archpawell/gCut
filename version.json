@@ -1,11 +1,20 @@
 {
-  "version": "1.5.3",
+  "version": "1.5.4",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.4",
+      "type": "tiny",
+      "date": "2026-12-11",
+      "title": "Pin Prebuilt llvmlite 0.45.1 & numba 0.62.1 Wheels for Matchering",
+      "changes": [
+        "Pins prebuilt binary wheels (llvmlite==0.45.1, numba==0.62.1 with --only-binary=llvmlite,numba alongside numpy==1.26.4 and soundfile>=0.12.1) in the Bash installer's Matchering step so Intel x86_64 and Apple Silicon arm64 Macs never attempt an LLVM CMake source build of llvmlite"
+      ]
+    },
     {
       "version": "1.5.3",
       "type": "tiny",
