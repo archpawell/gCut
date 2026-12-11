@@ -1,11 +1,22 @@
 {
-  "version": "1.5.2",
+  "version": "1.5.3",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.3",
+      "type": "tiny",
+      "date": "2026-12-11",
+      "title": "Fix Intel Static FFmpeg Download URL (Martin Riedl amd64) & Reuse Existing FFmpeg in Static Mode",
+      "changes": [
+        "Replaced discontinued evermeet.cx Intel FFmpeg/FFprobe URLs (HTTP 410 Gone) with verified https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/{ffmpeg,ffprobe}.zip endpoints",
+        "Updated No-Homebrew Static installer mode to reuse existing local or system FFmpeg/FFprobe (checking PATH, /opt/homebrew/bin, and /usr/local/bin) before downloading",
+        "Updated Mastering Tools Setup Intel FFmpeg slot hint and USER_MANUAL.md download instructions to reference Martin Riedl macOS amd64/arm64 builds"
+      ]
+    },
     {
       "version": "1.5.2",
       "type": "tiny",

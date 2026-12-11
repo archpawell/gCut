@@ -1,6 +1,6 @@
 # gCut — macOS User Manual (Manual FFmpeg Setup Without Homebrew)
 
-**Applies to:** gCut `v1.5.1` (macOS Apple Silicon & Intel Macs)
+**Applies to:** gCut `v1.5.3` (macOS Apple Silicon & Intel Macs)
 
 This guide shows how to install and register **FFmpeg** and **FFprobe** on macOS **without Homebrew (`brew install ffmpeg`)**, launch gCut with macOS's built-in Python 3, and use every core editing feature step by step.
 
@@ -61,16 +61,16 @@ uname -m
 
 The official FFmpeg website (`https://ffmpeg.org/download.html`) distributes source code and points macOS users to trusted third-party static build maintainers. Download **both** `ffmpeg` and `ffprobe` for your Mac architecture:
 
-1. **Apple Silicon (`arm64`) — Recommended (also offers Intel `amd64`)**:
+1. **Apple Silicon (`arm64`) and Intel (`x86_64` / `amd64`) — Recommended**:
    - Open **[https://ffmpeg.martin-riedl.de](https://ffmpeg.martin-riedl.de)** in your browser.
-   - Under **macOS (Apple Silicon / arm64)** (or **macOS (Intel / amd64)** for Intel Macs), download the latest **Release** ZIP for **both**:
+   - Under **macOS (Apple Silicon / arm64)** or **macOS (Intel / amd64)**, download the latest **Release** ZIP for **both**:
      - **`ffmpeg`**
      - **`ffprobe`**
-2. **Intel Mac (`x86_64`) — Alternative**:
-   - Open **[https://evermeet.cx/ffmpeg/](https://evermeet.cx/ffmpeg/)** in your browser.
-   - Download the **Release** archive (`.zip` or `.7z`) for **both** **`ffmpeg`** and **`ffprobe`**.
-   - *(Note: Intel `x86_64` builds can run on Apple Silicon under Rosetta 2, but native `arm64` builds from `ffmpeg.martin-riedl.de` are recommended on Apple Silicon for full native speed and VideoToolbox hardware encoding.)*
-3. Open your **`~/Downloads`** folder in Finder and **double-click** each downloaded archive so the unpacked **`ffmpeg`** and **`ffprobe`** executable files sit directly in `~/Downloads` (e.g., `~/Downloads/ffmpeg` and `~/Downloads/ffprobe`).
+   - Direct redirect URLs for automated scripts:
+     - Apple Silicon (`arm64`): `https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip` and `.../ffprobe.zip`
+     - Intel (`x86_64` / `amd64`): `https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip` and `.../ffprobe.zip`
+   - *(Note: Intel `x86_64` builds can run on Apple Silicon under Rosetta 2, but native `arm64` builds are recommended on Apple Silicon for full native speed and VideoToolbox hardware encoding.)*
+2. Open your **`~/Downloads`** folder in Finder and **double-click** each downloaded archive so the unpacked **`ffmpeg`** and **`ffprobe`** executable files sit directly in `~/Downloads` (e.g., `~/Downloads/ffmpeg` and `~/Downloads/ffprobe`).
    - *If an archive extracts into a subfolder, move the `ffmpeg` and `ffprobe` binary files directly into `~/Downloads` (or adjust the paths in Step 3 below).*
 
 ---
@@ -290,7 +290,7 @@ Starting in **v1.5.0**, you can register manually downloaded open-source binarie
 
 1. Click **`Tools`** in the top-right toolbar (or **Open Tools Setup** on the missing-binary banner).
 2. **Automatic Hardware Detection:** gCut detects your CPU architecture (`arm64` Apple Silicon vs `x86_64` Intel Mac), core count, and RAM, showing tailored build hints in each slot:
-   - **`FFmpeg` & `FFprobe` (Required):** Static `arm64` builds (`https://ffmpeg.martin-riedl.de`) on Apple Silicon, or static `x86_64` builds (`https://evermeet.cx/ffmpeg/`) on Intel Macs. If an archive includes both, gCut auto-registers both slots together.
+   - **`FFmpeg` & `FFprobe` (Required):** Static `arm64` or `Intel (amd64)` builds from `https://ffmpeg.martin-riedl.de` (automated script uses `/redirect/latest/macos/{arm64,amd64}/release/{ffmpeg,ffprobe}.zip`). If an archive includes both, gCut auto-registers both slots together.
    - **`Demucs / Stem Separator` (Optional):** `demucs-mlx` / `arm64` Demucs CLI or `arm64` UVR on Apple Silicon (`MPS/MLX`); `x86_64` Demucs CLI or Intel UVR `.app` on Intel Macs (macOS lacks ROCm/CUDA for AMD GPUs, so Intel runs multi-threaded AVX2 CPU with `--jobs` & `--segment 7`).
    - **`Matchering` CLI, `VST3`, & `AU (.component)` Folders (Optional):** Reference-matching CLI script/binary and native plugin bundles.
 3. **Drag-and-Drop or Browse Disk:** Drop a `.zip`, `.7z`, `.tar.*`, `.dmg`, `.app`, `.vst3`, `.component`, or raw binary onto any slot. gCut extracts/installs it into `./local_tools/`, verifies the Mach-O architecture (rejecting `arm64`-only binaries on Intel Macs and warning if an `x86_64` binary will run under Rosetta 2 on Apple Silicon), strips Gatekeeper quarantine (`xattr -cr`), sets `chmod +x`, and records the version in `local_tools/registry.json`.

@@ -55,7 +55,7 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.5.2',
+      version: '1.5.3',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -68,7 +68,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.5.2',
+    appVersion: '1.5.3',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -7658,7 +7658,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.5.2').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.5.3').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -7751,8 +7751,8 @@
         '    FFMPEG_URL="https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip"',
         '    FFPROBE_URL="https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip"',
         '  else',
-        '    FFMPEG_URL="https://evermeet.cx/ffmpeg/getrelease/ffmpeg/zip"',
-        '    FFPROBE_URL="https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip"',
+        '    FFMPEG_URL="https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip"',
+        '    FFPROBE_URL="https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffprobe.zip"',
         '  fi',
         '  rm -f "$LOCAL_TOOLS_DIR/bin/ffmpeg" "$LOCAL_TOOLS_DIR/bin/ffprobe"',
         '  curl -fSL "$FFMPEG_URL" -o "$TMP_FF/ffmpeg.zip"',
@@ -7765,6 +7765,13 @@
         '  xattr -cr "$LOCAL_TOOLS_DIR/bin/ffmpeg" "$LOCAL_TOOLS_DIR/bin/ffprobe" 2>/dev/null || true',
         '  rm -rf "$TMP_FF"',
         '}',
+        '',
+        'EXISTING_FF="$(command -v ffmpeg 2>/dev/null || true)"',
+        'if [ -z "$EXISTING_FF" ] && [ -x /opt/homebrew/bin/ffmpeg ]; then EXISTING_FF="/opt/homebrew/bin/ffmpeg"; fi',
+        'if [ -z "$EXISTING_FF" ] && [ -x /usr/local/bin/ffmpeg ]; then EXISTING_FF="/usr/local/bin/ffmpeg"; fi',
+        'EXISTING_FP="$(command -v ffprobe 2>/dev/null || true)"',
+        'if [ -z "$EXISTING_FP" ] && [ -x /opt/homebrew/bin/ffprobe ]; then EXISTING_FP="/opt/homebrew/bin/ffprobe"; fi',
+        'if [ -z "$EXISTING_FP" ] && [ -x /usr/local/bin/ffprobe ]; then EXISTING_FP="/usr/local/bin/ffprobe"; fi',
         ''
       );
       if (mode === 'brew') {
@@ -7774,8 +7781,6 @@
           '  if [ -x /opt/homebrew/bin/brew ]; then eval "$(/opt/homebrew/bin/brew shellenv)"; fi',
           '  if [ -x /usr/local/bin/brew ]; then eval "$(/usr/local/bin/brew shellenv)"; fi',
           'fi',
-          'EXISTING_FF="$(command -v ffmpeg 2>/dev/null || true)"',
-          'EXISTING_FP="$(command -v ffprobe 2>/dev/null || true)"',
           'if [ -x "$LOCAL_TOOLS_DIR/bin/ffmpeg" ] && [ -x "$LOCAL_TOOLS_DIR/bin/ffprobe" ]; then',
           '  echo "Using existing FFmpeg & FFprobe in $LOCAL_TOOLS_DIR/bin"',
           'elif [ -n "$EXISTING_FF" ] && [ -n "$EXISTING_FP" ]; then',
@@ -7805,8 +7810,16 @@
         );
       } else {
         lines.push(
-          '# --- 1. Static FFmpeg & FFprobe (No Homebrew) ---',
-          'install_static_ffmpeg',
+          '# --- 1. Static FFmpeg & FFprobe (Reuse Existing or No-Homebrew Download) ---',
+          'if [ -x "$LOCAL_TOOLS_DIR/bin/ffmpeg" ] && [ -x "$LOCAL_TOOLS_DIR/bin/ffprobe" ]; then',
+          '  echo "Using existing FFmpeg & FFprobe in $LOCAL_TOOLS_DIR/bin"',
+          'elif [ -n "$EXISTING_FF" ] && [ -n "$EXISTING_FP" ]; then',
+          '  echo "Linking existing system FFmpeg ($EXISTING_FF) & FFprobe ($EXISTING_FP)..."',
+          '  if [ "$EXISTING_FF" != "$LOCAL_TOOLS_DIR/bin/ffmpeg" ]; then ln -sf "$EXISTING_FF" "$LOCAL_TOOLS_DIR/bin/ffmpeg"; fi',
+          '  if [ "$EXISTING_FP" != "$LOCAL_TOOLS_DIR/bin/ffprobe" ]; then ln -sf "$EXISTING_FP" "$LOCAL_TOOLS_DIR/bin/ffprobe"; fi',
+          'else',
+          '  install_static_ffmpeg',
+          'fi',
           ''
         );
       }
@@ -8012,7 +8025,7 @@
         required: true,
         accept: '.zip,.7z,.tar,.gz,.tgz,.xz,.dmg,*',
         hint: isIntel
-          ? 'Intel x86_64: download static x86_64 FFmpeg build (evermeet.cx) — .zip or raw binary.'
+          ? 'Intel x86_64: download static amd64 FFmpeg build (Martin Riedl — macos/amd64 at ffmpeg.martin-riedl.de) — .zip or raw binary.'
           : 'Apple Silicon arm64: download static arm64 FFmpeg build (Martin Riedl) — .zip or raw binary.',
       },
       {
