@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261211a" />
+  <link rel="stylesheet" href="/styles.css?v=20261211b" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -29,7 +29,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.0</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.1</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -1342,6 +1342,63 @@
 
         <div id="toolsSlotsList" class="tools-slots-grid"></div>
 
+        <!-- Auto-Download Bash Script Generator (Homebrew / pip / Static) -->
+        <section id="toolsAutoScriptPanel" class="tools-terminal-box">
+          <div class="tools-terminal-header">
+            <div class="tools-terminal-title">
+              <span class="material-symbols-rounded">code</span>
+              <span>Auto-Download Bash Script Generator (Homebrew / pip / Static)</span>
+            </div>
+            <span id="toolsAutoScriptArchNote" class="tools-script-arch-note">Detecting macOS architecture...</span>
+          </div>
+          <div class="tools-script-controls">
+            <label class="field-group field-inline">
+              <span>Install Source</span>
+              <select id="toolsScriptModeSelect" class="select-sm">
+                <option value="brew">Homebrew + Python venv (Recommended)</option>
+                <option value="static">No-Homebrew Static curl + Python venv</option>
+              </select>
+            </label>
+            <div class="tools-script-checks">
+              <label class="tools-script-check">
+                <input id="toolsScriptChkFfmpeg" type="checkbox" checked />
+                <span>FFmpeg + FFprobe</span>
+              </label>
+              <label class="tools-script-check">
+                <input id="toolsScriptChkDemucs" type="checkbox" checked />
+                <span>Demucs Stems</span>
+              </label>
+              <label class="tools-script-check">
+                <input id="toolsScriptChkMatchering" type="checkbox" checked />
+                <span>Matchering CLI</span>
+              </label>
+              <label class="tools-script-check">
+                <input id="toolsScriptChkRife" type="checkbox" />
+                <span>RIFE AI 48 fps</span>
+              </label>
+              <label class="tools-script-check">
+                <input id="toolsScriptChkPlugins" type="checkbox" />
+                <span>VST3 / AU Folders</span>
+              </label>
+            </div>
+          </div>
+          <pre id="toolsAutoScriptPre" class="tools-terminal-pre"># Select tools above to generate an install bash script for macOS.</pre>
+          <div class="tools-terminal-actions">
+            <button id="copyAutoScriptBtn" type="button" class="btn btn-tonal btn-sm">
+              <span class="material-symbols-rounded">content_copy</span>
+              <span>Copy Bash Script</span>
+            </button>
+            <button id="downloadAutoScriptBtn" type="button" class="btn btn-outlined btn-sm">
+              <span class="material-symbols-rounded">download</span>
+              <span>Download .command Script</span>
+            </button>
+            <button id="reverifyAfterAutoScriptBtn" type="button" class="btn btn-primary btn-sm">
+              <span class="material-symbols-rounded">refresh</span>
+              <span>Re-verify All Tools</span>
+            </button>
+          </div>
+        </section>
+
         <!-- Dynamic Terminal Command Generator Fallback -->
         <section id="toolsFallbackPanel" class="tools-terminal-box">
           <div class="tools-terminal-header">
@@ -1687,6 +1744,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261211a"></script>
+  <script src="/app.js?v=20261211b"></script>
 </body>
 </html>

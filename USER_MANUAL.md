@@ -1,6 +1,6 @@
 # gCut — macOS User Manual (Manual FFmpeg Setup Without Homebrew)
 
-**Applies to:** gCut `v1.5.0` (macOS Apple Silicon & Intel Macs)
+**Applies to:** gCut `v1.5.1` (macOS Apple Silicon & Intel Macs)
 
 This guide shows how to install and register **FFmpeg** and **FFprobe** on macOS **without Homebrew (`brew install ffmpeg`)**, launch gCut with macOS's built-in Python 3, and use every core editing feature step by step.
 
@@ -295,6 +295,7 @@ Starting in **v1.5.0**, you can register manually downloaded open-source binarie
    - **`Matchering` CLI, `VST3`, & `AU (.component)` Folders (Optional):** Reference-matching CLI script/binary and native plugin bundles.
 3. **Drag-and-Drop or Browse Disk:** Drop a `.zip`, `.7z`, `.tar.*`, `.dmg`, `.app`, `.vst3`, `.component`, or raw binary onto any slot. gCut extracts/installs it into `./local_tools/`, verifies the Mach-O architecture (rejecting `arm64`-only binaries on Intel Macs and warning if an `x86_64` binary will run under Rosetta 2 on Apple Silicon), strips Gatekeeper quarantine (`xattr -cr`), sets `chmod +x`, and records the version in `local_tools/registry.json`.
 4. **Dynamic Terminal Command Fallback:** If `.7z` extraction or Gatekeeper permissions fail, pick your downloaded filename in the **Manual Terminal Command Generator** box to copy an exact shell command and click **Re-verify Tool** once run.
+5. **Auto-Download Bash Script Generator:** Inside Mastering Tools Setup, choose **Homebrew + Python venv (Recommended)** or **No-Homebrew Static curl + Python venv**, check any combination of tools (`FFmpeg + FFprobe`, `Demucs Stems`, `Matchering CLI`, `RIFE AI 48 fps`, `VST3 / AU Folders`), and copy the generated bash script or download `install_gcut_tools.command` directly. Click **Re-verify All Tools** after running it.
 
 ---
 

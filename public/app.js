@@ -55,7 +55,7 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.5.0',
+      version: '1.5.1',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -68,7 +68,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.5.0',
+    appVersion: '1.5.1',
     changelog: [],
     toolRegistry: null,
     fsToolSlot: null,
@@ -539,6 +539,19 @@
     copyFallbackCmdBtn: document.getElementById('copyFallbackCmdBtn'),
     reverifyFallbackBtn: document.getElementById('reverifyFallbackBtn'),
     toolsSetupDoneBtn: document.getElementById('toolsSetupDoneBtn'),
+
+    toolsAutoScriptPanel: document.getElementById('toolsAutoScriptPanel'),
+    toolsAutoScriptArchNote: document.getElementById('toolsAutoScriptArchNote'),
+    toolsScriptModeSelect: document.getElementById('toolsScriptModeSelect'),
+    toolsScriptChkFfmpeg: document.getElementById('toolsScriptChkFfmpeg'),
+    toolsScriptChkDemucs: document.getElementById('toolsScriptChkDemucs'),
+    toolsScriptChkMatchering: document.getElementById('toolsScriptChkMatchering'),
+    toolsScriptChkRife: document.getElementById('toolsScriptChkRife'),
+    toolsScriptChkPlugins: document.getElementById('toolsScriptChkPlugins'),
+    toolsAutoScriptPre: document.getElementById('toolsAutoScriptPre'),
+    copyAutoScriptBtn: document.getElementById('copyAutoScriptBtn'),
+    downloadAutoScriptBtn: document.getElementById('downloadAutoScriptBtn'),
+    reverifyAfterAutoScriptBtn: document.getElementById('reverifyAfterAutoScriptBtn'),
 
     masterAudioModal: document.getElementById('masterAudioModal'),
     closeMasterAudioModalBtn: document.getElementById('closeMasterAudioModalBtn'),
@@ -7644,7 +7657,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.5.0').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.5.1').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -7693,6 +7706,163 @@
     return `${header}\nmkdir -p "${binDir}"\ncp ${srcExpr} "${binDir}/${targetBinName}"\nxattr -cr "${binDir}/${targetBinName}"\nchmod +x "${binDir}/${targetBinName}"`;
   }
 
+  function buildToolsInstallBashScript(options, hostHw, localToolsDir = './local_tools') {
+    const opts = options && typeof options === 'object' ? options : {};
+    const mode = String(opts.mode || 'brew').trim().toLowerCase() === 'static' ? 'static' : 'brew';
+    const wantFfmpeg = Boolean(opts.ffmpeg);
+    const wantDemucs = Boolean(opts.demucs);
+    const wantMatchering = Boolean(opts.matchering);
+    const wantRife = Boolean(opts.rife);
+    const wantPlugins = Boolean(opts.plugins);
+    const safeDir = String(localToolsDir || './local_tools').trim().replace(/"/g, '\\"') || './local_tools';
+    const detectedArch = (hostHw && hostHw.arch) ? String(hostHw.arch) : 'auto';
+
+    if (!wantFfmpeg && !wantDemucs && !wantMatchering && !wantRife && !wantPlugins) {
+      return [
+        '#!/usr/bin/env bash',
+        '# Select at least one tool checkbox above to generate a macOS setup script.',
+      ].join('\n');
+    }
+
+    const lines = [
+      '#!/usr/bin/env bash',
+      'set -euo pipefail',
+      '',
+      `# gCut Mastering Tools Auto-Installer (${mode === 'brew' ? 'Homebrew + venv' : 'Static curl + venv'}, detected host: ${detectedArch})`,
+      'ARCH="$(uname -m)"',
+      `LOCAL_TOOLS_DIR="${safeDir}"`,
+      'mkdir -p "$LOCAL_TOOLS_DIR/bin"',
+      'echo "Host macOS architecture: $ARCH | Installing into: $LOCAL_TOOLS_DIR"',
+      '',
+    ];
+
+    if (wantFfmpeg) {
+      if (mode === 'brew') {
+        lines.push(
+          '# --- 1. FFmpeg & FFprobe via Homebrew ---',
+          'if ! command -v brew >/dev/null 2>&1; then',
+          '  [ -x /opt/homebrew/bin/brew ] && eval "$(/opt/homebrew/bin/brew shellenv)"',
+          '  [ -x /usr/local/bin/brew ] && eval "$(/usr/local/bin/brew shellenv)"',
+          'fi',
+          'if ! command -v brew >/dev/null 2>&1; then',
+          '  echo "Homebrew not found — installing official Homebrew..."',
+          '  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"',
+          '  [ -x /opt/homebrew/bin/brew ] && eval "$(/opt/homebrew/bin/brew shellenv)"',
+          '  [ -x /usr/local/bin/brew ] && eval "$(/usr/local/bin/brew shellenv)"',
+          'fi',
+          'brew install ffmpeg',
+          'BREW_PREFIX="$(brew --prefix)"',
+          'ln -sf "$BREW_PREFIX/bin/ffmpeg" "$LOCAL_TOOLS_DIR/bin/ffmpeg"',
+          'ln -sf "$BREW_PREFIX/bin/ffprobe" "$LOCAL_TOOLS_DIR/bin/ffprobe"',
+          ''
+        );
+      } else {
+        lines.push(
+          '# --- 1. Static FFmpeg & FFprobe (No Homebrew) ---',
+          'TMP_FF=$(mktemp -d)',
+          'if [ "$ARCH" = "arm64" ]; then',
+          '  FFMPEG_URL="https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip"',
+          '  FFPROBE_URL="https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip"',
+          'else',
+          '  FFMPEG_URL="https://evermeet.cx/ffmpeg/getrelease/ffmpeg/zip"',
+          '  FFPROBE_URL="https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip"',
+          'fi',
+          'curl -fSL "$FFMPEG_URL" -o "$TMP_FF/ffmpeg.zip"',
+          'ditto -xk "$TMP_FF/ffmpeg.zip" "$TMP_FF/ff"',
+          'find "$TMP_FF/ff" -type f -name "ffmpeg" -exec cp {} "$LOCAL_TOOLS_DIR/bin/ffmpeg" \\;',
+          'curl -fSL "$FFPROBE_URL" -o "$TMP_FF/ffprobe.zip"',
+          'ditto -xk "$TMP_FF/ffprobe.zip" "$TMP_FF/fp"',
+          'find "$TMP_FF/fp" -type f -name "ffprobe" -exec cp {} "$LOCAL_TOOLS_DIR/bin/ffprobe" \\;',
+          'chmod +x "$LOCAL_TOOLS_DIR/bin/ffmpeg" "$LOCAL_TOOLS_DIR/bin/ffprobe"',
+          'xattr -cr "$LOCAL_TOOLS_DIR/bin/ffmpeg" "$LOCAL_TOOLS_DIR/bin/ffprobe" 2>/dev/null || true',
+          'rm -rf "$TMP_FF"',
+          ''
+        );
+      }
+    }
+
+    if (wantDemucs || wantMatchering) {
+      lines.push(
+        '# --- Isolated Python Virtual Environment (Demucs / Matchering) ---',
+        'PYTHON_BIN="$(command -v python3)"',
+        'if [ ! -d "$LOCAL_TOOLS_DIR/venv" ]; then',
+        '  "$PYTHON_BIN" -m venv "$LOCAL_TOOLS_DIR/venv"',
+        'fi',
+        '"$LOCAL_TOOLS_DIR/venv/bin/pip" install --upgrade pip',
+        ''
+      );
+    }
+
+    if (wantDemucs) {
+      lines.push(
+        '# --- Demucs Stem Separator (Apple Silicon MPS / Intel CPU --segment 7) ---',
+        '"$LOCAL_TOOLS_DIR/venv/bin/pip" install --upgrade demucs',
+        'ln -sf "$LOCAL_TOOLS_DIR/venv/bin/demucs" "$LOCAL_TOOLS_DIR/bin/demucs"',
+        'chmod +x "$LOCAL_TOOLS_DIR/bin/demucs"',
+        ''
+      );
+    }
+
+    if (wantMatchering) {
+      lines.push(
+        '# --- Matchering Reference Mastering CLI Wrapper ---',
+        '"$LOCAL_TOOLS_DIR/venv/bin/pip" install --upgrade matchering',
+        'cat > "$LOCAL_TOOLS_DIR/bin/matchering" <<EOF',
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        'if [ "\\${1:-}" = "--help" ] || [ "\\${1:-}" = "-h" ]; then',
+        '  echo "gCut Matchering CLI wrapper (target.wav reference.wav output.wav)"',
+        '  exit 0',
+        'fi',
+        'if [ "\\$#" -lt 3 ]; then',
+        '  echo "Usage: matchering <target.wav> <reference.wav> <output.wav>" >&2',
+        '  exit 1',
+        'fi',
+        'exec "$LOCAL_TOOLS_DIR/venv/bin/python" -c "import sys, matchering as mg; mg.process(target=sys.argv[1], reference=sys.argv[2], results=[mg.pcm24(sys.argv[3])])" "\\$1" "\\$2" "\\$3"',
+        'EOF',
+        'chmod +x "$LOCAL_TOOLS_DIR/bin/matchering"',
+        ''
+      );
+    }
+
+    if (wantRife) {
+      lines.push(
+        '# --- RIFE AI 48 fps Frame Interpolation (rife-ncnn-vulkan) ---',
+        'TMP_RIFE=$(mktemp -d)',
+        'RIFE_ZIP_URL=$(curl -fsSL "https://api.github.com/repos/nihui/rife-ncnn-vulkan/releases/latest" | python3 -c "import json,sys; data=json.load(sys.stdin); print(next((a[\'browser_download_url\'] for a in data.get(\'assets\',[]) if \'macos\' in a.get(\'name\',\'\').lower() and a.get(\'name\',\'\').lower().endswith(\'.zip\')), \'\'))")',
+        'if [ -n "$RIFE_ZIP_URL" ]; then',
+        '  curl -fSL "$RIFE_ZIP_URL" -o "$TMP_RIFE/rife.zip"',
+        '  ditto -xk "$TMP_RIFE/rife.zip" "$TMP_RIFE/out"',
+        '  find "$TMP_RIFE/out" -type f -name "rife-ncnn-vulkan" -exec cp {} "$LOCAL_TOOLS_DIR/bin/rife-ncnn-vulkan" \\;',
+        '  RIFE_MODEL=$(find "$TMP_RIFE/out" -type d -name "rife-v4.6" | head -n 1)',
+        '  [ -z "$RIFE_MODEL" ] && RIFE_MODEL=$(find "$TMP_RIFE/out" -type d -name "rife*" | head -n 1)',
+        '  [ -n "$RIFE_MODEL" ] && ditto "$RIFE_MODEL" "$LOCAL_TOOLS_DIR/bin/$(basename "$RIFE_MODEL")"',
+        '  chmod +x "$LOCAL_TOOLS_DIR/bin/rife-ncnn-vulkan" 2>/dev/null || true',
+        'fi',
+        'rm -rf "$TMP_RIFE"',
+        ''
+      );
+    }
+
+    if (wantPlugins) {
+      lines.push(
+        '# --- VST3 & Audio Units (.component) Plugin Folders ---',
+        'mkdir -p "$LOCAL_TOOLS_DIR/plugins/vst3" "$LOCAL_TOOLS_DIR/plugins/au" "$HOME/Library/Audio/Plug-Ins/VST3" "$HOME/Library/Audio/Plug-Ins/Components"',
+        ''
+      );
+    }
+
+    lines.push(
+      'xattr -cr "$LOCAL_TOOLS_DIR/bin" 2>/dev/null || true',
+      'echo ""',
+      'echo "Done! Installed tools in $LOCAL_TOOLS_DIR/bin:"',
+      'ls -lh "$LOCAL_TOOLS_DIR/bin"',
+      'echo "Return to gCut -> Tools Setup and click Re-verify All Tools."'
+    );
+
+    return lines.join('\n').replace(/\r/g, '');
+  }
+
   function computeAbLevelMatchGains(beforeLufs, afterLufs, enabled) {
     if (!enabled) return { gainOrig: 1.0, gainMast: 1.0 };
     const b = Number(beforeLufs);
@@ -7709,7 +7879,7 @@
     return { gainOrig: 1.0, gainMast: 1.0 };
   }
 
-  window.__gcutMasterHelpers = { buildToolFallbackCommand, computeAbLevelMatchGains };
+  window.__gcutMasterHelpers = { buildToolFallbackCommand, buildToolsInstallBashScript, computeAbLevelMatchGains };
 
   function syncToolStatusIndicators() {
     const sys = state.systemStatus || {};
@@ -7996,6 +8166,30 @@
     if (el.masterAudioModal && !el.masterAudioModal.classList.contains('hidden')) {
       syncMasterToolAvailabilityUI();
     }
+    renderToolsAutoScript();
+  }
+
+  function renderToolsAutoScript() {
+    if (!el.toolsAutoScriptPre) return;
+    const hw = state.toolRegistry?.hostHardware || state.systemStatus?.hostHardware;
+    const localDir = state.toolRegistry?.localToolsDir || state.systemStatus?.localToolsDir || './local_tools';
+    if (el.toolsAutoScriptArchNote && hw) {
+      el.toolsAutoScriptArchNote.textContent = hw.isIntelMac
+        ? `Target: Intel (${hw.arch})`
+        : `Target: Apple Silicon (${hw.arch || 'arm64'})`;
+    }
+    el.toolsAutoScriptPre.textContent = buildToolsInstallBashScript(
+      {
+        mode: el.toolsScriptModeSelect?.value || 'brew',
+        ffmpeg: Boolean(el.toolsScriptChkFfmpeg?.checked),
+        demucs: Boolean(el.toolsScriptChkDemucs?.checked),
+        matchering: Boolean(el.toolsScriptChkMatchering?.checked),
+        rife: Boolean(el.toolsScriptChkRife?.checked),
+        plugins: Boolean(el.toolsScriptChkPlugins?.checked),
+      },
+      hw,
+      localDir
+    );
   }
 
   async function openToolsSetupModal() {
@@ -10643,6 +10837,48 @@
     }
     if (el.reverifyFallbackBtn) {
       el.reverifyFallbackBtn.onclick = () => verifyToolsOnBackend(el.toolsFallbackSlotSelect?.value || '');
+    }
+
+    if (el.toolsScriptModeSelect) el.toolsScriptModeSelect.onchange = renderToolsAutoScript;
+    [
+      el.toolsScriptChkFfmpeg,
+      el.toolsScriptChkDemucs,
+      el.toolsScriptChkMatchering,
+      el.toolsScriptChkRife,
+      el.toolsScriptChkPlugins,
+    ].forEach((chk) => {
+      if (chk) chk.onchange = renderToolsAutoScript;
+    });
+    if (el.copyAutoScriptBtn) {
+      el.copyAutoScriptBtn.onclick = async () => {
+        const txt = el.toolsAutoScriptPre?.textContent || '';
+        if (!txt) return;
+        try {
+          await navigator.clipboard.writeText(txt);
+          showToast('Bash installer script copied to clipboard.', 'success');
+        } catch {
+          showToast('Select the script box and press Cmd+C to copy.', 'info');
+        }
+      };
+    }
+    if (el.downloadAutoScriptBtn) {
+      el.downloadAutoScriptBtn.onclick = () => {
+        const txt = (el.toolsAutoScriptPre?.textContent || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        if (!txt) return;
+        const blob = new Blob([txt + '\n'], { type: 'text/x-shellscript' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'install_gcut_tools.command';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast('Downloaded install_gcut_tools.command (run: chmod +x install_gcut_tools.command && ./install_gcut_tools.command).', 'success');
+      };
+    }
+    if (el.reverifyAfterAutoScriptBtn) {
+      el.reverifyAfterAutoScriptBtn.onclick = () => verifyToolsOnBackend('');
     }
 
     // Master Audio Studio Modal & A/B Bypass Transport

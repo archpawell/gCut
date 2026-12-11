@@ -1,11 +1,21 @@
 {
-  "version": "1.5.0",
+  "version": "1.5.1",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.1",
+      "type": "tiny",
+      "date": "2026-12-11",
+      "title": "Auto-Download Bash Script Generator in Mastering Tools Setup",
+      "changes": [
+        "Added an Auto-Download Bash Script Generator inside Mastering Tools Setup with selectable Homebrew + Python venv or No-Homebrew Static curl + venv modes",
+        "Supports per-tool checkboxes (FFmpeg + FFprobe, Demucs Stems, Matchering CLI wrapper, RIFE AI 48 fps, VST3/AU plugin folders) with live architecture-aware macOS commands, Clipboard Copy, one-click Download .command script, and Re-verify All Tools"
+      ]
+    },
     {
       "version": "1.5.0",
       "type": "minor",
