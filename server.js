@@ -313,7 +313,7 @@ function inspectBinaryArch(filePath) {
   let arches = inspectMachoArches(target);
   let raw = '';
   if (arches.length === 0 || process.platform === 'darwin') {
-    raw = runQuietStdout('file', ['-b', target], 5000);
+    raw = runQuietStdout('file', ['-bL', target], 5000);
     const low = raw.toLowerCase();
     if (arches.length === 0 && low) {
       const parsed = [];
@@ -572,7 +572,7 @@ function verifyToolTarget(toolId, targetPath, hostHw = null) {
   let lastErr = '';
   for (const flags of flagSets) {
     try {
-      const stdout = execFileSync(cmd, [...baseArgs, ...flags], { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] });
+      const stdout = execFileSync(cmd, [...baseArgs, ...flags], { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'] });
       const firstLine = (stdout || '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) || 'Verified';
       return {
         verified: true,
@@ -1794,7 +1794,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.5.1',
+    version: '1.5.2',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -1802,7 +1802,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.5.1').replace(/^v/i, '').trim() || '1.5.1';
+        const version = String(data.version || '1.5.2').replace(/^v/i, '').trim() || '1.5.2';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };

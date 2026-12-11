@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261211b" />
+  <link rel="stylesheet" href="/styles.css?v=20261211c" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -29,7 +29,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.1</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.2</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -1355,8 +1355,8 @@
             <label class="field-group field-inline">
               <span>Install Source</span>
               <select id="toolsScriptModeSelect" class="select-sm">
-                <option value="brew">Homebrew + Python venv (Recommended)</option>
-                <option value="static">No-Homebrew Static curl + Python venv</option>
+                <option value="brew">Homebrew + Python 3.11 venv (Apple Silicon)</option>
+                <option value="static">No-Homebrew Static curl + Python 3.11 venv (Recommended for Intel)</option>
               </select>
             </label>
             <div class="tools-script-checks">
@@ -1744,6 +1744,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261211b"></script>
+  <script src="/app.js?v=20261211c"></script>
 </body>
 </html>

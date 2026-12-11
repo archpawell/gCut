@@ -55,7 +55,7 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.5.1',
+      version: '1.5.2',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -68,9 +68,10 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.5.1',
+    appVersion: '1.5.2',
     changelog: [],
     toolRegistry: null,
+    toolsScriptModeTouched: false,
     fsToolSlot: null,
     mastering: {
       uploadId: null,
@@ -7657,7 +7658,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.5.1').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.5.2').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -7728,7 +7729,13 @@
       '#!/usr/bin/env bash',
       'set -euo pipefail',
       '',
-      `# gCut Mastering Tools Auto-Installer (${mode === 'brew' ? 'Homebrew + venv' : 'Static curl + venv'}, detected host: ${detectedArch})`,
+      `# gCut Mastering Tools Auto-Installer (${mode === 'brew' ? 'Homebrew/Hybrid + Python 3.11 venv' : 'Static curl + Python 3.11 venv'}, detected host: ${detectedArch})`,
+      'if [ "$(id -u)" -eq 0 ]; then',
+      '  echo "ERROR: Do not run this script with sudo or as root (Homebrew rejects root)."',
+      '  echo "Run it as your normal macOS user:  bash \\"$0\\""',
+      '  exit 1',
+      'fi',
+      '',
       'ARCH="$(uname -m)"',
       `LOCAL_TOOLS_DIR="${safeDir}"`,
       'mkdir -p "$LOCAL_TOOLS_DIR/bin"',
@@ -7737,45 +7744,69 @@
     ];
 
     if (wantFfmpeg) {
+      lines.push(
+        'install_static_ffmpeg() {',
+        '  TMP_FF=$(mktemp -d)',
+        '  if [ "$ARCH" = "arm64" ]; then',
+        '    FFMPEG_URL="https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip"',
+        '    FFPROBE_URL="https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip"',
+        '  else',
+        '    FFMPEG_URL="https://evermeet.cx/ffmpeg/getrelease/ffmpeg/zip"',
+        '    FFPROBE_URL="https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip"',
+        '  fi',
+        '  rm -f "$LOCAL_TOOLS_DIR/bin/ffmpeg" "$LOCAL_TOOLS_DIR/bin/ffprobe"',
+        '  curl -fSL "$FFMPEG_URL" -o "$TMP_FF/ffmpeg.zip"',
+        '  ditto -xk "$TMP_FF/ffmpeg.zip" "$TMP_FF/ff"',
+        '  find "$TMP_FF/ff" -type f -name "ffmpeg" -exec cp {} "$LOCAL_TOOLS_DIR/bin/ffmpeg" \\;',
+        '  curl -fSL "$FFPROBE_URL" -o "$TMP_FF/ffprobe.zip"',
+        '  ditto -xk "$TMP_FF/ffprobe.zip" "$TMP_FF/fp"',
+        '  find "$TMP_FF/fp" -type f -name "ffprobe" -exec cp {} "$LOCAL_TOOLS_DIR/bin/ffprobe" \\;',
+        '  chmod +x "$LOCAL_TOOLS_DIR/bin/ffmpeg" "$LOCAL_TOOLS_DIR/bin/ffprobe"',
+        '  xattr -cr "$LOCAL_TOOLS_DIR/bin/ffmpeg" "$LOCAL_TOOLS_DIR/bin/ffprobe" 2>/dev/null || true',
+        '  rm -rf "$TMP_FF"',
+        '}',
+        ''
+      );
       if (mode === 'brew') {
         lines.push(
-          '# --- 1. FFmpeg & FFprobe via Homebrew ---',
+          '# --- 1. FFmpeg & FFprobe (Reuse Existing -> Homebrew arm64 / Static Intel fallback) ---',
           'if ! command -v brew >/dev/null 2>&1; then',
-          '  [ -x /opt/homebrew/bin/brew ] && eval "$(/opt/homebrew/bin/brew shellenv)"',
-          '  [ -x /usr/local/bin/brew ] && eval "$(/usr/local/bin/brew shellenv)"',
+          '  if [ -x /opt/homebrew/bin/brew ]; then eval "$(/opt/homebrew/bin/brew shellenv)"; fi',
+          '  if [ -x /usr/local/bin/brew ]; then eval "$(/usr/local/bin/brew shellenv)"; fi',
           'fi',
-          'if ! command -v brew >/dev/null 2>&1; then',
-          '  echo "Homebrew not found — installing official Homebrew..."',
-          '  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"',
-          '  [ -x /opt/homebrew/bin/brew ] && eval "$(/opt/homebrew/bin/brew shellenv)"',
-          '  [ -x /usr/local/bin/brew ] && eval "$(/usr/local/bin/brew shellenv)"',
+          'EXISTING_FF="$(command -v ffmpeg 2>/dev/null || true)"',
+          'EXISTING_FP="$(command -v ffprobe 2>/dev/null || true)"',
+          'if [ -x "$LOCAL_TOOLS_DIR/bin/ffmpeg" ] && [ -x "$LOCAL_TOOLS_DIR/bin/ffprobe" ]; then',
+          '  echo "Using existing FFmpeg & FFprobe in $LOCAL_TOOLS_DIR/bin"',
+          'elif [ -n "$EXISTING_FF" ] && [ -n "$EXISTING_FP" ]; then',
+          '  echo "Linking existing system FFmpeg ($EXISTING_FF) & FFprobe ($EXISTING_FP)..."',
+          '  if [ "$EXISTING_FF" != "$LOCAL_TOOLS_DIR/bin/ffmpeg" ]; then ln -sf "$EXISTING_FF" "$LOCAL_TOOLS_DIR/bin/ffmpeg"; fi',
+          '  if [ "$EXISTING_FP" != "$LOCAL_TOOLS_DIR/bin/ffprobe" ]; then ln -sf "$EXISTING_FP" "$LOCAL_TOOLS_DIR/bin/ffprobe"; fi',
+          'elif [ "$ARCH" = "x86_64" ]; then',
+          '  echo "Intel macOS detected (Homebrew dropped Intel binary bottles) — downloading fast static FFmpeg & FFprobe..."',
+          '  install_static_ffmpeg',
+          'else',
+          '  if ! command -v brew >/dev/null 2>&1; then',
+          '    echo "Homebrew not found — installing official Homebrew..."',
+          '    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"',
+          '    if [ -x /opt/homebrew/bin/brew ]; then eval "$(/opt/homebrew/bin/brew shellenv)"; fi',
+          '    if [ -x /usr/local/bin/brew ]; then eval "$(/usr/local/bin/brew shellenv)"; fi',
+          '  fi',
+          '  if HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ffmpeg; then',
+          '    BREW_PREFIX="$(brew --prefix)"',
+          '    ln -sf "$BREW_PREFIX/bin/ffmpeg" "$LOCAL_TOOLS_DIR/bin/ffmpeg"',
+          '    ln -sf "$BREW_PREFIX/bin/ffprobe" "$LOCAL_TOOLS_DIR/bin/ffprobe"',
+          '  else',
+          '    echo "Homebrew FFmpeg install failed — falling back to static FFmpeg & FFprobe..."',
+          '    install_static_ffmpeg',
+          '  fi',
           'fi',
-          'brew install ffmpeg',
-          'BREW_PREFIX="$(brew --prefix)"',
-          'ln -sf "$BREW_PREFIX/bin/ffmpeg" "$LOCAL_TOOLS_DIR/bin/ffmpeg"',
-          'ln -sf "$BREW_PREFIX/bin/ffprobe" "$LOCAL_TOOLS_DIR/bin/ffprobe"',
           ''
         );
       } else {
         lines.push(
           '# --- 1. Static FFmpeg & FFprobe (No Homebrew) ---',
-          'TMP_FF=$(mktemp -d)',
-          'if [ "$ARCH" = "arm64" ]; then',
-          '  FFMPEG_URL="https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip"',
-          '  FFPROBE_URL="https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip"',
-          'else',
-          '  FFMPEG_URL="https://evermeet.cx/ffmpeg/getrelease/ffmpeg/zip"',
-          '  FFPROBE_URL="https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip"',
-          'fi',
-          'curl -fSL "$FFMPEG_URL" -o "$TMP_FF/ffmpeg.zip"',
-          'ditto -xk "$TMP_FF/ffmpeg.zip" "$TMP_FF/ff"',
-          'find "$TMP_FF/ff" -type f -name "ffmpeg" -exec cp {} "$LOCAL_TOOLS_DIR/bin/ffmpeg" \\;',
-          'curl -fSL "$FFPROBE_URL" -o "$TMP_FF/ffprobe.zip"',
-          'ditto -xk "$TMP_FF/ffprobe.zip" "$TMP_FF/fp"',
-          'find "$TMP_FF/fp" -type f -name "ffprobe" -exec cp {} "$LOCAL_TOOLS_DIR/bin/ffprobe" \\;',
-          'chmod +x "$LOCAL_TOOLS_DIR/bin/ffmpeg" "$LOCAL_TOOLS_DIR/bin/ffprobe"',
-          'xattr -cr "$LOCAL_TOOLS_DIR/bin/ffmpeg" "$LOCAL_TOOLS_DIR/bin/ffprobe" 2>/dev/null || true',
-          'rm -rf "$TMP_FF"',
+          'install_static_ffmpeg',
           ''
         );
       }
@@ -7783,30 +7814,79 @@
 
     if (wantDemucs || wantMatchering) {
       lines.push(
-        '# --- Isolated Python Virtual Environment (Demucs / Matchering) ---',
-        'PYTHON_BIN="$(command -v python3)"',
-        'if [ ! -d "$LOCAL_TOOLS_DIR/venv" ]; then',
-        '  "$PYTHON_BIN" -m venv "$LOCAL_TOOLS_DIR/venv"',
+        '# --- Isolated Python 3.11 Virtual Environment (PyTorch/Demucs require Python 3.10-3.11) ---',
+        'if [ -x "$LOCAL_TOOLS_DIR/venv/bin/python" ]; then',
+        '  if ! "$LOCAL_TOOLS_DIR/venv/bin/python" -c "import platform, sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] <= (3, 11) and platform.machine() == sys.argv[1] else 1)" "$ARCH" 2>/dev/null; then',
+        '    echo "Removing incompatible venv (requires Python 3.10-3.11 matching $ARCH)..."',
+        '    rm -rf "$LOCAL_TOOLS_DIR/venv"',
+        '  fi',
+        'elif [ -d "$LOCAL_TOOLS_DIR/venv" ]; then',
+        '  rm -rf "$LOCAL_TOOLS_DIR/venv"',
         'fi',
-        '"$LOCAL_TOOLS_DIR/venv/bin/pip" install --upgrade pip',
+        '',
+        'if [ ! -d "$LOCAL_TOOLS_DIR/venv" ]; then',
+        '  PYTHON_BIN=""',
+        '  for PY_CAND in \\',
+        '    python3.11 \\',
+        '    /opt/homebrew/bin/python3.11 \\',
+        '    /usr/local/bin/python3.11 \\',
+        '    /Library/Frameworks/Python.framework/Versions/3.11/bin/python3.11 \\',
+        '    python3.10 \\',
+        '    /opt/homebrew/bin/python3.10 \\',
+        '    /usr/local/bin/python3.10 \\',
+        '    python3',
+        '  do',
+        '    if command -v "$PY_CAND" >/dev/null 2>&1; then',
+        '      PY_PATH="$(command -v "$PY_CAND")"',
+        '      if "$PY_PATH" -c "import platform, sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] <= (3, 11) and platform.machine() == sys.argv[1] else 1)" "$ARCH" 2>/dev/null; then',
+        '        PYTHON_BIN="$PY_PATH"',
+        '        break',
+        '      fi',
+        '    fi',
+        '  done',
+        '  if [ -n "$PYTHON_BIN" ]; then',
+        '    echo "Creating Python venv with $PYTHON_BIN..."',
+        '    "$PYTHON_BIN" -m venv "$LOCAL_TOOLS_DIR/venv"',
+        '  else',
+        '    echo "No local Python 3.10-3.11 found — downloading standalone Python 3.11 via Astral uv..."',
+        '    UV_BIN="$(command -v uv 2>/dev/null || true)"',
+        '    if [ -z "$UV_BIN" ] && [ -x "$LOCAL_TOOLS_DIR/uv-bin/uv" ]; then',
+        '      UV_BIN="$LOCAL_TOOLS_DIR/uv-bin/uv"',
+        '    fi',
+        '    if [ -z "$UV_BIN" ]; then',
+        '      mkdir -p "$LOCAL_TOOLS_DIR/uv-bin"',
+        '      curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$LOCAL_TOOLS_DIR/uv-bin" UV_NO_MODIFY_PATH=1 sh',
+        '      UV_BIN="$LOCAL_TOOLS_DIR/uv-bin/uv"',
+        '    fi',
+        '    mkdir -p "$LOCAL_TOOLS_DIR/uv-python"',
+        '    UV_PYTHON_INSTALL_DIR="$LOCAL_TOOLS_DIR/uv-python" "$UV_BIN" venv --seed --python 3.11 "$LOCAL_TOOLS_DIR/venv"',
+        '  fi',
+        'fi',
+        '"$LOCAL_TOOLS_DIR/venv/bin/python" -m pip install --upgrade pip setuptools wheel',
         ''
       );
     }
 
     if (wantDemucs) {
       lines.push(
-        '# --- Demucs Stem Separator (Apple Silicon MPS / Intel CPU --segment 7) ---',
-        '"$LOCAL_TOOLS_DIR/venv/bin/pip" install --upgrade demucs',
+        '# --- Demucs Stem Separator (Intel x86_64: torch 2.0.1 + demucs 4.0.1 | Apple Silicon: torch 2.5.1 + demucs 4.1.0) ---',
+        'if [ "$ARCH" = "x86_64" ]; then',
+        '  "$LOCAL_TOOLS_DIR/venv/bin/python" -m pip install "numpy==1.26.4" "torch==2.0.1" "torchaudio==2.0.2" "soundfile>=0.12.1" "demucs==4.0.1"',
+        'else',
+        '  "$LOCAL_TOOLS_DIR/venv/bin/python" -m pip install "numpy==1.26.4" "torch==2.5.1" "torchaudio==2.5.1" "soundfile>=0.12.1" "demucs==4.1.0"',
+        'fi',
         'ln -sf "$LOCAL_TOOLS_DIR/venv/bin/demucs" "$LOCAL_TOOLS_DIR/bin/demucs"',
         'chmod +x "$LOCAL_TOOLS_DIR/bin/demucs"',
+        '"$LOCAL_TOOLS_DIR/venv/bin/python" -c "import sys, numpy, torch, torchaudio, demucs; print(\'Demucs ready — Python\', sys.version.split()[0], \'| torch\', torch.__version__, \'| numpy\', numpy.__version__)"',
         ''
       );
     }
 
     if (wantMatchering) {
       lines.push(
-        '# --- Matchering Reference Mastering CLI Wrapper ---',
-        '"$LOCAL_TOOLS_DIR/venv/bin/pip" install --upgrade matchering',
+        '# --- Matchering Reference Mastering CLI Wrapper (pinned numpy==1.26.4) ---',
+        '"$LOCAL_TOOLS_DIR/venv/bin/python" -m pip install "numpy==1.26.4" "soundfile>=0.12.1" matchering',
+        'rm -f "$LOCAL_TOOLS_DIR/bin/matchering"',
         'cat > "$LOCAL_TOOLS_DIR/bin/matchering" <<EOF',
         '#!/usr/bin/env bash',
         'set -euo pipefail',
@@ -7821,6 +7901,7 @@
         'exec "$LOCAL_TOOLS_DIR/venv/bin/python" -c "import sys, matchering as mg; mg.process(target=sys.argv[1], reference=sys.argv[2], results=[mg.pcm24(sys.argv[3])])" "\\$1" "\\$2" "\\$3"',
         'EOF',
         'chmod +x "$LOCAL_TOOLS_DIR/bin/matchering"',
+        '"$LOCAL_TOOLS_DIR/venv/bin/python" -c "import matchering; print(\'Matchering ready\')"',
         ''
       );
     }
@@ -7833,10 +7914,11 @@
         'if [ -n "$RIFE_ZIP_URL" ]; then',
         '  curl -fSL "$RIFE_ZIP_URL" -o "$TMP_RIFE/rife.zip"',
         '  ditto -xk "$TMP_RIFE/rife.zip" "$TMP_RIFE/out"',
+        '  rm -f "$LOCAL_TOOLS_DIR/bin/rife-ncnn-vulkan"',
         '  find "$TMP_RIFE/out" -type f -name "rife-ncnn-vulkan" -exec cp {} "$LOCAL_TOOLS_DIR/bin/rife-ncnn-vulkan" \\;',
         '  RIFE_MODEL=$(find "$TMP_RIFE/out" -type d -name "rife-v4.6" | head -n 1)',
-        '  [ -z "$RIFE_MODEL" ] && RIFE_MODEL=$(find "$TMP_RIFE/out" -type d -name "rife*" | head -n 1)',
-        '  [ -n "$RIFE_MODEL" ] && ditto "$RIFE_MODEL" "$LOCAL_TOOLS_DIR/bin/$(basename "$RIFE_MODEL")"',
+        '  if [ -z "$RIFE_MODEL" ]; then RIFE_MODEL=$(find "$TMP_RIFE/out" -type d -name "rife*" | head -n 1); fi',
+        '  if [ -n "$RIFE_MODEL" ]; then ditto "$RIFE_MODEL" "$LOCAL_TOOLS_DIR/bin/$(basename "$RIFE_MODEL")"; fi',
         '  chmod +x "$LOCAL_TOOLS_DIR/bin/rife-ncnn-vulkan" 2>/dev/null || true',
         'fi',
         'rm -rf "$TMP_RIFE"',
@@ -8173,10 +8255,13 @@
     if (!el.toolsAutoScriptPre) return;
     const hw = state.toolRegistry?.hostHardware || state.systemStatus?.hostHardware;
     const localDir = state.toolRegistry?.localToolsDir || state.systemStatus?.localToolsDir || './local_tools';
+    if (hw && el.toolsScriptModeSelect && !state.toolsScriptModeTouched) {
+      el.toolsScriptModeSelect.value = hw.isIntelMac ? 'static' : 'brew';
+    }
     if (el.toolsAutoScriptArchNote && hw) {
       el.toolsAutoScriptArchNote.textContent = hw.isIntelMac
-        ? `Target: Intel (${hw.arch})`
-        : `Target: Apple Silicon (${hw.arch || 'arm64'})`;
+        ? `Target: Intel (${hw.arch}) — Static FFmpeg + Python 3.11 (PyTorch 2.0.1 / Demucs 4.0.1)`
+        : `Target: Apple Silicon (${hw.arch || 'arm64'}) — Python 3.11 (PyTorch 2.5.1 MPS)`;
     }
     el.toolsAutoScriptPre.textContent = buildToolsInstallBashScript(
       {
@@ -10839,7 +10924,12 @@
       el.reverifyFallbackBtn.onclick = () => verifyToolsOnBackend(el.toolsFallbackSlotSelect?.value || '');
     }
 
-    if (el.toolsScriptModeSelect) el.toolsScriptModeSelect.onchange = renderToolsAutoScript;
+    if (el.toolsScriptModeSelect) {
+      el.toolsScriptModeSelect.onchange = () => {
+        state.toolsScriptModeTouched = true;
+        renderToolsAutoScript();
+      };
+    }
     [
       el.toolsScriptChkFfmpeg,
       el.toolsScriptChkDemucs,

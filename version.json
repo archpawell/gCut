@@ -1,11 +1,23 @@
 {
-  "version": "1.5.1",
+  "version": "1.5.2",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.2",
+      "type": "tiny",
+      "date": "2026-12-11",
+      "title": "Fix Intel x86_64 & Python 3.11 Compatibility in Tools Bash Installer",
+      "changes": [
+        "Auto-provisions an isolated Python 3.11 virtual environment via Astral uv when host Python is 3.12+/3.15 (auto-replacing incompatible existing venvs), fixing Demucs & PyTorch wheel resolution errors",
+        "Pins compatible prebuilt wheels per architecture (Intel x86_64: numpy 1.26.4, torch 2.0.1, torchaudio 2.0.2, demucs 4.0.1; Apple Silicon arm64: numpy 1.26.4, torch 2.5.1, torchaudio 2.5.1, demucs 4.1.0)",
+        "Defaults Intel Macs to Static curl + Python 3.11 venv mode, reuses existing system FFmpeg without Homebrew upgrades, disables Brew auto-update/auto-compile on Intel with static fallback, and blocks accidental sudo execution",
+        "Hardened backend symlink inspection (file -bL) and extended tool CLI verification timeouts to 30 seconds for cold PyTorch imports"
+      ]
+    },
     {
       "version": "1.5.1",
       "type": "tiny",
