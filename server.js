@@ -1794,7 +1794,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.5.4',
+    version: '1.5.5',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -1802,7 +1802,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.5.4').replace(/^v/i, '').trim() || '1.5.4';
+        const version = String(data.version || '1.5.5').replace(/^v/i, '').trim() || '1.5.5';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -3532,6 +3532,7 @@ app.post('/api/projects/:id/sources/:sourceId/relink', async (req, res) => {
       existing.id
     );
     if (existing.addedAt) updatedSource.addedAt = existing.addedAt;
+    updatedSource.relinkedAt = new Date().toISOString();
     if (fs.existsSync(pathsObj.cacheDir) && req.params.sourceId) {
       try {
         for (const entry of fs.readdirSync(pathsObj.cacheDir)) {
@@ -4344,19 +4345,23 @@ app.delete('/api/projects/:id/media/:filename', (req, res) => {
 // API: HTTP 206 Byte-Range Media Streaming & Cache Assets
 // ---------------------------------------------------------------------------
 
-function sendRangeMediaFile(req, res, filePath, contentTypeOverride = null) {
+function sendRangeMediaFile(req, res, filePath, contentTypeOverride = null, { cacheable = false } = {}) {
+  const MAX_OPEN_RANGE_CHUNK = 4 * 1024 * 1024;
   try {
     if (!filePath || !fs.existsSync(filePath)) {
       return res.status(404).send('Media file missing on disk');
     }
     const stat = fs.statSync(filePath);
     const totalSize = stat.size;
+    const etag = `"${totalSize}-${Math.trunc(stat.mtimeMs)}"`;
+    const cacheHdr = cacheable ? 'private, max-age=3600' : 'no-store';
     const contentType = contentTypeOverride || getMimeTypeForExt(path.extname(filePath));
     const range = req.headers.range;
 
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', contentType);
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', cacheHdr);
+    res.setHeader('ETag', etag);
 
     if (range) {
       const match = /bytes=(\d*)-(\d*)/.exec(range);
@@ -4364,7 +4369,9 @@ function sendRangeMediaFile(req, res, filePath, contentTypeOverride = null) {
         return res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
       }
       let start = match[1] ? Number.parseInt(match[1], 10) : 0;
-      let end = match[2] ? Number.parseInt(match[2], 10) : totalSize - 1;
+      let end = match[2]
+        ? Number.parseInt(match[2], 10)
+        : Math.min(totalSize - 1, start + MAX_OPEN_RANGE_CHUNK - 1);
 
       if (!match[1] && match[2]) {
         start = Math.max(0, totalSize - Number.parseInt(match[2], 10));
@@ -4381,11 +4388,31 @@ function sendRangeMediaFile(req, res, filePath, contentTypeOverride = null) {
       res.status(206);
       res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
       res.setHeader('Content-Length', chunkSize);
-      fs.createReadStream(filePath, { start, end }).pipe(res);
+      const rs = fs.createReadStream(filePath, { start, end });
+      res.on('close', () => {
+        if (!res.writableEnded) rs.destroy();
+      });
+      rs.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else rs.destroy();
+      });
+      rs.pipe(res);
     } else {
+      const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
+      if (cacheable && ifNoneMatch && (ifNoneMatch === etag || ifNoneMatch.split(',').map((x) => x.trim()).includes(etag))) {
+        return res.status(304).end();
+      }
       res.status(200);
       res.setHeader('Content-Length', totalSize);
-      fs.createReadStream(filePath).pipe(res);
+      const rs = fs.createReadStream(filePath);
+      res.on('close', () => {
+        if (!res.writableEnded) rs.destroy();
+      });
+      rs.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else rs.destroy();
+      });
+      rs.pipe(res);
     }
   } catch (err) {
     if (!res.headersSent) res.status(500).send(err.message);
@@ -4423,7 +4450,7 @@ app.get('/api/projects/:id/stream/:sourceId', (req, res) => {
       }
     }
 
-    return sendRangeMediaFile(req, res, filePath);
+    return sendRangeMediaFile(req, res, filePath, null, { cacheable: true });
   } catch (err) {
     res.status(500).send(err.message);
   }

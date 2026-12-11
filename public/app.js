@@ -33,6 +33,26 @@
   const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
   const AUDIO_POOL_BEHIND_SEC = 1.5;
   const AUDIO_POOL_AHEAD_SEC = 4.0;
+
+  function createEmptySlotState(loadToken = 0) {
+    return {
+      clipId: null,
+      sourceId: null,
+      streamUrl: null,
+      preseekedSec: null,
+      pendingSeekSec: null,
+      transformStr: '',
+      filterStr: '',
+      svgValuesStr: '',
+      playPending: false,
+      loadToken,
+      frameReady: false,
+      lastHardSeekAt: 0,
+      activatedAt: 0,
+      lastPlaybackTime: -1,
+      lastProgressAt: 0,
+    };
+  }
   const THREE_CIRCLES_SVG =
     '<svg class="project-svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">' +
     '<circle cx="12" cy="7.6" r="5" />' +
@@ -55,7 +75,7 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.5.4',
+      version: '1.5.5',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -68,7 +88,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.5.4',
+    appVersion: '1.5.5',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -136,9 +156,12 @@
 
     // Dual video playback state
     activeVideoSlot: 'A',
+    pendingSwapClipId: null,
+    pendingSwapSince: 0,
+    pausedSwapTarget: null,
     slotState: {
-      A: { clipId: null, sourceId: null, streamUrl: null, preseekedSec: null, pendingSeekSec: null, transformStr: '', filterStr: '', svgValuesStr: '' },
-      B: { clipId: null, sourceId: null, streamUrl: null, preseekedSec: null, pendingSeekSec: null, transformStr: '', filterStr: '', svgValuesStr: '' },
+      A: createEmptySlotState(0),
+      B: createEmptySlotState(0),
     },
     playStartAudioTime: 0,
     playStartTimelineSec: 0,
@@ -4697,6 +4720,42 @@
     });
   }
 
+  function buildSourceStreamUrl(projectId, srcOrId, { use48 = false, engine = '' } = {}) {
+    const src = srcOrId && typeof srcOrId === 'object' ? srcOrId : null;
+    const sourceId = src ? src.id : srcOrId;
+    const base = `/api/projects/${encodeURIComponent(projectId)}/stream/${encodeURIComponent(sourceId)}`;
+    const params = [];
+    if (use48 && engine) {
+      params.push('variant=48', `engine=${encodeURIComponent(engine)}`);
+    }
+    const rev = src ? (src.relinkedAt || src.addedAt || '') : '';
+    if (rev) {
+      params.push(`r=${encodeURIComponent(rev)}`);
+    }
+    return params.length > 0 ? `${base}?${params.join('&')}` : base;
+  }
+
+  function buildVideoClipStreamUrl(clip) {
+    if (!clip || !state.project) return '';
+    const src = getSourceById(clip.sourceId);
+    if (!src || src.missing) return '';
+    const projEng = getProjectInterpEngine();
+    const use48Stream =
+      getProjectTargetFps() === 48 &&
+      src.interpolated48 &&
+      src.interpolated48.engine === projEng &&
+      src.interpolated48.cacheFile;
+    return buildSourceStreamUrl(state.project.id, src, { use48: Boolean(use48Stream), engine: projEng });
+  }
+
+  function releaseClipFrameVideo() {
+    if (!clipFrameVideo) return;
+    clipFrameVideo.pause();
+    clipFrameVideo.removeAttribute('src');
+    clipFrameVideo.dataset.url = '';
+    clipFrameVideo.load();
+  }
+
   async function extractClipFrame(projectId, sourceId, frame) {
     if (!clipFrameVideo) {
       clipFrameVideo = document.createElement('video');
@@ -4705,7 +4764,8 @@
       clipFrameVideo.crossOrigin = 'anonymous';
     }
     const v = clipFrameVideo;
-    const url = `/api/projects/${projectId}/stream/${sourceId}`;
+    const srcObj = getSourceById(sourceId);
+    const url = buildSourceStreamUrl(projectId, srcObj || sourceId);
     if (v.dataset.url !== url) {
       v.dataset.url = '';
       const ready = waitForVideoEvent(v, 'loadeddata');
@@ -4733,11 +4793,15 @@
   }
 
   async function drainClipFrameQueue() {
-    if (clipFrameBusy || state.isPlaying) return;
+    if (clipFrameBusy || state.isPlaying) {
+      if (state.isPlaying && !clipFrameBusy) releaseClipFrameVideo();
+      return;
+    }
     clipFrameBusy = true;
     while (clipFrameQueue.length) {
       if (state.isPlaying) {
         clipFrameBusy = false;
+        releaseClipFrameVideo();
         return;
       }
       const job = clipFrameQueue.shift();
@@ -4754,6 +4818,7 @@
       }
     }
     clipFrameBusy = false;
+    releaseClipFrameVideo();
   }
 
   function requestClipFrame(sourceId, frame, cb) {
@@ -6267,7 +6332,8 @@
     const projectId = state.project.id;
     const p = (async () => {
       try {
-        const res = await fetch(`/api/projects/${projectId}/stream/${sourceId}`);
+        const srcObj = getSourceById(sourceId);
+        const res = await fetch(buildSourceStreamUrl(projectId, srcObj || sourceId));
         if (!res.ok) return null;
         const arr = await res.arrayBuffer();
         const decoded = await state.audioCtx.decodeAudioData(arr);
@@ -6310,8 +6376,8 @@
   }
 
   function clearBlendAndOverlay() {
-    el.videoPlayerA.classList.remove('blending', 'sliding');
-    el.videoPlayerB.classList.remove('blending', 'sliding');
+    el.videoPlayerA.classList.remove('blending', 'sliding', 'preloading');
+    el.videoPlayerB.classList.remove('blending', 'sliding', 'preloading');
     state.lastFadeOverlayKey = null;
     if (el.previewTransitionOverlay) {
       el.previewTransitionOverlay.style.opacity = '0';
@@ -6432,16 +6498,14 @@
     }
     state.reversedAudioBuffers.clear();
     clipFrameQueue.length = 0;
-    if (clipFrameVideo) {
-      clipFrameVideo.pause();
-      clipFrameVideo.removeAttribute('src');
-      clipFrameVideo.dataset.url = '';
-      clipFrameVideo.load();
-    }
+    releaseClipFrameVideo();
     for (const entry of state.audioNodePool.values()) {
       releaseClipAudioNode(entry);
     }
     state.audioNodePool.clear();
+    state.pausedSwapTarget = null;
+    state.pendingSwapClipId = null;
+    state.pendingSwapSince = 0;
 
     for (const [slot, player] of [['A', el.videoPlayerA], ['B', el.videoPlayerB]]) {
       player.pause();
@@ -6450,17 +6514,8 @@
       player.style.transform = '';
       player.style.filter = '';
       updateSlotSvgMatrix(slot, null);
-      player.classList.remove('blending', 'sliding');
-      state.slotState[slot] = {
-        clipId: null,
-        sourceId: null,
-        streamUrl: null,
-        preseekedSec: null,
-        pendingSeekSec: null,
-        transformStr: '',
-        filterStr: '',
-        svgValuesStr: '',
-      };
+      player.classList.remove('blending', 'sliding', 'preloading');
+      state.slotState[slot] = createEmptySlotState((state.slotState[slot]?.loadToken || 0) + 1);
     }
     if (el.previewTransitionOverlay) {
       el.previewTransitionOverlay.style.opacity = '0';
@@ -6494,7 +6549,7 @@
           const audioEl = new Audio();
           audioEl.crossOrigin = 'anonymous';
           audioEl.preload = 'auto';
-          audioEl.src = `/api/projects/${state.project.id}/stream/${src.id}`;
+          audioEl.src = buildSourceStreamUrl(state.project.id, src);
           const sourceNode = state.audioCtx.createMediaElementSource(audioEl);
           const normalGain = state.audioCtx.createGain();
           normalGain.gain.value = 1;
@@ -6603,6 +6658,22 @@
     return { active: null, next: null };
   }
 
+  function clampSeekSecForPlayer(player, sec) {
+    const raw = Math.max(0, Number(sec) || 0);
+    if (player && Number.isFinite(player.duration) && player.duration > 0.05) {
+      return Math.min(Math.max(0, player.duration - 0.02), raw);
+    }
+    return raw;
+  }
+
+  function isSlotFrameReady(slot, player) {
+    const p = player || (slot === 'A' ? el.videoPlayerA : el.videoPlayerB);
+    const st = state.slotState[slot];
+    if (!p || !st) return false;
+    if (st.pendingSeekSec !== null && st.pendingSeekSec !== undefined) return false;
+    return Boolean(p.readyState >= 2 && !p.seeking && (st.frameReady || p.videoWidth > 0));
+  }
+
   function setVideoSlotSource(slot, clip) {
     const player = slot === 'A' ? el.videoPlayerA : el.videoPlayerB;
     const st = state.slotState[slot];
@@ -6613,33 +6684,24 @@
         player.load();
         player.style.transform = '';
         player.style.filter = '';
+        player.classList.remove('preloading');
         updateSlotSvgMatrix(slot, null);
-        state.slotState[slot] = {
-          clipId: null,
-          sourceId: null,
-          streamUrl: null,
-          preseekedSec: null,
-          pendingSeekSec: null,
-          transformStr: '',
-          filterStr: '',
-          svgValuesStr: '',
-        };
+        state.slotState[slot] = createEmptySlotState((st.loadToken || 0) + 1);
       }
       return player;
     }
 
     const src = getSourceById(clip.sourceId);
     if (!src || src.missing) return player;
-    const projEng = getProjectInterpEngine();
-    const use48Stream =
-      getProjectTargetFps() === 48 &&
-      src.interpolated48 &&
-      src.interpolated48.engine === projEng &&
-      src.interpolated48.cacheFile;
-    const url = use48Stream
-      ? `/api/projects/${state.project.id}/stream/${src.id}?variant=48&engine=${projEng}`
-      : `/api/projects/${state.project.id}/stream/${src.id}`;
+    const url = buildVideoClipStreamUrl(clip);
     if (st.sourceId !== src.id || st.streamUrl !== url) {
+      st.loadToken = (st.loadToken || 0) + 1;
+      st.frameReady = false;
+      st.playPending = false;
+      st.lastHardSeekAt = 0;
+      st.activatedAt = 0;
+      st.lastPlaybackTime = -1;
+      st.lastProgressAt = 0;
       player.pause();
       player.src = url;
       player.load();
@@ -6649,6 +6711,8 @@
       st.pendingSeekSec = null;
     } else if (st.clipId !== clip.id) {
       st.preseekedSec = null;
+      st.lastHardSeekAt = 0;
+      st.activatedAt = 0;
     }
     st.clipId = clip.id;
     applyVideoSlotMirror(slot, clip);
@@ -6658,18 +6722,62 @@
   function seekVideoSlot(slot, targetSec) {
     const player = slot === 'A' ? el.videoPlayerA : el.videoPlayerB;
     const st = state.slotState[slot];
+    const clamped = clampSeekSecForPlayer(player, targetSec);
     if (player.readyState >= 1) {
       st.pendingSeekSec = null;
-      if (!player.seeking && Math.abs(player.currentTime - targetSec) > 0.01) {
-        player.currentTime = targetSec;
+      if (!player.seeking && Math.abs(player.currentTime - clamped) > 0.01) {
+        st.frameReady = false;
+        player.currentTime = clamped;
+      } else if (player.readyState >= 2 && !player.seeking) {
+        st.frameReady = true;
       }
     } else {
-      st.pendingSeekSec = targetSec;
+      st.frameReady = false;
+      st.pendingSeekSec = Math.max(0.001, Math.max(0, Number(targetSec) || 0));
     }
+  }
+
+  function preloadVideoSlot(slot, clip, targetSec, urgent = false) {
+    if (!clip || !state.project) return null;
+    const player = setVideoSlotSource(slot, clip);
+    const st = state.slotState[slot];
+    if (!player.paused) player.pause();
+    player.muted = true;
+    setSlotVideoGain(slot, 0, 0.008);
+    if (slot !== state.activeVideoSlot) {
+      player.classList.add('preloading');
+    }
+    const desiredRaw = Math.max(0.001, Number(targetSec) || 0);
+    const desired = clampSeekSecForPlayer(player, desiredRaw);
+    if (player.readyState >= 1) {
+      st.pendingSeekSec = null;
+      const needsSeek =
+        st.preseekedSec === null ||
+        Math.abs(st.preseekedSec - desired) > 0.01 ||
+        (urgent && Math.abs(player.currentTime - desired) > 0.05);
+      if (needsSeek && !player.seeking) {
+        if (Math.abs(player.currentTime - desired) > 0.0005) {
+          st.frameReady = false;
+          player.currentTime = desired;
+        } else if (player.readyState >= 2) {
+          st.frameReady = true;
+        }
+        st.preseekedSec = desired;
+      } else if (st.preseekedSec === null) {
+        st.preseekedSec = desired;
+      }
+    } else {
+      st.frameReady = false;
+      st.pendingSeekSec = desiredRaw;
+      st.preseekedSec = desiredRaw;
+    }
+    return player;
   }
 
   function swapActiveVideoSlot(nextSlot) {
     state.activeVideoSlot = nextSlot;
+    if (nextSlot === 'A') el.videoPlayerA.classList.remove('preloading');
+    else el.videoPlayerB.classList.remove('preloading');
     el.videoPlayerA.classList.toggle('active', nextSlot === 'A');
     el.videoPlayerB.classList.toggle('active', nextSlot === 'B');
   }
@@ -6927,9 +7035,12 @@
     el.previewEmptyOverlay.classList.add('hidden');
     state.lastPreviewBadgeText = null;
     el.previewClipBadge.classList.add('hidden');
+    state.pausedSwapTarget = null;
+    state.pendingSwapClipId = null;
+    state.pendingSwapSince = 0;
     clearBlendAndOverlay();
-    el.videoPlayerA.classList.remove('active', 'blending', 'sliding');
-    el.videoPlayerB.classList.remove('active', 'blending', 'sliding');
+    el.videoPlayerA.classList.remove('active', 'blending', 'sliding', 'preloading');
+    el.videoPlayerB.classList.remove('active', 'blending', 'sliding', 'preloading');
     el.videoPlayerA.pause();
     el.videoPlayerB.pause();
     if (state.audioCtx) {
@@ -6954,6 +7065,9 @@
       el.previewEmptyOverlay.classList.remove('hidden');
       state.lastPreviewBadgeText = null;
       el.previewClipBadge.classList.add('hidden');
+      state.pausedSwapTarget = null;
+      state.pendingSwapClipId = null;
+      state.pendingSwapSince = 0;
       if (el.previewStage) el.previewStage.style.background = '';
       clearBlendAndOverlay();
       setVideoSlotSource('A', null);
@@ -6988,6 +7102,9 @@
     const slideInfo = getActiveSlideAtFrame(clampedFrame);
     if (slideInfo) {
       if (el.previewStage) el.previewStage.style.background = '';
+      state.pausedSwapTarget = null;
+      state.pendingSwapClipId = null;
+      state.pendingSwapSince = 0;
       const { clipA, clipB, type, progress } = slideInfo;
       const srcA = getSourceById(clipA.sourceId);
       const srcB = getSourceById(clipB.sourceId);
@@ -6996,9 +7113,9 @@
       const playerB = setVideoSlotSource(slotB, clipB);
 
       playerA.classList.add('active', 'sliding');
-      playerA.classList.remove('blending');
+      playerA.classList.remove('blending', 'preloading');
       playerB.classList.add('active', 'sliding');
-      playerB.classList.remove('blending');
+      playerB.classList.remove('blending', 'preloading');
 
       applyVideoSlotMirror(slotA, clipA, getSlideTransformForType(type, progress, false), '');
       applyVideoSlotMirror(slotB, clipB, getSlideTransformForType(type, progress, true), '');
@@ -7016,24 +7133,25 @@
     const speedInfo = getActiveSpeedBurstAtFrame(clampedFrame);
     if (speedInfo) {
       if (el.previewStage) el.previewStage.style.background = '';
+      state.pausedSwapTarget = null;
+      state.pendingSwapClipId = null;
+      state.pendingSwapSince = 0;
       const { clip, nextClip, nextOffsetFrames, offsetFrames, type } = speedInfo;
       const src = getSourceById(clip.sourceId);
       const { slotA: activeSlot, slotB: inactiveSlot } = getSlotPairForTransform(clip);
       const activePlayer = setVideoSlotSource(activeSlot, clip);
       activePlayer.classList.add('active');
-      activePlayer.classList.remove('blending', 'sliding');
+      activePlayer.classList.remove('blending', 'sliding', 'preloading');
       applyVideoSlotMirror(activeSlot, clip, '', 'blur(1.25px)');
       activePlayer.pause();
       seekVideoSlot(activeSlot, getSourceSecForClipOffset(clip, offsetFrames));
 
       const inactivePlayer = setVideoSlotSource(inactiveSlot, nextClip || null);
       if (inactivePlayer) {
-        inactivePlayer.classList.remove('active', 'blending', 'sliding');
+        inactivePlayer.classList.remove('active', 'blending', 'sliding', 'preloading');
         inactivePlayer.pause();
         if (nextClip) {
-          const nextSec = getSourceSecForClipOffset(nextClip, nextOffsetFrames || 0);
-          seekVideoSlot(inactiveSlot, nextSec);
-          state.slotState[inactiveSlot].preseekedSec = nextSec;
+          preloadVideoSlot(inactiveSlot, nextClip, getSourceSecForClipOffset(nextClip, nextOffsetFrames || 0), true);
         }
       }
 
@@ -7046,6 +7164,9 @@
     const transInfo = getActiveTransformAtFrame(clampedFrame);
     if (transInfo) {
       if (el.previewStage) el.previewStage.style.background = '';
+      state.pausedSwapTarget = null;
+      state.pendingSwapClipId = null;
+      state.pendingSwapSince = 0;
       const { clipA, clipB } = transInfo;
       const srcA = getSourceById(clipA.sourceId);
       const srcB = getSourceById(clipB.sourceId);
@@ -7054,8 +7175,8 @@
       const playerB = setVideoSlotSource(slotB, clipB);
 
       playerA.classList.add('active');
-      playerA.classList.remove('blending', 'sliding');
-      playerB.classList.remove('active', 'sliding');
+      playerA.classList.remove('blending', 'sliding', 'preloading');
+      playerB.classList.remove('active', 'sliding', 'preloading');
       playerB.classList.add('blending');
       applyVideoSlotMirror(slotA, clipA, '', '');
       applyVideoSlotMirror(slotB, clipB, '', '');
@@ -7075,19 +7196,25 @@
 
     if (fadeInfo && fadeInfo.isCenter) {
       if (el.previewStage) el.previewStage.style.background = '';
+      state.pausedSwapTarget = null;
+      state.pendingSwapClipId = null;
+      state.pendingSwapSince = 0;
+      el.videoPlayerA.classList.remove('preloading');
+      el.videoPlayerB.classList.remove('preloading');
       const playerA = setVideoSlotSource(state.activeVideoSlot, fadeInfo.clipA);
       playerA.pause();
       const nextSlot = state.activeVideoSlot === 'A' ? 'B' : 'A';
-      const nextPlayer = setVideoSlotSource(nextSlot, fadeInfo.clipB);
-      nextPlayer.pause();
-      seekVideoSlot(nextSlot, fadeInfo.clipB.reversed ? fadeInfo.clipB.outFrame / FPS : fadeInfo.clipB.inFrame / FPS);
+      preloadVideoSlot(nextSlot, fadeInfo.clipB, fadeInfo.clipB.reversed ? fadeInfo.clipB.outFrame / FPS : fadeInfo.clipB.inFrame / FPS, true);
       setPreviewClipBadge(fadeInfo.color === '#FFFFFF' ? 'Fade White (Center)' : 'Fade Black (Center)');
       return;
     }
 
     const timelineSec = (clampedFrame + 0.01) / FPS;
     const { active, next } = getTrack1ClipAtTime(timelineSec);
-    if (!active) return;
+    if (!active) {
+      state.pausedSwapTarget = null;
+      return;
+    }
 
     if (el.previewStage) el.previewStage.style.background = '';
     const { clip } = active;
@@ -7095,19 +7222,63 @@
     if (!src || src.missing) return;
 
     const activeSlot = state.activeVideoSlot;
-    swapActiveVideoSlot(activeSlot);
-    const player = setVideoSlotSource(activeSlot, clip);
-    applyVideoSlotMirror(activeSlot, clip, '', '');
-    player.pause();
-    seekVideoSlot(activeSlot, getSourceSecForClipFrame(clip, clampedFrame));
-
     const inactiveSlot = activeSlot === 'A' ? 'B' : 'A';
-    if (next && next.clip) {
-      const nextPlayer = setVideoSlotSource(inactiveSlot, next.clip);
+    const actSt = state.slotState[activeSlot];
+    const inSt = state.slotState[inactiveSlot];
+    const targetUrl = buildVideoClipStreamUrl(clip);
+    const targetSrcSec = getSourceSecForClipFrame(clip, clampedFrame);
+    const activePlayer = activeSlot === 'A' ? el.videoPlayerA : el.videoPlayerB;
+    const inactivePlayer = inactiveSlot === 'A' ? el.videoPlayerA : el.videoPlayerB;
+
+    if (!actSt.sourceId || (actSt.sourceId === clip.sourceId && actSt.streamUrl === targetUrl)) {
+      state.pausedSwapTarget = null;
+      inactivePlayer.classList.remove('preloading');
+      const player = setVideoSlotSource(activeSlot, clip);
+      swapActiveVideoSlot(activeSlot);
+      applyVideoSlotMirror(activeSlot, clip, '', '');
+      player.pause();
+      seekVideoSlot(activeSlot, targetSrcSec);
+    } else if (inSt.sourceId === clip.sourceId && inSt.streamUrl === targetUrl) {
+      const nextPlayer = setVideoSlotSource(inactiveSlot, clip);
+      applyVideoSlotMirror(inactiveSlot, clip, '', '');
       nextPlayer.pause();
-      const nextStartSrc = next.clip.reversed ? next.clip.outFrame / FPS : next.clip.inFrame / FPS;
-      seekVideoSlot(inactiveSlot, nextStartSrc);
-      state.slotState[inactiveSlot].preseekedSec = nextStartSrc;
+      seekVideoSlot(inactiveSlot, targetSrcSec);
+      if (isSlotFrameReady(inactiveSlot, nextPlayer)) {
+        state.pausedSwapTarget = null;
+        activePlayer.pause();
+        swapActiveVideoSlot(inactiveSlot);
+      } else {
+        nextPlayer.classList.add('preloading');
+        state.pausedSwapTarget = {
+          slot: inactiveSlot,
+          clipId: clip.id,
+          loadToken: state.slotState[inactiveSlot].loadToken,
+        };
+      }
+    } else {
+      const nextPlayer = setVideoSlotSource(inactiveSlot, clip);
+      applyVideoSlotMirror(inactiveSlot, clip, '', '');
+      nextPlayer.pause();
+      nextPlayer.muted = true;
+      setSlotVideoGain(inactiveSlot, 0, 0.008);
+      nextPlayer.classList.add('preloading');
+      seekVideoSlot(inactiveSlot, targetSrcSec);
+      state.pausedSwapTarget = {
+        slot: inactiveSlot,
+        clipId: clip.id,
+        loadToken: state.slotState[inactiveSlot].loadToken,
+      };
+    }
+
+    if (!state.pausedSwapTarget) {
+      const finalActiveSlot = state.activeVideoSlot;
+      const finalStandbySlot = finalActiveSlot === 'A' ? 'B' : 'A';
+      if (next && next.clip) {
+        const nextStartSrc = next.clip.reversed ? next.clip.outFrame / FPS : next.clip.inFrame / FPS;
+        preloadVideoSlot(finalStandbySlot, next.clip, nextStartSrc, false);
+      } else {
+        setVideoSlotSource(finalStandbySlot, null);
+      }
     }
 
     setPreviewClipBadge(formatClipBadgeText(clip, src));
@@ -7121,21 +7292,24 @@
     { rateMultiplier = 1, forceMute = false, gainScale = 1, explicitTargetSrcSec = null } = {}
   ) {
     const player = slot === 'A' ? el.videoPlayerA : el.videoPlayerB;
+    const st = state.slotState[slot];
     const src = getSourceById(clip.sourceId);
     const baseSpeed = Number(clip.speed) > 0 ? Number(clip.speed) : 1;
     const absRate = Math.max(0.25, Math.min(8, baseSpeed * Math.abs(rateMultiplier)));
     const durSec = getClipDurationFrames(clip, 'track1') / FPS;
     const scrubbingReverse = clip.reversed || rateMultiplier < 0;
+    const now = performance.now();
 
     if (scrubbingReverse) {
       if (!player.paused) player.pause();
       player.muted = true;
       setSlotVideoGain(slot, 0, 0.01);
-      const targetSrcSec =
+      const rawTarget =
         explicitTargetSrcSec !== null
           ? explicitTargetSrcSec
           : Math.max(clip.inFrame / FPS, clip.outFrame / FPS - elapsedInClip * baseSpeed);
-      if (!player.seeking && Math.abs(player.currentTime - targetSrcSec) >= 0.45 / FPS) {
+      const targetSrcSec = clampSeekSecForPlayer(player, rawTarget);
+      if (player.readyState >= 1 && !player.seeking && Math.abs(player.currentTime - targetSrcSec) >= 0.45 / FPS) {
         player.currentTime = targetSrcSec;
       }
       return;
@@ -7146,31 +7320,98 @@
     const g = hasAudio ? computeEnvelopeGain(clip, Math.max(0, elapsedInClip), durSec) * gainScale : 0;
     setSlotVideoGain(slot, g, 0.015);
 
-    const targetSrcSec =
+    const rawTargetSrcSec =
       explicitTargetSrcSec !== null
         ? explicitTargetSrcSec
         : Math.min(clip.outFrame / FPS, clip.inFrame / FPS + Math.max(0, elapsedInClip) * baseSpeed);
+    const targetSrcSec = clampSeekSecForPlayer(player, rawTargetSrcSec);
 
     if (player.paused) {
-      if (player.readyState >= 2) {
-        if (!player.seeking && Math.abs(player.currentTime - targetSrcSec) > 0.05) {
+      if (player.readyState < 1) {
+        st.pendingSeekSec = Math.max(0.001, Math.max(0, Number(rawTargetSrcSec) || 0));
+        return;
+      }
+      if (player.readyState === 1) {
+        if (!player.seeking && Math.abs(player.currentTime - targetSrcSec) > 0.08 && now - st.lastHardSeekAt >= 400) {
+          st.frameReady = false;
+          st.lastHardSeekAt = now;
           player.currentTime = targetSrcSec;
         }
+        if (!st.playPending) {
+          st.playPending = true;
+          const tok = st.loadToken;
+          if (!st.activatedAt) st.activatedAt = now;
+          player
+            .play()
+            .then(() => {
+              if (st.loadToken === tok) {
+                st.playPending = false;
+                if (player.readyState >= 2) st.frameReady = true;
+              }
+            })
+            .catch(() => {
+              if (st.loadToken === tok) st.playPending = false;
+            });
+        }
+        return;
+      }
+      if (!player.seeking && Math.abs(player.currentTime - targetSrcSec) > 0.12 && now - st.lastHardSeekAt >= 400) {
+        st.frameReady = false;
+        st.lastHardSeekAt = now;
+        player.currentTime = targetSrcSec;
+      }
+      if (Math.abs(player.playbackRate - absRate) > 0.002) {
         player.playbackRate = absRate;
         player.preservesPitch = true;
-        player.play().catch(() => {});
       }
-    } else if (!player.seeking) {
+      if (!st.playPending) {
+        st.playPending = true;
+        const tok = st.loadToken;
+        if (!st.activatedAt) st.activatedAt = now;
+        player
+          .play()
+          .then(() => {
+            if (st.loadToken === tok) {
+              st.playPending = false;
+              st.frameReady = true;
+            }
+          })
+          .catch(() => {
+            if (st.loadToken === tok) st.playPending = false;
+          });
+      }
+      return;
+    }
+
+    if (!player.seeking) {
+      if (Math.abs(player.currentTime - st.lastPlaybackTime) > 0.005) {
+        st.lastPlaybackTime = player.currentTime;
+        st.lastProgressAt = now;
+      }
       const drift = player.currentTime - targetSrcSec;
-      const hardDriftLimit = Math.abs(rateMultiplier) > 1.5 ? 0.12 : 0.25;
-      if (Math.abs(drift) > hardDriftLimit) {
-        player.currentTime = targetSrcSec;
+      const isFastBurst = Math.abs(rateMultiplier) > 1.5;
+      const hardDriftLimit = isFastBurst ? 0.2 : 0.65;
+      const hardSeekCooldownMs = isFastBurst ? 300 : 1200;
+      const inStartupGrace = !isFastBurst && st.activatedAt > 0 && now - st.activatedAt < 700;
+      const severeDrift = Math.abs(drift) > (isFastBurst ? 0.45 : 1.5);
+      const canHardSeek =
+        Math.abs(drift) > hardDriftLimit &&
+        now - st.lastHardSeekAt >= hardSeekCooldownMs &&
+        (!inStartupGrace || severeDrift) &&
+        (isFastBurst || player.readyState >= 3 || severeDrift);
+
+      if (canHardSeek) {
+        st.lastHardSeekAt = now;
+        player.currentTime = clampSeekSecForPlayer(
+          player,
+          targetSrcSec + (isFastBurst ? 0 : 0.08 * absRate)
+        );
         if (Math.abs(player.playbackRate - absRate) > 0.002) {
           player.playbackRate = absRate;
           player.preservesPitch = true;
         }
       } else if (Math.abs(drift) > 0.06) {
-        const targetRate = absRate * Math.max(0.95, Math.min(1.05, 1 - drift * 0.5));
+        const targetRate = Math.max(0.25, Math.min(8, absRate * Math.max(0.85, Math.min(1.18, 1 - drift * 0.6))));
         if (Math.abs(player.playbackRate - targetRate) > 0.002) {
           player.playbackRate = targetRate;
           player.preservesPitch = true;
@@ -7178,6 +7419,18 @@
       } else if (Math.abs(player.playbackRate - absRate) > 0.002) {
         player.playbackRate = absRate;
         player.preservesPitch = true;
+      }
+
+      if (
+        !isFastBurst &&
+        player.readyState < 3 &&
+        st.lastProgressAt > 0 &&
+        now - st.lastProgressAt > 1800 &&
+        now - st.lastHardSeekAt >= 1800
+      ) {
+        st.lastHardSeekAt = now;
+        st.lastProgressAt = now;
+        player.currentTime = clampSeekSecForPlayer(player, targetSrcSec + 0.05);
       }
     }
   }
@@ -7219,6 +7472,8 @@
     // 1. Track 1 Dual-Player Gap-Free Video Sync & Transitions
     if (slideInfo) {
       if (el.previewStage) el.previewStage.style.background = '';
+      state.pendingSwapClipId = null;
+      state.pendingSwapSince = 0;
       const { clipA, clipB, type, progress } = slideInfo;
       const srcA = getSourceById(clipA.sourceId);
       const srcB = getSourceById(clipB.sourceId);
@@ -7227,9 +7482,9 @@
       const playerB = setVideoSlotSource(slotB, clipB);
 
       playerA.classList.add('active', 'sliding');
-      playerA.classList.remove('blending');
+      playerA.classList.remove('blending', 'preloading');
       playerB.classList.add('active', 'sliding');
-      playerB.classList.remove('blending');
+      playerB.classList.remove('blending', 'preloading');
 
       applyVideoSlotMirror(slotA, clipA, getSlideTransformForType(type, progress, false), '');
       applyVideoSlotMirror(slotB, clipB, getSlideTransformForType(type, progress, true), '');
@@ -7243,29 +7498,23 @@
       if (state.lastRenderedColorClipId !== clipA.id) renderColorGradingPanel();
     } else if (speedInfo) {
       if (el.previewStage) el.previewStage.style.background = '';
+      state.pendingSwapClipId = null;
+      state.pendingSwapSince = 0;
       const { clip, nextClip, nextOffsetFrames, offsetFrames, type, rateMultiplier } = speedInfo;
       const src = getSourceById(clip.sourceId);
       const { slotA: activeSlot, slotB: nextSlot } = getSlotPairForTransform(clip);
       const activePlayer = setVideoSlotSource(activeSlot, clip);
-      const nextPlayer = setVideoSlotSource(nextSlot, nextClip || null);
-
       activePlayer.classList.add('active');
-      activePlayer.classList.remove('blending', 'sliding');
-      if (nextPlayer) {
-        nextPlayer.classList.remove('active', 'blending', 'sliding');
-        if (!nextPlayer.paused) nextPlayer.pause();
-        nextPlayer.muted = true;
-        setSlotVideoGain(nextSlot, 0, 0.008);
-        if (nextClip) {
-          const nextSec = getSourceSecForClipOffset(nextClip, nextOffsetFrames || 0);
-          if (
-            state.slotState[nextSlot].preseekedSec !== nextSec &&
-            !nextPlayer.seeking &&
-            nextPlayer.readyState >= 1
-          ) {
-            nextPlayer.currentTime = nextSec;
-            state.slotState[nextSlot].preseekedSec = nextSec;
-          }
+      activePlayer.classList.remove('blending', 'sliding', 'preloading');
+      if (nextClip) {
+        preloadVideoSlot(nextSlot, nextClip, getSourceSecForClipOffset(nextClip, nextOffsetFrames || 0), true);
+      } else {
+        const nextPlayer = setVideoSlotSource(nextSlot, null);
+        if (nextPlayer) {
+          nextPlayer.classList.remove('active', 'blending', 'sliding', 'preloading');
+          if (!nextPlayer.paused) nextPlayer.pause();
+          nextPlayer.muted = true;
+          setSlotVideoGain(nextSlot, 0, 0.008);
         }
       }
 
@@ -7282,6 +7531,8 @@
       if (state.lastRenderedColorClipId !== clip.id) renderColorGradingPanel();
     } else if (transInfo) {
       if (el.previewStage) el.previewStage.style.background = '';
+      state.pendingSwapClipId = null;
+      state.pendingSwapSince = 0;
       // Transform 1-frame 50/50 blend: render A (opacity: 1) + B (opacity: 0.5) simultaneously
       const { clipA, clipB } = transInfo;
       const srcA = getSourceById(clipA.sourceId);
@@ -7291,8 +7542,8 @@
       const playerB = setVideoSlotSource(slotB, clipB);
 
       playerA.classList.add('active');
-      playerA.classList.remove('blending', 'sliding');
-      playerB.classList.remove('active', 'sliding');
+      playerA.classList.remove('blending', 'sliding', 'preloading');
+      playerB.classList.remove('active', 'sliding', 'preloading');
       playerB.classList.add('blending');
       applyVideoSlotMirror(slotA, clipA, '', '');
       applyVideoSlotMirror(slotB, clipB, '', '');
@@ -7300,7 +7551,7 @@
       const entrySecB = clipB.reversed ? clipB.outFrame / FPS : clipB.inFrame / FPS;
       if (!playerB.paused) playerB.pause();
       playerB.muted = true;
-      if (!playerB.seeking && Math.abs(playerB.currentTime - entrySecB) > 0.01) {
+      if (!playerB.seeking && playerB.readyState >= 1 && Math.abs(playerB.currentTime - entrySecB) > 0.01) {
         playerB.currentTime = entrySecB;
       }
 
@@ -7308,12 +7559,12 @@
       const targetSecA = getSourceSecForClipFrame(clipA, frame);
       if (clipA.reversed) {
         if (!playerA.paused) playerA.pause();
-        if (!playerA.seeking && Math.abs(playerA.currentTime - targetSecA) >= 0.5 / FPS) {
+        if (!playerA.seeking && playerA.readyState >= 1 && Math.abs(playerA.currentTime - targetSecA) >= 0.5 / FPS) {
           playerA.currentTime = targetSecA;
         }
       } else {
         playerA.playbackRate = speedA;
-        if (playerA.paused && playerA.readyState >= 2) {
+        if (playerA.paused && playerA.readyState >= 2 && !state.slotState[slotA].playPending) {
           playerA.play().catch(() => {});
         }
       }
@@ -7327,8 +7578,10 @@
       setPreviewClipBadge(`${srcA?.name || 'Clip A'} ⟷ ${srcB?.name || 'Clip B'} • 50/50 Transform`);
     } else if (fadeInfo && fadeInfo.isCenter) {
       if (el.previewStage) el.previewStage.style.background = '';
-      el.videoPlayerA.classList.remove('blending', 'sliding');
-      el.videoPlayerB.classList.remove('blending', 'sliding');
+      state.pendingSwapClipId = null;
+      state.pendingSwapSince = 0;
+      el.videoPlayerA.classList.remove('blending', 'sliding', 'preloading');
+      el.videoPlayerB.classList.remove('blending', 'sliding', 'preloading');
       setSlotVideoGain('A', 0, 0.008);
       setSlotVideoGain('B', 0, 0.008);
       el.videoPlayerA.pause();
@@ -7336,13 +7589,8 @@
 
       // Keep incoming clip pre-parked and paused for next frame
       const nextSlot = state.activeVideoSlot === 'A' ? 'B' : 'A';
-      const nextPlayer = setVideoSlotSource(nextSlot, fadeInfo.clipB);
-      nextPlayer.pause();
       const nextStartSrc = fadeInfo.clipB.reversed ? fadeInfo.clipB.outFrame / FPS : fadeInfo.clipB.inFrame / FPS;
-      if (!nextPlayer.seeking && nextPlayer.readyState >= 1 && Math.abs(nextPlayer.currentTime - nextStartSrc) > 0.01) {
-        nextPlayer.currentTime = nextStartSrc;
-        state.slotState[nextSlot].preseekedSec = nextStartSrc;
-      }
+      preloadVideoSlot(nextSlot, fadeInfo.clipB, nextStartSrc, true);
 
       setPreviewClipBadge(fadeInfo.color === '#FFFFFF' ? 'Fade White (Center)' : 'Fade Black (Center)');
     } else {
@@ -7352,48 +7600,82 @@
       const { active, next } = getTrack1ClipAtTime(timelineSec);
       if (active) {
         if (el.previewStage) el.previewStage.style.background = '';
-        const { clip, startSec, bodyEndSec } = active;
+        const { clip, startSec } = active;
         const src = getSourceById(clip.sourceId);
-        const inactiveSlot = state.activeVideoSlot === 'A' ? 'B' : 'A';
+        const currentActiveSlot = state.activeVideoSlot;
+        const inactiveSlot = currentActiveSlot === 'A' ? 'B' : 'A';
+        const nowMs = performance.now();
+        let playingSlot = currentActiveSlot;
+        let syncedPlayingSlot = false;
+        let waitingForSwap = false;
 
-        // Switch to preloaded inactive slot once transition/cut passes onto Clip B
-        if (state.slotState[state.activeVideoSlot].clipId !== clip.id) {
-          if (state.slotState[inactiveSlot].clipId === clip.id) {
-            const oldPlayer = state.activeVideoSlot === 'A' ? el.videoPlayerA : el.videoPlayerB;
-            oldPlayer.pause();
-            swapActiveVideoSlot(inactiveSlot);
+        if (state.slotState[currentActiveSlot].clipId !== clip.id) {
+          const curPlayer = currentActiveSlot === 'A' ? el.videoPlayerA : el.videoPlayerB;
+          const actSt = state.slotState[currentActiveSlot];
+          if (!actSt.sourceId && state.slotState[inactiveSlot].clipId !== clip.id) {
+            state.pendingSwapClipId = null;
+            state.pendingSwapSince = 0;
+            curPlayer.classList.remove('preloading');
+            setVideoSlotSource(currentActiveSlot, clip);
+            state.slotState[currentActiveSlot].activatedAt = nowMs;
+            applyVideoSlotMirror(currentActiveSlot, clip, '', '');
+            playingSlot = currentActiveSlot;
+          } else {
+            if (state.pendingSwapClipId !== clip.id) {
+              state.pendingSwapClipId = clip.id;
+              state.pendingSwapSince = nowMs;
+            }
+            if (!curPlayer.paused) curPlayer.pause();
+            curPlayer.muted = true;
+            setSlotVideoGain(currentActiveSlot, 0, 0.008);
+
+            const inPlayer = setVideoSlotSource(inactiveSlot, clip);
+            applyVideoSlotMirror(inactiveSlot, clip, '', '');
+            inPlayer.classList.add('preloading');
+
+            const elapsedInClip = Math.max(0, timelineSec - startSec);
+            syncSlotDuringPlayback(inactiveSlot, clip, elapsedInClip);
+            syncedPlayingSlot = true;
+
+            const readyToShow = isSlotFrameReady(inactiveSlot, inPlayer);
+            const timedOut = nowMs - state.pendingSwapSince >= 1500;
+            if (readyToShow || timedOut) {
+              state.pendingSwapClipId = null;
+              state.pendingSwapSince = 0;
+              state.slotState[inactiveSlot].activatedAt = nowMs;
+              swapActiveVideoSlot(inactiveSlot);
+              playingSlot = inactiveSlot;
+            } else {
+              waitingForSwap = true;
+              playingSlot = inactiveSlot;
+            }
           }
         } else {
-          swapActiveVideoSlot(state.activeVideoSlot);
+          state.pendingSwapClipId = null;
+          state.pendingSwapSince = 0;
+          swapActiveVideoSlot(currentActiveSlot);
+          setVideoSlotSource(currentActiveSlot, clip);
+          applyVideoSlotMirror(currentActiveSlot, clip, '', '');
+          playingSlot = currentActiveSlot;
         }
 
-        setVideoSlotSource(state.activeVideoSlot, clip);
-        applyVideoSlotMirror(state.activeVideoSlot, clip, '', '');
-        const inactiveGainSlot = state.activeVideoSlot === 'A' ? 'B' : 'A';
-        setSlotVideoGain(inactiveGainSlot, 0, 0.008);
+        const standbySlot = playingSlot === 'A' ? 'B' : 'A';
+        setSlotVideoGain(standbySlot, 0, 0.008);
 
         const elapsedInClip = Math.max(0, timelineSec - startSec);
-        syncSlotDuringPlayback(state.activeVideoSlot, clip, elapsedInClip);
+        if (!syncedPlayingSlot) {
+          syncSlotDuringPlayback(playingSlot, clip, elapsedInClip);
+        }
 
-        // Preload and pre-seek next Track 1 clip into inactive player (at least 10-15 frames before junction)
-        const nextSlot = state.activeVideoSlot === 'A' ? 'B' : 'A';
-        const remainingFrames = (bodyEndSec - timelineSec) * FPS;
-        if (next && next.clip && remainingFrames <= 24) {
-          const nextPlayer = setVideoSlotSource(nextSlot, next.clip);
-          nextPlayer.pause();
-          nextPlayer.muted = true;
-          const nextStartSrc = next.clip.reversed ? next.clip.outFrame / FPS : next.clip.inFrame / FPS;
-          if (
-            (state.slotState[nextSlot].preseekedSec !== nextStartSrc ||
-              (remainingFrames <= 15 && Math.abs(nextPlayer.currentTime - nextStartSrc) > 0.01)) &&
-            !nextPlayer.seeking &&
-            nextPlayer.readyState >= 1
-          ) {
-            nextPlayer.currentTime = nextStartSrc;
-            state.slotState[nextSlot].preseekedSec = nextStartSrc;
+        if (!waitingForSwap) {
+          const activeEl = playingSlot === 'A' ? el.videoPlayerA : el.videoPlayerB;
+          const remainingToNextSec = next ? next.entrySec - timelineSec : Infinity;
+          if (next && next.clip && (remainingToNextSec <= 6.0 || (elapsedInClip >= 0.4 && activeEl.readyState >= 3))) {
+            const nextStartSrc = next.clip.reversed ? next.clip.outFrame / FPS : next.clip.inFrame / FPS;
+            preloadVideoSlot(standbySlot, next.clip, nextStartSrc, remainingToNextSec <= 1.0);
+          } else if (!next || !next.clip) {
+            setVideoSlotSource(standbySlot, null);
           }
-        } else if (!next || !next.clip) {
-          setVideoSlotSource(nextSlot, null);
         }
 
         if (src) {
@@ -7658,7 +7940,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.5.4').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.5.5').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -9023,13 +9305,13 @@
     setPreviewClipBadge(`SOURCE • ${src.name}`);
     if (el.sourceProgressBarWrap) el.sourceProgressBarWrap.classList.remove('hidden');
 
-    const url = `/api/projects/${state.project.id}/stream/${src.id}`;
+    const url = buildSourceStreamUrl(state.project.id, src);
 
     if (src.mediaType === 'audio') {
       el.videoPlayerA.pause();
       el.videoPlayerB.pause();
-      el.videoPlayerA.classList.remove('active', 'blending', 'sliding');
-      el.videoPlayerB.classList.remove('active', 'blending', 'sliding');
+      el.videoPlayerA.classList.remove('active', 'blending', 'sliding', 'preloading');
+      el.videoPlayerB.classList.remove('active', 'blending', 'sliding', 'preloading');
       if (state.audioCtx) {
         setSlotVideoGain('A', 0, 0.008);
         setSlotVideoGain('B', 0, 0.008);
@@ -9096,8 +9378,12 @@
 
       swapActiveVideoSlot('A');
       el.videoPlayerB.pause();
-      el.videoPlayerA.classList.remove('blending', 'sliding');
-      el.videoPlayerB.classList.remove('active', 'blending', 'sliding');
+      el.videoPlayerA.classList.remove('blending', 'sliding', 'preloading');
+      el.videoPlayerB.classList.remove('active', 'blending', 'sliding', 'preloading');
+      state.pausedSwapTarget = null;
+      state.pendingSwapClipId = null;
+      state.pendingSwapSince = 0;
+      if (!clipFrameBusy) releaseClipFrameVideo();
       if (state.videoGainB && state.audioCtx) {
         setSlotVideoGain('B', 0, 0.008);
       }
@@ -9105,6 +9391,9 @@
       const player = el.videoPlayerA;
       const st = state.slotState.A;
       if (st.sourceId !== src.id || st.streamUrl !== url) {
+        st.loadToken = (st.loadToken || 0) + 1;
+        st.frameReady = false;
+        st.playPending = false;
         player.pause();
         player.src = url;
         player.load();
@@ -9113,6 +9402,8 @@
       }
       st.clipId = null;
       st.preseekedSec = null;
+      st.transformStr = '';
+      st.filterStr = '';
       player.style.transform = '';
       player.style.filter = '';
       updateSlotSvgMatrix('A', null);
@@ -9194,6 +9485,7 @@
     }
     state.slotState.A.clipId = null;
     state.slotState.A.preseekedSec = null;
+    state.pausedSwapTarget = null;
     state.sourceAudioState.pendingSeekSec = null;
     if (el.sourceAudioOverlay) el.sourceAudioOverlay.classList.add('hidden');
     if (el.sourceProgressBarWrap) el.sourceProgressBarWrap.classList.add('hidden');
@@ -9221,6 +9513,20 @@
     if (state.playheadFrame >= totalFrames) {
       state.playheadFrame = 0;
     }
+    state.pausedSwapTarget = null;
+    state.pendingSwapClipId = null;
+    state.pendingSwapSince = 0;
+    const nowMs = performance.now();
+    for (const slot of ['A', 'B']) {
+      const st = state.slotState[slot];
+      if (!st) continue;
+      st.playPending = false;
+      st.lastHardSeekAt = 0;
+      st.activatedAt = nowMs;
+      st.lastPlaybackTime = -1;
+      st.lastProgressAt = nowMs;
+    }
+    if (!clipFrameBusy) releaseClipFrameVideo();
     syncAudioPool(state.playheadFrame / FPS);
     el.previewEmptyOverlay.classList.add('hidden');
 
@@ -9235,6 +9541,13 @@
 
   function stopPlayback() {
     state.isPlaying = false;
+    state.pendingSwapClipId = null;
+    state.pendingSwapSince = 0;
+    for (const slot of ['A', 'B']) {
+      if (state.slotState[slot]) state.slotState[slot].playPending = false;
+    }
+    el.videoPlayerA.classList.remove('preloading');
+    el.videoPlayerB.classList.remove('preloading');
     el.playPauseIcon.textContent = 'play_arrow';
     updateFullscreenHudPlayIcon();
     showFullscreenHudTemporarily();
@@ -9726,11 +10039,40 @@
   // -------------------------------------------------------------------------
   function wireEvents() {
     [['A', el.videoPlayerA], ['B', el.videoPlayerB]].forEach(([slot, player]) => {
+      const completePausedSwap = () => {
+        const st = state.slotState[slot];
+        const target = state.pausedSwapTarget;
+        if (
+          !state.isPlaying &&
+          !state.previewSourceId &&
+          target &&
+          target.slot === slot &&
+          target.loadToken === st?.loadToken &&
+          isSlotFrameReady(slot, player)
+        ) {
+          state.pausedSwapTarget = null;
+          const oldSlot = slot === 'A' ? 'B' : 'A';
+          const oldPlayer = oldSlot === 'A' ? el.videoPlayerA : el.videoPlayerB;
+          if (!oldPlayer.paused) oldPlayer.pause();
+          oldPlayer.classList.remove('preloading');
+          swapActiveVideoSlot(slot);
+        }
+      };
+
       player.addEventListener('loadedmetadata', () => {
-        const pending = state.slotState[slot]?.pendingSeekSec;
+        const st = state.slotState[slot];
+        if (!st) return;
+        const pending = st.pendingSeekSec;
         if (pending !== null && pending !== undefined && !player.seeking) {
-          player.currentTime = pending;
-          state.slotState[slot].pendingSeekSec = null;
+          const clamped = clampSeekSecForPlayer(player, pending);
+          st.pendingSeekSec = null;
+          st.preseekedSec = clamped;
+          if (Math.abs(player.currentTime - clamped) > 0.0005) {
+            st.frameReady = false;
+            player.currentTime = clamped;
+          } else if (player.readyState >= 2) {
+            st.frameReady = true;
+          }
         }
         if (slot === 'A' && state.previewSourceId && state.previewSourceType === 'video') {
           updateSourceProgressUI(player.currentTime || 0, getSourcePreviewTotalSec());
@@ -9738,7 +10080,34 @@
             player.play().catch(() => {});
           }
         }
+        completePausedSwap();
       });
+
+      const onFrameReadyEvent = () => {
+        const st = state.slotState[slot];
+        if (!st) return;
+        if (player.readyState >= 2 && !player.seeking) {
+          st.frameReady = true;
+        }
+        completePausedSwap();
+      };
+      player.addEventListener('loadeddata', onFrameReadyEvent);
+      player.addEventListener('canplay', onFrameReadyEvent);
+      player.addEventListener('seeked', onFrameReadyEvent);
+
+      player.addEventListener('playing', () => {
+        const st = state.slotState[slot];
+        if (!st) return;
+        st.playPending = false;
+        st.frameReady = true;
+        st.lastProgressAt = performance.now();
+        st.lastPlaybackTime = player.currentTime || 0;
+      });
+      player.addEventListener('pause', () => {
+        const st = state.slotState[slot];
+        if (st) st.playPending = false;
+      });
+
       if (slot === 'A') {
         player.addEventListener('ended', () => {
           if (state.previewSourceId && state.previewSourceType === 'video') {

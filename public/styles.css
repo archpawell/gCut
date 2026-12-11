@@ -684,6 +684,11 @@ code {
   background: #000;
 }
 
+.stage-video.preloading {
+  opacity: 0.001;
+  z-index: 1;
+}
+
 .stage-video.active {
   opacity: 1;
   z-index: 2;

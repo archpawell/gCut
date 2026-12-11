@@ -95,7 +95,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.5.4',
+        'version': '1.5.5',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -104,7 +104,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.5.4').lstrip('vV').strip() or '1.5.4'
+                ver = str(data.get('version') or '1.5.5').lstrip('vV').strip() or '1.5.5'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -6402,6 +6402,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             )
             if existing.get('addedAt'):
                 updated_source['addedAt'] = existing['addedAt']
+            updated_source['relinkedAt'] = iso_now()
             if os.path.isdir(paths_obj['cacheDir']) and source_id:
                 try:
                     for entry in os.listdir(paths_obj['cacheDir']):
@@ -6540,7 +6541,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     if cand and os.path.isfile(cand) and os.path.getsize(cand) > 0:
                         file_path = cand
                         break
-            return self._send_range_media_file(file_path, head_only=head_only)
+            return self._send_range_media_file(file_path, head_only=head_only, cacheable=True)
         except OSError as exc:
             if not _is_disconnect_error(exc) and not headers_sent:
                 self.send_text(500, str(exc), head_only=head_only)
@@ -6548,12 +6549,19 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             if not headers_sent:
                 self.send_text(500, str(exc), head_only=head_only)
 
-    def _send_range_media_file(self, file_path, content_type=None, head_only=False):
+    def _send_range_media_file(self, file_path, content_type=None, head_only=False, cacheable=False):
         headers_sent = False
+        MAX_OPEN_RANGE_CHUNK = 4 * 1024 * 1024
         try:
             if not file_path or not os.path.isfile(file_path):
                 return self.send_text(404, 'Media file missing on disk', head_only=head_only)
-            total_size = os.path.getsize(file_path)
+            st = os.stat(file_path)
+            total_size = st.st_size
+            mtime_ns = getattr(st, 'st_mtime_ns', None)
+            if mtime_ns is None:
+                mtime_ns = int(st.st_mtime * 1000000000)
+            etag = '"{}-{}"'.format(total_size, int(mtime_ns))
+            cache_hdr = 'private, max-age=3600' if cacheable else 'no-store'
             _, ext = os.path.splitext(file_path)
             mime_type = content_type or get_mime_type_for_ext(ext)
             range_hdr = self.headers.get('Range')
@@ -6587,7 +6595,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     end = total_size - 1
                 else:
                     start = int(start_str)
-                    end = int(end_str) if end_str else (total_size - 1)
+                    end = int(end_str) if end_str else min(total_size - 1, start + MAX_OPEN_RANGE_CHUNK - 1)
 
                 if start > end or start >= total_size:
                     self.send_response(416)
@@ -6602,7 +6610,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 self.send_response(206)
                 self.send_header('Accept-Ranges', 'bytes')
                 self.send_header('Content-Type', mime_type)
-                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Cache-Control', cache_hdr)
+                self.send_header('ETag', etag)
                 self.send_header('Content-Range', 'bytes {}-{}/{}'.format(start, end, total_size))
                 self.send_header('Content-Length', str(chunk_size))
                 self.end_headers()
@@ -6614,16 +6623,29 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     f.seek(start)
                     remaining = chunk_size
                     while remaining > 0:
-                        data = f.read(min(65536, remaining))
+                        data = f.read(min(262144, remaining))
                         if not data:
                             break
                         self.wfile.write(data)
                         remaining -= len(data)
             else:
+                if_none_match = (self.headers.get('If-None-Match') or '').strip()
+                if cacheable and if_none_match and (
+                    if_none_match == etag or etag in [x.strip() for x in if_none_match.split(',')]
+                ):
+                    self.send_response(304)
+                    self.send_header('Accept-Ranges', 'bytes')
+                    self.send_header('ETag', etag)
+                    self.send_header('Cache-Control', cache_hdr)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+
                 self.send_response(200)
                 self.send_header('Accept-Ranges', 'bytes')
                 self.send_header('Content-Type', mime_type)
-                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Cache-Control', cache_hdr)
+                self.send_header('ETag', etag)
                 self.send_header('Content-Length', str(total_size))
                 self.end_headers()
                 headers_sent = True
@@ -6632,15 +6654,19 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
                 with open(file_path, 'rb') as f:
                     while True:
-                        data = f.read(65536)
+                        data = f.read(262144)
                         if not data:
                             break
                         self.wfile.write(data)
         except OSError as exc:
-            if not _is_disconnect_error(exc) and not headers_sent:
+            if headers_sent:
+                self.close_connection = True
+            elif not _is_disconnect_error(exc):
                 self.send_text(500, str(exc), head_only=head_only)
         except Exception as exc:
-            if not headers_sent:
+            if headers_sent:
+                self.close_connection = True
+            else:
                 self.send_text(500, str(exc), head_only=head_only)
 
     def _handle_get_cache(self, proj_id, filename, head_only=False):

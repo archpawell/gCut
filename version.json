@@ -1,11 +1,23 @@
 {
-  "version": "1.5.4",
+  "version": "1.5.5",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.5",
+      "type": "tiny",
+      "date": "2026-12-12",
+      "title": "Fix Video Freezing & Black Screen When Switching Between Long Clips",
+      "changes": [
+        "Kept the outgoing clip frame visible during paused and playing clip switches until the incoming video reaches readyState >= 2 and finishes seeking (paired with .stage-video.preloading opacity 0.001 so Chromium/WebKit decode standby hardware frames proactively without showing a black frame)",
+        "Preloads the next Video Track clip up to 6.0s before entry (including Slide overlaps) or after 0.4s of smooth playback, and releases the timeline frame-strip decoder once playback starts",
+        "Eliminated seek-thrashing freeze loops on newly switched clips via a 700ms startup grace window, 1.2s hard-seek cooldown, 0.65s hard-drift threshold preferring smooth playbackRate catch-up, play() promise deduplication, and stall recovery",
+        "Enabled ETag/304 private media stream caching and capped open-ended Range: bytes=start- responses to 4 MB chunks in server.py and server.js (plus relinkedAt cache-busting on relink) to prevent localhost HTTP/1.1 connection exhaustion"
+      ]
+    },
     {
       "version": "1.5.4",
       "type": "tiny",
