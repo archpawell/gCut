@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
-
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
+
+export PATH="$SCRIPT_DIR/local_tools/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 chmod +x "$0" 2>/dev/null || true
 

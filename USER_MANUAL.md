@@ -1,6 +1,6 @@
 # gCut — macOS User Manual (Manual FFmpeg Setup Without Homebrew)
 
-**Applies to:** gCut `v1.3.0` (macOS Apple Silicon & Intel Macs)
+**Applies to:** gCut `v1.5.0` (macOS Apple Silicon & Intel Macs)
 
 This guide shows how to install and register **FFmpeg** and **FFprobe** on macOS **without Homebrew (`brew install ffmpeg`)**, launch gCut with macOS's built-in Python 3, and use every core editing feature step by step.
 
@@ -23,9 +23,11 @@ This guide shows how to install and register **FFmpeg** and **FFprobe** on macOS
    - [5. Preview Monitor, Stereo VU Meter & Full Screen](#5-preview-monitor-stereo-vu-meter--full-screen)
    - [6. Exporting MP4 & Export History](#6-exporting-mp4--export-history)
    - [7. 48 fps Smooth Interpolation (FFmpeg Native & Optional RIFE AI GPU)](#7-48-fps-smooth-interpolation-ffmpeg-native--optional-rife-ai-gpu)
-   - [8. Companion Tools, Theme & Updates](#8-companion-tools-theme--updates)
-   - [9. Keyboard Shortcuts Reference](#9-keyboard-shortcuts-reference)
-   - [10. Troubleshooting & Updating FFmpeg Manually](#10-troubleshooting--updating-ffmpeg-manually)
+   - [8. Mastering Tools Setup & Zero-Console Registration (Apple Silicon & Intel)](#8-mastering-tools-setup--zero-console-registration-apple-silicon--intel)
+   - [9. Local Song Mastering Studio (5-Stage Pipeline)](#9-local-song-mastering-studio-5-stage-pipeline)
+   - [10. Companion Tools, Theme & Updates](#10-companion-tools-theme--updates)
+   - [11. Keyboard Shortcuts Reference](#11-keyboard-shortcuts-reference)
+   - [12. Troubleshooting & Updating FFmpeg Manually](#12-troubleshooting--updating-ffmpeg-manually)
 
 ---
 
@@ -282,7 +284,33 @@ xattr -dr com.apple.quarantine bin/rife-ncnn-vulkan bin/rife-v4.6
 
 ---
 
-### 8. Companion Tools, Theme & Updates
+### 8. Mastering Tools Setup & Zero-Console Registration (Apple Silicon & Intel)
+
+Starting in **v1.5.0**, you can register manually downloaded open-source binaries directly from the browser UI (no Terminal required unless Gatekeeper/permissions block automation):
+
+1. Click **`Tools`** in the top-right toolbar (or **Open Tools Setup** on the missing-binary banner).
+2. **Automatic Hardware Detection:** gCut detects your CPU architecture (`arm64` Apple Silicon vs `x86_64` Intel Mac), core count, and RAM, showing tailored build hints in each slot:
+   - **`FFmpeg` & `FFprobe` (Required):** Static `arm64` builds (`https://ffmpeg.martin-riedl.de`) on Apple Silicon, or static `x86_64` builds (`https://evermeet.cx/ffmpeg/`) on Intel Macs. If an archive includes both, gCut auto-registers both slots together.
+   - **`Demucs / Stem Separator` (Optional):** `demucs-mlx` / `arm64` Demucs CLI or `arm64` UVR on Apple Silicon (`MPS/MLX`); `x86_64` Demucs CLI or Intel UVR `.app` on Intel Macs (macOS lacks ROCm/CUDA for AMD GPUs, so Intel runs multi-threaded AVX2 CPU with `--jobs` & `--segment 7`).
+   - **`Matchering` CLI, `VST3`, & `AU (.component)` Folders (Optional):** Reference-matching CLI script/binary and native plugin bundles.
+3. **Drag-and-Drop or Browse Disk:** Drop a `.zip`, `.7z`, `.tar.*`, `.dmg`, `.app`, `.vst3`, `.component`, or raw binary onto any slot. gCut extracts/installs it into `./local_tools/`, verifies the Mach-O architecture (rejecting `arm64`-only binaries on Intel Macs and warning if an `x86_64` binary will run under Rosetta 2 on Apple Silicon), strips Gatekeeper quarantine (`xattr -cr`), sets `chmod +x`, and records the version in `local_tools/registry.json`.
+4. **Dynamic Terminal Command Fallback:** If `.7z` extraction or Gatekeeper permissions fail, pick your downloaded filename in the **Manual Terminal Command Generator** box to copy an exact shell command and click **Re-verify Tool** once run.
+
+---
+
+### 9. Local Song Mastering Studio (5-Stage Pipeline)
+
+Click **`Master Audio`** in the toolbar, the equalizer icon on any Sources audio/video card, or **Master** in the Audio Clip Inspector to master standalone `.m4a`, `.mp3`, or `.wav` songs or video audio tracks:
+
+1. **Stage 1 — 32-Bit Float Pre-Processing:** Decodes audio at `48 kHz` 32-bit float (`pcm_f32le`) for full DSP headroom and measures baseline Integrated LUFS, True Peak (`dBTP`), and LRA.
+2. **Stage 2 — Optional 4-Stem Re-Balancing & Matchering:** When CLI `demucs` is registered, separates `vocals`, `drums`, `bass`, and `other` with hardware-aware flags (`-d mps` on Apple Silicon with CPU fallback; `-d cpu --jobs N --segment 7` on Intel Macs) and sums stems back with per-stem dB trims before optional Matchering.
+3. **Stage 3 — 32-Bit Float Mastering DSP Chain:** Choose **Streaming Modern (`-14 LUFS`)**, **Broadcast / Cinema (`-16 LUFS`)**, **Dynamic Acoustic (`-18 LUFS`)**, or **Custom** controls for High-Pass, Low-Mid (`250 Hz`), Presence (`3 kHz`), Air (`10 kHz`), Stereo Width + Mono Sub-Bass (`<120 Hz`), Glue Compressor, Tape Warmth, and True-Peak Brickwall Limiter (`level=0`).
+4. **Stage 4 — Two-Pass EBU R128 Normalization:** Runs Pass-1 measurement and Pass-2 linear `loudnorm`, displaying verified Before vs. After metrics in the Studio.
+5. **Stage 5 — Sample-Accurate A/B Bypass & Montage Apply:** Compare **A: Original** vs **B: Mastered** smoothly (15 ms crossfade with optional loudness **Level-Match**), download in **M4A (AAC 256k)**, **MP3 (320k)**, or **WAV (24-bit 48k)**, add to Sources, apply directly onto Timeline (`A0`/`A1–A3`), or **Mux Mastered MP4** (lossless `-c:v copy` by default or VideoToolbox hardware re-encode).
+
+---
+
+### 10. Companion Tools, Theme & Updates
 
 - **`PNG 1080p`:** Batch-convert up to **50** 4K PNGs into exact `1920×1080` PNGs (via Finder drop saving `<name>_1080p.png` to `~/Downloads`, or **Browse Mac Disk** saving alongside each source file).
 - **`gCrop`:** Opens the embedded **gCrop — 4K Aspect Ratio Studio** inside gCut (or in a new tab).
@@ -291,7 +319,7 @@ xattr -dr com.apple.quarantine bin/rife-ncnn-vulkan bin/rife-v4.6
 
 ---
 
-### 9. Keyboard Shortcuts Reference
+### 11. Keyboard Shortcuts Reference
 
 | Shortcut | Action |
 |---|---|
@@ -308,7 +336,7 @@ xattr -dr com.apple.quarantine bin/rife-ncnn-vulkan bin/rife-v4.6
 
 ---
 
-### 10. Troubleshooting & Updating FFmpeg Manually
+### 12. Troubleshooting & Updating FFmpeg Manually
 
 - **Red banner: `"FFmpeg / FFprobe not found"`**
   - Run `ls -l /usr/local/bin/ffmpeg /usr/local/bin/ffprobe` in Terminal.

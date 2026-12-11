@@ -55,7 +55,7 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.4.1',
+      version: '1.5.0',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -63,10 +63,35 @@
       rifeBinaryFound: false,
       rifeModelName: null,
       hwSupport: { h264_videotoolbox: false, hevc_videotoolbox: false },
+      hostHardware: null,
+      localToolsDir: './local_tools',
+      toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.4.1',
+    appVersion: '1.5.0',
     changelog: [],
+    toolRegistry: null,
+    fsToolSlot: null,
+    mastering: {
+      uploadId: null,
+      uploadFilename: null,
+      job: null,
+      pollTimer: null,
+      origPeaks: null,
+      mastPeaks: null,
+      activeVariant: 'mastered',
+      levelMatch: true,
+      audioOrig: null,
+      audioMast: null,
+      srcOrig: null,
+      srcMast: null,
+      gainOrig: null,
+      gainMast: null,
+      audioCtx: null,
+      isPlaying: false,
+      rafId: null,
+      targetClipId: null,
+    },
     updateInfo: null,
     updateCheckTimer: null,
     sourcesFilterText: '',
@@ -168,6 +193,11 @@
     appVersionBtn: document.getElementById('appVersionBtn'),
     ffmpegBanner: document.getElementById('ffmpegBanner'),
     ffmpegBannerText: document.getElementById('ffmpegBannerText'),
+    bannerOpenToolsBtn: document.getElementById('bannerOpenToolsBtn'),
+    masterAudioBtn: document.getElementById('masterAudioBtn'),
+    toolsSetupBtn: document.getElementById('toolsSetupBtn'),
+    toolsSetupStatusDot: document.getElementById('toolsSetupStatusDot'),
+    inspectorMasterAudioBtn: document.getElementById('inspectorMasterAudioBtn'),
     activeProjectName: document.getElementById('activeProjectName'),
     projectFpsBtn: document.getElementById('projectFpsBtn'),
     projectFpsBadgeText: document.getElementById('projectFpsBadgeText'),
@@ -492,6 +522,101 @@
     convertProject48Btn: document.getElementById('convertProject48Btn'),
     projectSettingsCancelBtn: document.getElementById('projectSettingsCancelBtn'),
     projectSettingsSaveBtn: document.getElementById('projectSettingsSaveBtn'),
+
+    toolsSetupModal: document.getElementById('toolsSetupModal'),
+    closeToolsSetupBtn: document.getElementById('closeToolsSetupBtn'),
+    toolsHwBadge: document.getElementById('toolsHwBadge'),
+    toolsHwNote: document.getElementById('toolsHwNote'),
+    toolsLocalDirLabel: document.getElementById('toolsLocalDirLabel'),
+    reverifyAllToolsBtn: document.getElementById('reverifyAllToolsBtn'),
+    toolsSlotsList: document.getElementById('toolsSlotsList'),
+    toolsFallbackPanel: document.getElementById('toolsFallbackPanel'),
+    toolsFallbackReason: document.getElementById('toolsFallbackReason'),
+    toolsFallbackSlotSelect: document.getElementById('toolsFallbackSlotSelect'),
+    toolsFallbackFileInput: document.getElementById('toolsFallbackFileInput'),
+    toolsFallbackFileName: document.getElementById('toolsFallbackFileName'),
+    toolsFallbackCmd: document.getElementById('toolsFallbackCmd'),
+    copyFallbackCmdBtn: document.getElementById('copyFallbackCmdBtn'),
+    reverifyFallbackBtn: document.getElementById('reverifyFallbackBtn'),
+    toolsSetupDoneBtn: document.getElementById('toolsSetupDoneBtn'),
+
+    masterAudioModal: document.getElementById('masterAudioModal'),
+    closeMasterAudioModalBtn: document.getElementById('closeMasterAudioModalBtn'),
+    masterCloseFooterBtn: document.getElementById('masterCloseFooterBtn'),
+    masterHwBanner: document.getElementById('masterHwBanner'),
+    masterSourceSelect: document.getElementById('masterSourceSelect'),
+    masterDropZone: document.getElementById('masterDropZone'),
+    masterFileInput: document.getElementById('masterFileInput'),
+    masterDropFilename: document.getElementById('masterDropFilename'),
+    masterPresetSelect: document.getElementById('masterPresetSelect'),
+    masterTargetLufsRange: document.getElementById('masterTargetLufsRange'),
+    masterTargetLufsVal: document.getElementById('masterTargetLufsVal'),
+    masterTruePeakRange: document.getElementById('masterTruePeakRange'),
+    masterTruePeakVal: document.getElementById('masterTruePeakVal'),
+    masterStemsSection: document.getElementById('masterStemsSection'),
+    masterUseStemsCheck: document.getElementById('masterUseStemsCheck'),
+    masterStemsLockedNote: document.getElementById('masterStemsLockedNote'),
+    masterOpenToolsLinkBtn: document.getElementById('masterOpenToolsLinkBtn'),
+    masterStemVocalsRange: document.getElementById('masterStemVocalsRange'),
+    masterStemVocalsVal: document.getElementById('masterStemVocalsVal'),
+    masterStemDrumsRange: document.getElementById('masterStemDrumsRange'),
+    masterStemDrumsVal: document.getElementById('masterStemDrumsVal'),
+    masterStemBassRange: document.getElementById('masterStemBassRange'),
+    masterStemBassVal: document.getElementById('masterStemBassVal'),
+    masterStemOtherRange: document.getElementById('masterStemOtherRange'),
+    masterStemOtherVal: document.getElementById('masterStemOtherVal'),
+    masterMatcheringSection: document.getElementById('masterMatcheringSection'),
+    masterUseMatcheringCheck: document.getElementById('masterUseMatcheringCheck'),
+    masterMatcheringRefSelect: document.getElementById('masterMatcheringRefSelect'),
+    masterMatcheringLockedNote: document.getElementById('masterMatcheringLockedNote'),
+    masterHpHzRange: document.getElementById('masterHpHzRange'),
+    masterHpHzVal: document.getElementById('masterHpHzVal'),
+    masterLowMidRange: document.getElementById('masterLowMidRange'),
+    masterLowMidVal: document.getElementById('masterLowMidVal'),
+    masterPresenceRange: document.getElementById('masterPresenceRange'),
+    masterPresenceVal: document.getElementById('masterPresenceVal'),
+    masterAirRange: document.getElementById('masterAirRange'),
+    masterAirVal: document.getElementById('masterAirVal'),
+    masterWidthRange: document.getElementById('masterWidthRange'),
+    masterWidthVal: document.getElementById('masterWidthVal'),
+    masterMonoBassCheck: document.getElementById('masterMonoBassCheck'),
+    masterCompThreshRange: document.getElementById('masterCompThreshRange'),
+    masterCompThreshVal: document.getElementById('masterCompThreshVal'),
+    masterCompRatioRange: document.getElementById('masterCompRatioRange'),
+    masterCompRatioVal: document.getElementById('masterCompRatioVal'),
+    masterCompAttackRange: document.getElementById('masterCompAttackRange'),
+    masterCompAttackVal: document.getElementById('masterCompAttackVal'),
+    masterCompReleaseRange: document.getElementById('masterCompReleaseRange'),
+    masterCompReleaseVal: document.getElementById('masterCompReleaseVal'),
+    masterWarmthRange: document.getElementById('masterWarmthRange'),
+    masterWarmthVal: document.getElementById('masterWarmthVal'),
+    masterFormatSelect: document.getElementById('masterFormatSelect'),
+    runMasterBtn: document.getElementById('runMasterBtn'),
+    masterProgressWrap: document.getElementById('masterProgressWrap'),
+    masterProgressFill: document.getElementById('masterProgressFill'),
+    masterStageText: document.getElementById('masterStageText'),
+    masterWarningsList: document.getElementById('masterWarningsList'),
+    masterBeforeLufs: document.getElementById('masterBeforeLufs'),
+    masterBeforeTp: document.getElementById('masterBeforeTp'),
+    masterBeforeLra: document.getElementById('masterBeforeLra'),
+    masterAfterLufs: document.getElementById('masterAfterLufs'),
+    masterAfterTp: document.getElementById('masterAfterTp'),
+    masterAfterLra: document.getElementById('masterAfterLra'),
+    masterWaveformCanvas: document.getElementById('masterWaveformCanvas'),
+    masterPlayPauseBtn: document.getElementById('masterPlayPauseBtn'),
+    masterPlayPauseIcon: document.getElementById('masterPlayPauseIcon'),
+    masterTimeLabel: document.getElementById('masterTimeLabel'),
+    masterAbOrigBtn: document.getElementById('masterAbOrigBtn'),
+    masterAbMastBtn: document.getElementById('masterAbMastBtn'),
+    masterLevelMatchCheck: document.getElementById('masterLevelMatchCheck'),
+    masterDownloadBtn: document.getElementById('masterDownloadBtn'),
+    masterApplySourceBtn: document.getElementById('masterApplySourceBtn'),
+    masterApplyTimelineBtn: document.getElementById('masterApplyTimelineBtn'),
+    masterApplyMuxBtn: document.getElementById('masterApplyMuxBtn'),
+    masterMuxVideoSelect: document.getElementById('masterMuxVideoSelect'),
+    masterMuxCodecSelect: document.getElementById('masterMuxCodecSelect'),
+    masterMuxReencodeCheck: document.getElementById('masterMuxReencodeCheck'),
+    masterMuxOptionsWrap: document.getElementById('masterMuxOptionsWrap'),
   };
 
   // -------------------------------------------------------------------------
@@ -2661,6 +2786,22 @@
         card.appendChild(relinkBtn);
       }
 
+      if (!src.missing && (src.mediaType === 'audio' || src.hasAudio)) {
+        const mastBtn = document.createElement('button');
+        mastBtn.type = 'button';
+        mastBtn.className = 'icon-btn icon-btn-sm source-master-btn';
+        mastBtn.title = `Master Audio: ${src.name}`;
+        mastBtn.setAttribute('aria-label', `Master ${src.name}`);
+        mastBtn.innerHTML = '<span class="material-symbols-rounded">graphic_eq</span>';
+        mastBtn.draggable = false;
+        mastBtn.onmousedown = (ev) => ev.stopPropagation();
+        mastBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          openMasterAudioModal({ sourceId: src.id });
+        };
+        card.appendChild(mastBtn);
+      }
+
       if (!inUse) {
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
@@ -2822,8 +2963,11 @@
         row.dataset.path = item.path;
         const isPng = item.ext === '.png';
         const isVideo = ['.mp4', '.mov', '.mkv'].includes(item.ext);
-        const iconName = isPng ? 'image' : isVideo ? 'movie' : 'audiotrack';
-        const iconColor = isPng || isVideo ? 'var(--accent-blue)' : 'var(--accent-green)';
+        const isToolMode = state.fsMode === 'tool_register' || item.isBundle;
+        const iconName = isToolMode
+          ? (item.isBundle ? 'apps' : ['.zip', '.7z', '.dmg', '.tar', '.gz', '.tgz', '.xz', '.bz2'].includes(item.ext) ? 'folder_zip' : 'build')
+          : (isPng ? 'image' : isVideo ? 'movie' : 'audiotrack');
+        const iconColor = isToolMode ? 'var(--accent-cyan)' : (isPng || isVideo ? 'var(--accent-blue)' : 'var(--accent-green)');
         row.innerHTML = `
           <div class="fs-entry-left">
             <input type="checkbox" class="fs-entry-checkbox" ${isSelected ? 'checked' : ''} aria-label="Select ${escapeHtml(item.name)}" />
@@ -2834,21 +2978,24 @@
           </div>
           <div class="fs-entry-right">
             ${dateStr ? `<span class="fs-entry-date">${escapeHtml(dateStr)}</span>` : ''}
-            <span class="fs-entry-meta">${formatBytes(item.size)}</span>
+            <span class="fs-entry-meta">${item.isBundle ? 'macOS Bundle' : formatBytes(item.size)}</span>
           </div>
         `;
 
         const checkbox = row.querySelector('.fs-entry-checkbox');
         const toggleSelection = () => {
-          if (state.fsMode === 'relink') {
-            state.fsSelectedPaths = [item.path];
+          if (state.fsMode === 'relink' || state.fsMode === 'tool_register') {
+            state.fsSelectedPaths = state.fsSelectedPaths[0] === item.path && state.fsMode === 'tool_register'
+              ? []
+              : [item.path];
             Array.from(el.fsEntriesList.children).forEach((c) => {
               c.classList.remove('selected');
               const cb = c.querySelector('.fs-entry-checkbox');
               if (cb) cb.checked = false;
             });
-            row.classList.add('selected');
-            if (checkbox) checkbox.checked = true;
+            const nowSelected = state.fsSelectedPaths.includes(item.path);
+            row.classList.toggle('selected', nowSelected);
+            if (checkbox) checkbox.checked = nowSelected;
           } else {
             const idx = state.fsSelectedPaths.indexOf(item.path);
             if (idx >= 0) {
@@ -2892,6 +3039,7 @@
     const params = new URLSearchParams();
     if (dirPath) params.set('dir', dirPath);
     if (state.fsMode === 'png') params.set('filter', 'png');
+    else if (state.fsMode === 'tool_register') params.set('filter', 'tools');
     const qs = params.toString();
     const data = await apiJson(`/api/fs/browse${qs ? `?${qs}` : ''}`);
     state.fsCurrentDir = data.currentDir;
@@ -2921,6 +3069,21 @@
       el.fsSelectionInfo.textContent = count ? '1 replacement file selected' : 'Select replacement media file';
       el.fsConfirmBtn.textContent = 'Relocate File';
       el.fsConfirmBtn.disabled = count !== 1;
+    } else if (state.fsMode === 'tool_register') {
+      const isPluginDir = state.fsToolSlot === 'vst3_dir' || state.fsToolSlot === 'au_dir';
+      if (count === 1) {
+        el.fsSelectionInfo.textContent = '1 item selected for tool registration';
+        el.fsConfirmBtn.textContent = 'Register Selected';
+        el.fsConfirmBtn.disabled = false;
+      } else if (isPluginDir) {
+        el.fsSelectionInfo.textContent = `Current folder: ${state.fsCurrentDir || ''}`;
+        el.fsConfirmBtn.textContent = 'Use Current Folder';
+        el.fsConfirmBtn.disabled = false;
+      } else {
+        el.fsSelectionInfo.textContent = 'Select binary, archive, or .app bundle';
+        el.fsConfirmBtn.textContent = 'Register Tool';
+        el.fsConfirmBtn.disabled = true;
+      }
     } else if (state.fsMode === 'png') {
       el.fsSelectionInfo.textContent = `${count} PNG(s) selected (max ${MAX_PNG_BATCH})`;
       el.fsConfirmBtn.textContent = 'Convert Selected';
@@ -2932,13 +3095,16 @@
     }
   }
 
-  function openFsBrowser(mode = 'link', relinkSourceId = null) {
+  function openFsBrowser(mode = 'link', relinkSourceId = null, toolSlot = null) {
     state.fsMode = mode;
     state.relinkSourceId = relinkSourceId;
+    state.fsToolSlot = toolSlot;
     state.fsSortMode = 'date';
     syncFsSortButtons();
     if (mode === 'relink') {
       el.fsBrowserTitle.textContent = 'Relocate Missing Media File';
+    } else if (mode === 'tool_register') {
+      el.fsBrowserTitle.textContent = 'Select Downloaded Binary, Archive, or Bundle';
     } else if (mode === 'png') {
       el.fsBrowserTitle.textContent = 'Select 4K PNG Files from macOS Disk';
     } else {
@@ -7478,7 +7644,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.4.1').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.5.0').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -7486,6 +7652,879 @@
     if (el.changelogCurrentPill) {
       el.changelogCurrentPill.textContent = `v${ver}`;
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Mastering Tools Setup (Zero-Console Registration & Terminal Fallback)
+  // -------------------------------------------------------------------------
+  function buildToolFallbackCommand(toolId, fileName, hostHw, localToolsDir = './local_tools') {
+    const cleanFile = String(fileName || '').trim() || '<downloaded-file>';
+    const baseDir = String(localToolsDir || './local_tools').trim() || './local_tools';
+    const binDir = `${baseDir}/bin`;
+    const appsDir = `${baseDir}/apps`;
+    const isPlugin = toolId === 'vst3_dir' || toolId === 'au_dir';
+    const pluginSub = toolId === 'vst3_dir' ? 'vst3' : 'au';
+    const pluginDest = `${baseDir}/plugins/${pluginSub}`;
+    const srcExpr = cleanFile.startsWith('/') || cleanFile.startsWith('~') ? `"${cleanFile}"` : `"$HOME/Downloads/${cleanFile}"`;
+    const leaf = cleanFile.split(/[/\\]/).pop() || cleanFile;
+    const low = leaf.toLowerCase();
+    const archTag = (hostHw && hostHw.arch) ? String(hostHw.arch) : 'arm64';
+    const targetBinName = toolId === 'ffmpeg' || toolId === 'ffprobe' ? toolId : leaf.replace(/\.(zip|7z|tar\.gz|tgz|tar\.xz|tar\.bz2|tar|dmg)$/i, '') || toolId;
+    const header = `# macOS (${archTag}) manual install for ${toolId} — click "Re-verify Tool" in gCut afterward`;
+
+    if (low.endsWith('.zip')) {
+      return `${header}\nmkdir -p "${binDir}" "${appsDir}" "${pluginDest}"\nTMP_EXT=$(mktemp -d) && ditto -xk ${srcExpr} "$TMP_EXT"\nxattr -cr "$TMP_EXT"\nfind "$TMP_EXT" -type f -perm +111 ! -name ".*" -exec cp {} "${binDir}/" \\;\nchmod +x "${binDir}"/* 2>/dev/null || true\nrm -rf "$TMP_EXT"`;
+    }
+    if (low.endsWith('.7z')) {
+      return `${header}\nmkdir -p "${binDir}" "${appsDir}"\nTMP_EXT=$(mktemp -d)\nif command -v 7zz >/dev/null 2>&1; then 7zz x -y -o"$TMP_EXT" ${srcExpr}; elif command -v 7z >/dev/null 2>&1; then 7z x -y -o"$TMP_EXT" ${srcExpr}; else unar -o "$TMP_EXT" ${srcExpr}; fi\nxattr -cr "$TMP_EXT"\nfind "$TMP_EXT" -type f -perm +111 ! -name ".*" -exec cp {} "${binDir}/" \\;\nchmod +x "${binDir}"/* 2>/dev/null || true\nrm -rf "$TMP_EXT"`;
+    }
+    if (/\.(tar\.gz|tgz|tar\.xz|tar\.bz2|tar)$/i.test(low)) {
+      return `${header}\nmkdir -p "${binDir}"\nTMP_EXT=$(mktemp -d) && tar -xf ${srcExpr} -C "$TMP_EXT"\nxattr -cr "$TMP_EXT"\nfind "$TMP_EXT" -type f -perm +111 ! -name ".*" -exec cp {} "${binDir}/" \\;\nchmod +x "${binDir}"/* 2>/dev/null || true\nrm -rf "$TMP_EXT"`;
+    }
+    if (low.endsWith('.dmg')) {
+      return `${header}\nmkdir -p "${binDir}" "${appsDir}" "${pluginDest}"\nMNT=$(hdiutil attach -nobrowse -readonly ${srcExpr} | grep -o '/Volumes/.*' | head -n 1)\nditto "$MNT" "${isPlugin ? pluginDest : appsDir}"\nhdiutil detach "$MNT" -force\nxattr -cr "${isPlugin ? pluginDest : appsDir}"`;
+    }
+    if (low.endsWith('.app')) {
+      return `${header}\nmkdir -p "${appsDir}"\nditto ${srcExpr} "${appsDir}/${leaf}"\nxattr -cr "${appsDir}/${leaf}"`;
+    }
+    if (low.endsWith('.vst3') || low.endsWith('.component')) {
+      return `${header}\nmkdir -p "${pluginDest}"\nditto ${srcExpr} "${pluginDest}/${leaf}"\nxattr -cr "${pluginDest}/${leaf}"`;
+    }
+    return `${header}\nmkdir -p "${binDir}"\ncp ${srcExpr} "${binDir}/${targetBinName}"\nxattr -cr "${binDir}/${targetBinName}"\nchmod +x "${binDir}/${targetBinName}"`;
+  }
+
+  function computeAbLevelMatchGains(beforeLufs, afterLufs, enabled) {
+    if (!enabled) return { gainOrig: 1.0, gainMast: 1.0 };
+    const b = Number(beforeLufs);
+    const a = Number(afterLufs);
+    if (!Number.isFinite(b) || !Number.isFinite(a)) return { gainOrig: 1.0, gainMast: 1.0 };
+    if (a > b) {
+      const atten = Math.max(0.05, Math.min(1.0, Math.pow(10, (b - a) / 20)));
+      return { gainOrig: 1.0, gainMast: Number(atten.toFixed(4)) };
+    }
+    if (b > a) {
+      const atten = Math.max(0.05, Math.min(1.0, Math.pow(10, (a - b) / 20)));
+      return { gainOrig: Number(atten.toFixed(4)), gainMast: 1.0 };
+    }
+    return { gainOrig: 1.0, gainMast: 1.0 };
+  }
+
+  window.__gcutMasterHelpers = { buildToolFallbackCommand, computeAbLevelMatchGains };
+
+  function syncToolStatusIndicators() {
+    const sys = state.systemStatus || {};
+    const ffOk = Boolean(sys.ffmpegFound);
+    const fpOk = Boolean(sys.ffprobeFound);
+    if (el.toolsSetupStatusDot) {
+      el.toolsSetupStatusDot.classList.remove('verified', 'partial', 'missing');
+      if (ffOk && fpOk) {
+        el.toolsSetupStatusDot.classList.add('verified');
+        el.toolsSetupStatusDot.title = 'FFmpeg & FFprobe verified';
+      } else if (ffOk || fpOk) {
+        el.toolsSetupStatusDot.classList.add('partial');
+        el.toolsSetupStatusDot.title = 'Partial setup: register remaining FFmpeg/FFprobe binary';
+      } else {
+        el.toolsSetupStatusDot.classList.add('missing');
+        el.toolsSetupStatusDot.title = 'FFmpeg & FFprobe missing — click Tools Setup';
+      }
+    }
+    if (el.ffmpegBanner) {
+      if (!ffOk || !fpOk) {
+        el.ffmpegBanner.classList.remove('hidden');
+        if (el.ffmpegBannerText) {
+          el.ffmpegBannerText.innerHTML =
+            'FFmpeg or FFprobe was not found. Register static binaries in <strong>Tools Setup</strong> (no Homebrew required) or install via <code>brew install ffmpeg</code>.';
+        }
+      } else {
+        el.ffmpegBanner.classList.add('hidden');
+      }
+    }
+  }
+
+  async function refreshSystemStatusSnapshot() {
+    try {
+      state.systemStatus = await apiJson('/api/system/status');
+      syncToolStatusIndicators();
+    } catch {
+      // Keep current status on transient error
+    }
+  }
+
+  function getToolSlotsMeta(hostHw) {
+    const isIntel = Boolean(hostHw && hostHw.isIntelMac);
+    const archTag = isIntel ? 'Intel (x86_64)' : 'Apple Silicon (arm64)';
+    return [
+      {
+        id: 'ffmpeg',
+        title: 'FFmpeg Binary',
+        required: true,
+        accept: '.zip,.7z,.tar,.gz,.tgz,.xz,.dmg,*',
+        hint: isIntel
+          ? 'Intel x86_64: download static x86_64 FFmpeg build (evermeet.cx) — .zip or raw binary.'
+          : 'Apple Silicon arm64: download static arm64 FFmpeg build (Martin Riedl) — .zip or raw binary.',
+      },
+      {
+        id: 'ffprobe',
+        title: 'FFprobe Binary',
+        required: true,
+        accept: '.zip,.7z,.tar,.gz,.tgz,.xz,.dmg,*',
+        hint: `Matching ${archTag} static ffprobe binary (auto-registered too if included alongside ffmpeg).`,
+      },
+      {
+        id: 'demucs',
+        title: 'Demucs / Stem Separator',
+        required: false,
+        accept: '.zip,.7z,.dmg,.app,.py,*',
+        hint: isIntel
+          ? 'Optional: x86_64 Demucs CLI or Intel UVR .app (AMD GPUs lack ROCm/CUDA on macOS — CPU --jobs --segment 7 used automatically).'
+          : 'Optional: arm64 demucs-mlx / Demucs CLI (MPS/MLX) or arm64 UVR .app bundle.',
+      },
+      {
+        id: 'matchering',
+        title: 'Matchering CLI',
+        required: false,
+        accept: '.zip,.tar,.gz,.py,*',
+        hint: `Optional: Matchering reference-matching CLI script or ${archTag} executable.`,
+      },
+      {
+        id: 'vst3_dir',
+        title: 'VST3 Plugins Folder',
+        required: false,
+        accept: '.vst3,.zip,.dmg,.pkg',
+        hint: `Optional: Drop Universal or ${archTag} .vst3 bundles or select a VST3 folder on disk.`,
+      },
+      {
+        id: 'au_dir',
+        title: 'Audio Units (.component) Folder',
+        required: false,
+        accept: '.component,.zip,.dmg',
+        hint: `Optional: Drop Universal or ${archTag} .component AU plugins or select ~/Library/Audio/Plug-Ins/Components.`,
+      },
+    ];
+  }
+
+  function showToolFallbackCommand(slotId, fileName, reason = '') {
+    if (el.toolsFallbackSlotSelect && slotId) el.toolsFallbackSlotSelect.value = slotId;
+    if (el.toolsFallbackFileName) el.toolsFallbackFileName.textContent = fileName || 'Select downloaded archive/binary...';
+    if (el.toolsFallbackReason) {
+      el.toolsFallbackReason.textContent = reason || 'Run in macOS Terminal, then click "Re-verify Tool".';
+    }
+    const hw = state.toolRegistry?.hostHardware || state.systemStatus?.hostHardware;
+    const localDir = state.toolRegistry?.localToolsDir || state.systemStatus?.localToolsDir || './local_tools';
+    if (el.toolsFallbackCmd) {
+      el.toolsFallbackCmd.textContent = buildToolFallbackCommand(slotId || 'ffmpeg', fileName, hw, localDir);
+    }
+  }
+
+  async function uploadToolFileForSlot(slotId, file) {
+    if (!file) return;
+    const formData = new FormData();
+    formData.append('files', file);
+    showToast(`Inspecting ${file.name} for ${slotId}...`, 'info');
+    try {
+      const res = await fetch(`/api/tools/registry/upload?tool=${encodeURIComponent(slotId)}`, {
+        method: 'POST',
+        body: formData,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        if (data.needsManualFallback || data.archMismatch) {
+          showToolFallbackCommand(slotId, file.name, data.error || 'Manual Terminal step required');
+        }
+        throw new Error(data.error || `Tool registration failed (${res.status})`);
+      }
+      state.toolRegistry = data.registry;
+      await refreshSystemStatusSnapshot();
+      renderToolsSetupModal();
+      if (data.companionRegistered) {
+        showToast(`Registered ${slotId} + companion ${data.companionRegistered}!`, 'success');
+      } else {
+        showToast(`Registered & verified ${slotId}.`, 'success');
+      }
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function registerToolByPath(slotId, targetPath) {
+    try {
+      const res = await fetch('/api/tools/registry/register-path', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tool: slotId, path: targetPath }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        const leaf = String(targetPath).split(/[/\\]/).pop() || '';
+        if (data.needsManualFallback || data.archMismatch) {
+          showToolFallbackCommand(slotId, leaf, data.error || 'Manual Terminal step required');
+        }
+        throw new Error(data.error || `Path registration failed (${res.status})`);
+      }
+      state.toolRegistry = data.registry;
+      await refreshSystemStatusSnapshot();
+      renderToolsSetupModal();
+      showToast(`Registered ${slotId} from disk.`, 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function verifyToolsOnBackend(slotId = '') {
+    try {
+      const data = await apiJson('/api/tools/registry/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(slotId ? { tool: slotId } : {}),
+      });
+      state.toolRegistry = data.registry;
+      await refreshSystemStatusSnapshot();
+      renderToolsSetupModal();
+      showToast(slotId ? `Re-verified ${slotId}.` : 'Re-verified all registered tools.', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function removeRegisteredTool(slotId) {
+    try {
+      const data = await apiJson(`/api/tools/registry/${encodeURIComponent(slotId)}`, { method: 'DELETE' });
+      state.toolRegistry = data.registry;
+      await refreshSystemStatusSnapshot();
+      renderToolsSetupModal();
+      showToast(`Cleared registered entry for ${slotId}.`, 'info');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  function renderToolsSetupModal() {
+    const reg = state.toolRegistry;
+    if (!reg || !el.toolsSlotsList) return;
+    const hw = reg.hostHardware || {};
+    if (el.toolsHwBadge) el.toolsHwBadge.textContent = hw.badgeLabel || 'macOS Host';
+    if (el.toolsHwNote) el.toolsHwNote.textContent = hw.stemNote || 'Ready for local tools.';
+    if (el.toolsLocalDirLabel) el.toolsLocalDirLabel.textContent = reg.localToolsDir || './local_tools';
+
+    const tools = reg.tools || {};
+    const slotsMeta = getToolSlotsMeta(hw);
+    el.toolsSlotsList.innerHTML = '';
+
+    for (const meta of slotsMeta) {
+      const entry = tools[meta.id] || {};
+      const card = document.createElement('div');
+      card.className = 'tool-slot-card';
+
+      let badgeClass = 'missing';
+      let badgeLabel = 'Not Registered';
+      if (entry.error && !entry.verified) {
+        badgeClass = 'error';
+        badgeLabel = entry.archMismatch ? 'Arch Mismatch' : 'Verification Error';
+      } else if (entry.verified && entry.rosettaWarning) {
+        badgeClass = 'rosetta';
+        badgeLabel = `Rosetta 2 (${entry.arch || 'x86_64'})`;
+      } else if (entry.verified) {
+        badgeClass = 'verified';
+        badgeLabel = `Registered & Verified (${entry.arch || 'ok'})`;
+      }
+
+      card.innerHTML = `
+        <div class="tool-slot-head">
+          <div class="tool-slot-title-wrap">
+            <span class="tool-slot-title">${escapeHtml(meta.title)}</span>
+            ${meta.required ? '<span class="tool-required-tag">Required</span>' : ''}
+          </div>
+          <span class="tool-badge ${badgeClass}">${escapeHtml(badgeLabel)}</span>
+        </div>
+        <div class="tool-hint-box">${escapeHtml(meta.hint)}</div>
+        ${entry.path ? `<div class="tool-meta-path" title="${escapeHtml(entry.path)}">${escapeHtml(entry.path)}${entry.version ? ` • ${escapeHtml(entry.version)}` : ''}</div>` : ''}
+        ${entry.warning ? `<div class="tool-warn-line">${escapeHtml(entry.warning)}</div>` : ''}
+        ${entry.error ? `<div class="tool-error-line">${escapeHtml(entry.error)}</div>` : ''}
+        <div class="tool-dropzone" tabindex="0">
+          <span class="material-symbols-rounded">upload_file</span>
+          <span>Drop archive (.zip/.7z/.dmg), .app, or binary here — or click to pick</span>
+          <input type="file" hidden />
+        </div>
+        <div class="tool-slot-actions">
+          <button type="button" class="btn btn-outlined btn-xs tool-browse-btn">Browse Disk</button>
+          <button type="button" class="btn btn-tonal btn-xs tool-verify-btn">Re-verify</button>
+          ${entry.path && entry.source !== 'system' ? '<button type="button" class="btn btn-outlined btn-xs tool-remove-btn">Unregister</button>' : ''}
+        </div>
+      `;
+
+      const dz = card.querySelector('.tool-dropzone');
+      const fileInput = dz.querySelector('input[type="file"]');
+      fileInput.accept = meta.accept;
+      dz.onclick = () => fileInput.click();
+      dz.onkeydown = (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          fileInput.click();
+        }
+      };
+      fileInput.onchange = () => {
+        if (fileInput.files && fileInput.files[0]) {
+          const f = fileInput.files[0];
+          showToolFallbackCommand(meta.id, f.name);
+          uploadToolFileForSlot(meta.id, f);
+          fileInput.value = '';
+        }
+      };
+      dz.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        dz.classList.add('drag-over');
+      });
+      dz.addEventListener('dragleave', () => dz.classList.remove('drag-over'));
+      dz.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dz.classList.remove('drag-over');
+        const f = e.dataTransfer?.files?.[0];
+        if (f) {
+          showToolFallbackCommand(meta.id, f.name);
+          uploadToolFileForSlot(meta.id, f);
+        }
+      });
+
+      card.querySelector('.tool-browse-btn').onclick = () => openFsBrowser('tool_register', null, meta.id);
+      card.querySelector('.tool-verify-btn').onclick = () => verifyToolsOnBackend(meta.id);
+      const rmBtn = card.querySelector('.tool-remove-btn');
+      if (rmBtn) rmBtn.onclick = () => removeRegisteredTool(meta.id);
+
+      el.toolsSlotsList.appendChild(card);
+    }
+
+    if (el.masterAudioModal && !el.masterAudioModal.classList.contains('hidden')) {
+      syncMasterToolAvailabilityUI();
+    }
+  }
+
+  async function openToolsSetupModal() {
+    if (!el.toolsSetupModal) return;
+    el.toolsSetupModal.classList.remove('hidden');
+    try {
+      state.toolRegistry = await apiJson('/api/tools/registry');
+      renderToolsSetupModal();
+    } catch (err) {
+      showToast(`Failed to load tool registry: ${err.message}`, 'error');
+    }
+  }
+
+  function closeToolsSetupModal() {
+    if (el.toolsSetupModal) el.toolsSetupModal.classList.add('hidden');
+  }
+
+  // -------------------------------------------------------------------------
+  // Master Audio Studio & Sample-Accurate Loudness-Matched A/B Player
+  // -------------------------------------------------------------------------
+  const MASTER_UI_PRESETS = {
+    streaming: { targetLufs: -14, truePeak: -1.0, hpHz: 30, lowMidCutDb: -1.5, presenceDb: 1.5, airDb: 1.5, stereoWidthPct: 112, monoBassEnabled: true, compThresholdDb: -16, compRatio: 2.0, compAttackMs: 35, compReleaseMs: 180, warmthPct: 18 },
+    broadcast: { targetLufs: -16, truePeak: -1.0, hpHz: 35, lowMidCutDb: -2.0, presenceDb: 1.0, airDb: 0.8, stereoWidthPct: 105, monoBassEnabled: true, compThresholdDb: -18, compRatio: 1.8, compAttackMs: 40, compReleaseMs: 220, warmthPct: 10 },
+    acoustic: { targetLufs: -18, truePeak: -1.0, hpHz: 28, lowMidCutDb: -0.8, presenceDb: 0.6, airDb: 1.0, stereoWidthPct: 108, monoBassEnabled: true, compThresholdDb: -20, compRatio: 1.5, compAttackMs: 50, compReleaseMs: 260, warmthPct: 8 },
+  };
+
+  function syncMasterSliderLabels() {
+    const fmtSigned = (v, unit) => `${Number(v) > 0 ? '+' : ''}${Number(v).toFixed(1)} ${unit}`;
+    if (el.masterTargetLufsVal && el.masterTargetLufsRange) el.masterTargetLufsVal.textContent = `${Number(el.masterTargetLufsRange.value).toFixed(1)} LUFS`;
+    if (el.masterTruePeakVal && el.masterTruePeakRange) el.masterTruePeakVal.textContent = `${Number(el.masterTruePeakRange.value).toFixed(1)} dBTP`;
+    if (el.masterHpHzVal && el.masterHpHzRange) el.masterHpHzVal.textContent = `${Math.round(Number(el.masterHpHzRange.value))} Hz`;
+    if (el.masterLowMidVal && el.masterLowMidRange) el.masterLowMidVal.textContent = fmtSigned(el.masterLowMidRange.value, 'dB');
+    if (el.masterPresenceVal && el.masterPresenceRange) el.masterPresenceVal.textContent = fmtSigned(el.masterPresenceRange.value, 'dB');
+    if (el.masterAirVal && el.masterAirRange) el.masterAirVal.textContent = fmtSigned(el.masterAirRange.value, 'dB');
+    if (el.masterWidthVal && el.masterWidthRange) el.masterWidthVal.textContent = `${Math.round(Number(el.masterWidthRange.value))}%`;
+    if (el.masterCompThreshVal && el.masterCompThreshRange) el.masterCompThreshVal.textContent = `${Number(el.masterCompThreshRange.value).toFixed(1)} dB`;
+    if (el.masterCompRatioVal && el.masterCompRatioRange) el.masterCompRatioVal.textContent = `${Number(el.masterCompRatioRange.value).toFixed(1)}:1`;
+    if (el.masterCompAttackVal && el.masterCompAttackRange) el.masterCompAttackVal.textContent = `${Math.round(Number(el.masterCompAttackRange.value))} ms`;
+    if (el.masterCompReleaseVal && el.masterCompReleaseRange) el.masterCompReleaseVal.textContent = `${Math.round(Number(el.masterCompReleaseRange.value))} ms`;
+    if (el.masterWarmthVal && el.masterWarmthRange) el.masterWarmthVal.textContent = `${Math.round(Number(el.masterWarmthRange.value))}%`;
+    if (el.masterStemVocalsVal && el.masterStemVocalsRange) el.masterStemVocalsVal.textContent = fmtSigned(el.masterStemVocalsRange.value, 'dB');
+    if (el.masterStemDrumsVal && el.masterStemDrumsRange) el.masterStemDrumsVal.textContent = fmtSigned(el.masterStemDrumsRange.value, 'dB');
+    if (el.masterStemBassVal && el.masterStemBassRange) el.masterStemBassVal.textContent = fmtSigned(el.masterStemBassRange.value, 'dB');
+    if (el.masterStemOtherVal && el.masterStemOtherRange) el.masterStemOtherVal.textContent = fmtSigned(el.masterStemOtherRange.value, 'dB');
+  }
+
+  function applyMasterPresetToControls(presetName) {
+    const p = MASTER_UI_PRESETS[presetName];
+    if (!p) return;
+    if (el.masterTargetLufsRange) el.masterTargetLufsRange.value = String(p.targetLufs);
+    if (el.masterTruePeakRange) el.masterTruePeakRange.value = String(p.truePeak);
+    if (el.masterHpHzRange) el.masterHpHzRange.value = String(p.hpHz);
+    if (el.masterLowMidRange) el.masterLowMidRange.value = String(p.lowMidCutDb);
+    if (el.masterPresenceRange) el.masterPresenceRange.value = String(p.presenceDb);
+    if (el.masterAirRange) el.masterAirRange.value = String(p.airDb);
+    if (el.masterWidthRange) el.masterWidthRange.value = String(p.stereoWidthPct);
+    if (el.masterMonoBassCheck) el.masterMonoBassCheck.checked = Boolean(p.monoBassEnabled);
+    if (el.masterCompThreshRange) el.masterCompThreshRange.value = String(p.compThresholdDb);
+    if (el.masterCompRatioRange) el.masterCompRatioRange.value = String(p.compRatio);
+    if (el.masterCompAttackRange) el.masterCompAttackRange.value = String(p.compAttackMs);
+    if (el.masterCompReleaseRange) el.masterCompReleaseRange.value = String(p.compReleaseMs);
+    if (el.masterWarmthRange) el.masterWarmthRange.value = String(p.warmthPct);
+    syncMasterSliderLabels();
+  }
+
+  function collectMasterSettingsFromUI() {
+    return {
+      preset: el.masterPresetSelect ? el.masterPresetSelect.value : 'streaming',
+      targetLufs: Number(el.masterTargetLufsRange?.value || -14),
+      truePeak: Number(el.masterTruePeakRange?.value || -1),
+      hpHz: Number(el.masterHpHzRange?.value || 30),
+      lowMidCutDb: Number(el.masterLowMidRange?.value || 0),
+      presenceDb: Number(el.masterPresenceRange?.value || 0),
+      airDb: Number(el.masterAirRange?.value || 0),
+      stereoWidthPct: Number(el.masterWidthRange?.value || 100),
+      monoBassEnabled: Boolean(el.masterMonoBassCheck?.checked),
+      compThresholdDb: Number(el.masterCompThreshRange?.value || -16),
+      compRatio: Number(el.masterCompRatioRange?.value || 2),
+      compAttackMs: Number(el.masterCompAttackRange?.value || 35),
+      compReleaseMs: Number(el.masterCompReleaseRange?.value || 180),
+      warmthPct: Number(el.masterWarmthRange?.value || 0),
+    };
+  }
+
+  function syncMasterToolAvailabilityUI() {
+    const tools = state.toolRegistry?.tools || state.systemStatus?.toolRegistrySummary || {};
+    const demucsEntry = tools.demucs || {};
+    const demucsCliReady = Boolean(demucsEntry.verified && !demucsEntry.isAppBundle);
+    const matchEntry = tools.matchering || {};
+    const matchReady = Boolean(matchEntry.verified && !matchEntry.isAppBundle);
+
+    const stemsGrid = el.masterStemsSection?.querySelector('.master-stems-grid');
+    if (el.masterUseStemsCheck) {
+      el.masterUseStemsCheck.disabled = !demucsCliReady;
+      if (!demucsCliReady) el.masterUseStemsCheck.checked = false;
+    }
+    if (el.masterStemsLockedNote) el.masterStemsLockedNote.classList.toggle('hidden', demucsCliReady);
+    if (stemsGrid) stemsGrid.classList.toggle('disabled', !demucsCliReady || !el.masterUseStemsCheck?.checked);
+
+    if (el.masterUseMatcheringCheck) {
+      el.masterUseMatcheringCheck.disabled = !matchReady;
+      if (!matchReady) el.masterUseMatcheringCheck.checked = false;
+    }
+    if (el.masterMatcheringRefSelect) {
+      el.masterMatcheringRefSelect.disabled = !matchReady || !el.masterUseMatcheringCheck?.checked;
+    }
+    if (el.masterMatcheringLockedNote) {
+      el.masterMatcheringLockedNote.classList.toggle('hidden', matchReady);
+    }
+
+    const hw = state.toolRegistry?.hostHardware || state.systemStatus?.hostHardware;
+    if (el.masterHwBanner && hw) {
+      el.masterHwBanner.textContent = hw.isIntelMac
+        ? `Intel ${hw.arch} • ${hw.physicalCores}c • CPU Stem Mode`
+        : `Apple Silicon ${hw.arch} • ${hw.physicalCores}c • MPS/VideoToolbox`;
+    }
+  }
+
+  function populateMasterSourceDropdowns(preferredSourceId = null) {
+    const sources = (state.project && Array.isArray(state.project.sources)) ? state.project.sources : [];
+    const audioCapable = sources.filter((s) => s && !s.missing && (s.mediaType === 'audio' || s.hasAudio));
+    const videoSources = sources.filter((s) => s && !s.missing && s.mediaType === 'video');
+
+    if (el.masterSourceSelect) {
+      const prev = preferredSourceId || el.masterSourceSelect.value;
+      el.masterSourceSelect.innerHTML = '';
+      if (audioCapable.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = '-- No project audio sources yet (drop a song below) --';
+        el.masterSourceSelect.appendChild(opt);
+      } else {
+        for (const s of audioCapable) {
+          const opt = document.createElement('option');
+          opt.value = s.id;
+          opt.textContent = `${s.name} (${s.mediaType === 'video' ? 'Video Audio' : 'Audio'})`;
+          el.masterSourceSelect.appendChild(opt);
+        }
+        if (prev && audioCapable.some((s) => s.id === prev)) {
+          el.masterSourceSelect.value = prev;
+        }
+      }
+      const chosen = audioCapable.find((s) => s.id === el.masterSourceSelect.value);
+      if (chosen && el.masterFormatSelect) {
+        const ext = String(chosen.name || '').split('.').pop().toLowerCase();
+        if (['m4a', 'mp3', 'wav'].includes(ext)) el.masterFormatSelect.value = ext;
+      }
+    }
+
+    if (el.masterMatcheringRefSelect) {
+      el.masterMatcheringRefSelect.innerHTML = '<option value="">Reference track...</option>';
+      for (const s of audioCapable) {
+        const opt = document.createElement('option');
+        opt.value = s.id;
+        opt.textContent = s.name;
+        el.masterMatcheringRefSelect.appendChild(opt);
+      }
+    }
+
+    if (el.masterMuxVideoSelect) {
+      el.masterMuxVideoSelect.innerHTML = '';
+      if (videoSources.length === 0) {
+        el.masterMuxVideoSelect.innerHTML = '<option value="">-- No video source in project --</option>';
+      } else {
+        for (const v of videoSources) {
+          const opt = document.createElement('option');
+          opt.value = v.id;
+          opt.textContent = v.name;
+          el.masterMuxVideoSelect.appendChild(opt);
+        }
+        if (preferredSourceId && videoSources.some((v) => v.id === preferredSourceId)) {
+          el.masterMuxVideoSelect.value = preferredSourceId;
+        }
+      }
+    }
+  }
+
+  function stopMasterAbPlayback(destroyElements = false) {
+    const m = state.mastering;
+    m.isPlaying = false;
+    if (m.rafId) {
+      cancelAnimationFrame(m.rafId);
+      m.rafId = null;
+    }
+    if (el.masterPlayPauseIcon) el.masterPlayPauseIcon.textContent = 'play_arrow';
+    if (m.audioOrig) {
+      try { m.audioOrig.pause(); } catch {}
+      if (destroyElements) {
+        try { m.srcOrig?.disconnect(); } catch {}
+        try { m.gainOrig?.disconnect(); } catch {}
+        m.audioOrig.src = '';
+        m.audioOrig = null;
+        m.srcOrig = null;
+        m.gainOrig = null;
+      }
+    }
+    if (m.audioMast) {
+      try { m.audioMast.pause(); } catch {}
+      if (destroyElements) {
+        try { m.srcMast?.disconnect(); } catch {}
+        try { m.gainMast?.disconnect(); } catch {}
+        m.audioMast.src = '';
+        m.audioMast = null;
+        m.srcMast = null;
+        m.gainMast = null;
+      }
+    }
+  }
+
+  function applyMasterAbGains() {
+    const m = state.mastering;
+    if (!m.audioCtx || !m.gainOrig || !m.gainMast) return;
+    const beforeLufs = m.job?.metrics?.before?.integratedLufs;
+    const afterLufs = m.job?.metrics?.after?.integratedLufs;
+    const { gainOrig, gainMast } = computeAbLevelMatchGains(beforeLufs, afterLufs, Boolean(m.levelMatch));
+    const origTarget = m.activeVariant === 'original' ? gainOrig : 0.0;
+    const mastTarget = m.activeVariant === 'mastered' ? gainMast : 0.0;
+    const now = m.audioCtx.currentTime;
+    m.gainOrig.gain.setTargetAtTime(origTarget, now, 0.015);
+    m.gainMast.gain.setTargetAtTime(mastTarget, now, 0.015);
+    if (el.masterAbOrigBtn) el.masterAbOrigBtn.classList.toggle('active', m.activeVariant === 'original');
+    if (el.masterAbMastBtn) el.masterAbMastBtn.classList.toggle('active', m.activeVariant === 'mastered');
+  }
+
+  function drawMasterWaveform() {
+    const canvas = el.masterWaveformCanvas;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const m = state.mastering;
+    const orig = Array.isArray(m.origPeaks) ? m.origPeaks : [];
+    const mast = Array.isArray(m.mastPeaks) ? m.mastPeaks : [];
+    const primary = m.activeVariant === 'original' ? orig : (mast.length ? mast : orig);
+    const secondary = m.activeVariant === 'original' ? mast : orig;
+    const midY = h / 2;
+
+    const drawSeries = (peaks, color, alpha) => {
+      if (!peaks.length) return;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = color;
+      const step = w / peaks.length;
+      const barW = Math.max(1, step * 0.72);
+      for (let i = 0; i < peaks.length; i += 1) {
+        const val = Math.max(0.02, Math.min(1, Number(peaks[i]) || 0));
+        const bh = Math.max(2, val * (h * 0.86));
+        ctx.fillRect(i * step, midY - bh / 2, barW, bh);
+      }
+      ctx.restore();
+    };
+
+    if (secondary.length) drawSeries(secondary, '#94a3b8', 0.25);
+    if (primary.length) {
+      drawSeries(primary, m.activeVariant === 'original' ? '#8ab4f8' : '#81c995', 0.92);
+    } else {
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
+      ctx.font = '12px sans-serif';
+      ctx.fillText('Run mastering to render before/after waveforms and launch A/B preview.', 16, midY + 4);
+    }
+
+    const dur = (m.audioMast && Number.isFinite(m.audioMast.duration) && m.audioMast.duration > 0)
+      ? m.audioMast.duration
+      : (m.audioOrig && Number.isFinite(m.audioOrig.duration) ? m.audioOrig.duration : 0);
+    const cur = (m.audioMast && Number.isFinite(m.audioMast.currentTime)) ? m.audioMast.currentTime : 0;
+    if (dur > 0) {
+      const px = Math.max(0, Math.min(w - 1, (cur / dur) * w));
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(px, 0, 2, h);
+    }
+    if (el.masterTimeLabel) {
+      el.masterTimeLabel.textContent = `${formatDurationShort(cur)} / ${formatDurationShort(dur)}`;
+    }
+  }
+
+  function setupMasterAbAudioElements(job) {
+    stopMasterAbPlayback(true);
+    const m = state.mastering;
+    if (!job || !job.originalAudioUrl || !job.masteredAudioUrl) return;
+    if (!m.audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      m.audioCtx = new Ctx();
+    }
+    const aOrig = new Audio(job.originalAudioUrl);
+    const aMast = new Audio(job.masteredAudioUrl);
+    aOrig.preload = 'auto';
+    aMast.preload = 'auto';
+    const srcO = m.audioCtx.createMediaElementSource(aOrig);
+    const srcM = m.audioCtx.createMediaElementSource(aMast);
+    const gO = m.audioCtx.createGain();
+    const gM = m.audioCtx.createGain();
+    srcO.connect(gO).connect(m.audioCtx.destination);
+    srcM.connect(gM).connect(m.audioCtx.destination);
+
+    m.audioOrig = aOrig;
+    m.audioMast = aMast;
+    m.srcOrig = srcO;
+    m.srcMast = srcM;
+    m.gainOrig = gO;
+    m.gainMast = gM;
+    applyMasterAbGains();
+
+    aMast.addEventListener('ended', () => {
+      stopMasterAbPlayback(false);
+      drawMasterWaveform();
+    });
+    aMast.addEventListener('loadedmetadata', () => drawMasterWaveform());
+    if (el.masterPlayPauseBtn) el.masterPlayPauseBtn.disabled = false;
+    if (el.masterAbOrigBtn) el.masterAbOrigBtn.disabled = false;
+    if (el.masterAbMastBtn) el.masterAbMastBtn.disabled = false;
+  }
+
+  async function renderMasterJobState(job) {
+    state.mastering.job = job;
+    if (el.masterProgressFill) el.masterProgressFill.style.width = `${Math.max(0, Math.min(100, Number(job.percent) || 0))}%`;
+    if (el.masterStageText) {
+      el.masterStageText.textContent = job.status === 'failed'
+        ? `Failed: ${job.error || 'Unknown error'}`
+        : `${job.stageLabel || job.stage || 'Processing'} (${job.percent || 0}%)`;
+    }
+
+    if (el.masterWarningsList) {
+      const warns = Array.isArray(job.warnings) ? job.warnings.filter(Boolean) : [];
+      el.masterWarningsList.classList.toggle('hidden', warns.length === 0);
+      el.masterWarningsList.innerHTML = warns.map((w) => `<div>• ${escapeHtml(w)}</div>`).join('');
+    }
+
+    const fmtMetric = (v, unit) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? `${Number(v).toFixed(1)} ${unit}` : `-- ${unit}`);
+    const b = job.metrics?.before || {};
+    const a = job.metrics?.after || {};
+    if (el.masterBeforeLufs) el.masterBeforeLufs.textContent = fmtMetric(b.integratedLufs, 'LUFS');
+    if (el.masterBeforeTp) el.masterBeforeTp.textContent = fmtMetric(b.truePeakDbtp, 'dBTP');
+    if (el.masterBeforeLra) el.masterBeforeLra.textContent = fmtMetric(b.lraLu, 'LU');
+    if (el.masterAfterLufs) el.masterAfterLufs.textContent = fmtMetric(a.integratedLufs, 'LUFS');
+    if (el.masterAfterTp) el.masterAfterTp.textContent = fmtMetric(a.truePeakDbtp, 'dBTP');
+    if (el.masterAfterLra) el.masterAfterLra.textContent = fmtMetric(a.lraLu, 'LU');
+
+    if (job.originalPeaksUrl && !state.mastering.origPeaks) {
+      try {
+        const pd = await apiJson(job.originalPeaksUrl);
+        state.mastering.origPeaks = pd.peaks || [];
+        drawMasterWaveform();
+      } catch {}
+    }
+
+    const done = job.status === 'completed';
+    if (done) {
+      if (job.masteredPeaksUrl && !state.mastering.mastPeaks) {
+        try {
+          const mp = await apiJson(job.masteredPeaksUrl);
+          state.mastering.mastPeaks = mp.peaks || [];
+        } catch {}
+      }
+      if (!state.mastering.audioMast) {
+        setupMasterAbAudioElements(job);
+      }
+      drawMasterWaveform();
+      if (el.masterDownloadBtn) el.masterDownloadBtn.disabled = false;
+      if (el.masterApplySourceBtn) el.masterApplySourceBtn.disabled = false;
+      if (el.masterApplyTimelineBtn) el.masterApplyTimelineBtn.disabled = false;
+      if (el.masterApplyMuxBtn) el.masterApplyMuxBtn.disabled = !el.masterMuxVideoSelect?.value;
+    }
+  }
+
+  function startMasterJobPolling(projId, jobId) {
+    if (state.mastering.pollTimer) clearInterval(state.mastering.pollTimer);
+    state.mastering.pollTimer = setInterval(async () => {
+      try {
+        const data = await apiJson(`/api/projects/${encodeURIComponent(projId)}/master/${encodeURIComponent(jobId)}`);
+        const job = data.job;
+        await renderMasterJobState(job);
+        if (job.status === 'completed' || job.status === 'failed') {
+          clearInterval(state.mastering.pollTimer);
+          state.mastering.pollTimer = null;
+          if (el.runMasterBtn) el.runMasterBtn.disabled = false;
+          if (job.status === 'completed') showToast('Song mastering completed!', 'success');
+          else showToast(job.error || 'Song mastering failed', 'error');
+        }
+      } catch (err) {
+        clearInterval(state.mastering.pollTimer);
+        state.mastering.pollTimer = null;
+        if (el.runMasterBtn) el.runMasterBtn.disabled = false;
+        showToast(err.message, 'error');
+      }
+    }, 500);
+  }
+
+  async function uploadMasterSongFile(file) {
+    if (!state.project || !file) return;
+    const formData = new FormData();
+    formData.append('files', file);
+    if (el.masterDropFilename) el.masterDropFilename.textContent = `Uploading ${file.name}...`;
+    try {
+      const data = await apiJson(`/api/projects/${encodeURIComponent(state.project.id)}/master/upload`, {
+        method: 'POST',
+        body: formData,
+      });
+      state.mastering.uploadId = data.uploadId;
+      state.mastering.uploadFilename = data.filename;
+      if (el.masterDropFilename) el.masterDropFilename.textContent = `Uploaded: ${data.filename}`;
+      if (el.masterSourceSelect) el.masterSourceSelect.value = '';
+      if (el.masterFormatSelect && data.format) el.masterFormatSelect.value = data.format;
+      showToast(`Loaded "${data.filename}" for mastering.`, 'success');
+    } catch (err) {
+      if (el.masterDropFilename) el.masterDropFilename.textContent = 'Drop .m4a, .mp3, or .wav song here';
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function runMasterPipelineJob() {
+    if (!state.project) return;
+    const sourceId = el.masterSourceSelect?.value || '';
+    const uploadId = state.mastering.uploadId || '';
+    if (!sourceId && !uploadId) {
+      showToast('Select a project source or drop a song file first.', 'warn');
+      return;
+    }
+
+    stopMasterAbPlayback(true);
+    state.mastering.origPeaks = null;
+    state.mastering.mastPeaks = null;
+    if (el.runMasterBtn) el.runMasterBtn.disabled = true;
+    if (el.masterDownloadBtn) el.masterDownloadBtn.disabled = true;
+    if (el.masterApplySourceBtn) el.masterApplySourceBtn.disabled = true;
+    if (el.masterApplyTimelineBtn) el.masterApplyTimelineBtn.disabled = true;
+    if (el.masterApplyMuxBtn) el.masterApplyMuxBtn.disabled = true;
+    if (el.masterPlayPauseBtn) el.masterPlayPauseBtn.disabled = true;
+
+    const payload = {
+      sourceId: sourceId || undefined,
+      uploadId: (!sourceId && uploadId) ? uploadId : undefined,
+      preset: el.masterPresetSelect?.value || 'streaming',
+      settings: collectMasterSettingsFromUI(),
+      useStems: Boolean(el.masterUseStemsCheck?.checked),
+      stemGains: {
+        vocals: Number(el.masterStemVocalsRange?.value || 0),
+        drums: Number(el.masterStemDrumsRange?.value || 0),
+        bass: Number(el.masterStemBassRange?.value || 0),
+        other: Number(el.masterStemOtherRange?.value || 0),
+      },
+      useMatchering: Boolean(el.masterUseMatcheringCheck?.checked),
+      referenceSourceId: el.masterMatcheringRefSelect?.value || undefined,
+      targetFormat: el.masterFormatSelect?.value || 'm4a',
+    };
+
+    try {
+      const data = await apiJson(`/api/projects/${encodeURIComponent(state.project.id)}/master/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      await renderMasterJobState(data.job);
+      startMasterJobPolling(state.project.id, data.job.id);
+    } catch (err) {
+      if (el.runMasterBtn) el.runMasterBtn.disabled = false;
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function applyMasterResultToProject(mode) {
+    const job = state.mastering.job;
+    if (!state.project || !job || job.status !== 'completed') return;
+    const fmt = el.masterFormatSelect?.value || 'm4a';
+    const body = {
+      mode,
+      format: fmt,
+      targetClipId: state.mastering.targetClipId || undefined,
+      videoSourceId: mode === 'mux_video' ? (el.masterMuxVideoSelect?.value || undefined) : undefined,
+      reencode: Boolean(el.masterMuxReencodeCheck?.checked),
+      codec: el.masterMuxCodecSelect?.value || 'h264',
+    };
+    try {
+      if (mode === 'replace_timeline_audio') pushUndoState();
+      const data = await apiJson(
+        `/api/projects/${encodeURIComponent(state.project.id)}/master/${encodeURIComponent(job.id)}/apply`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }
+      );
+      state.project = data.project;
+      await preloadMissingPeaks();
+      renderSourcesList();
+      renderTimelineAndInspector();
+      syncAudioPool();
+      syncPreviewAtCurrentFrame();
+      populateMasterSourceDropdowns();
+      showToast(
+        mode === 'mux_video'
+          ? `Muxed mastered MP4 (${data.encoderUsed || 'copy'}) added to Sources!`
+          : mode === 'replace_timeline_audio'
+            ? 'Mastered audio applied to timeline!'
+            : 'Mastered song added to Sources!',
+        'success'
+      );
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function openMasterAudioModal(opts = {}) {
+    if (!state.project) {
+      showToast('Open or create a project before mastering audio.', 'warn');
+      return;
+    }
+    if (!el.masterAudioModal) return;
+    state.mastering.targetClipId = opts.targetClipId || null;
+    if (!state.toolRegistry) {
+      try {
+        state.toolRegistry = await apiJson('/api/tools/registry');
+      } catch {}
+    }
+    populateMasterSourceDropdowns(opts.sourceId || null);
+    syncMasterToolAvailabilityUI();
+    syncMasterSliderLabels();
+    drawMasterWaveform();
+    el.masterAudioModal.classList.remove('hidden');
+  }
+
+  function closeMasterAudioModal() {
+    stopMasterAbPlayback(true);
+    if (state.mastering.pollTimer) {
+      clearInterval(state.mastering.pollTimer);
+      state.mastering.pollTimer = null;
+    }
+    if (el.masterAudioModal) el.masterAudioModal.classList.add('hidden');
   }
 
   function applyUpdateAvailabilityUI(info) {
@@ -8678,10 +9717,20 @@
       };
     }
     el.fsConfirmBtn.onclick = async () => {
-      if (state.fsSelectedPaths.length === 0) return;
-      if (state.fsMode !== 'png' && !state.project) return;
+      const allowPluginFolder =
+        state.fsMode === 'tool_register' &&
+        (state.fsToolSlot === 'vst3_dir' || state.fsToolSlot === 'au_dir') &&
+        Boolean(state.fsCurrentDir);
+      if (state.fsSelectedPaths.length === 0 && !allowPluginFolder) return;
+      if (state.fsMode !== 'png' && state.fsMode !== 'tool_register' && !state.project) return;
       el.fsConfirmBtn.disabled = true;
       try {
+        if (state.fsMode === 'tool_register') {
+          const picked = state.fsSelectedPaths[0] || state.fsCurrentDir;
+          await registerToolByPath(state.fsToolSlot, picked);
+          closeFsBrowser();
+          return;
+        }
         if (state.fsMode === 'png') {
           const selectedPngs = [...state.fsSelectedPaths];
           closeFsBrowser();
@@ -9557,6 +10606,212 @@
       }
     });
 
+    // Mastering Tools Setup Modal & Banner Trigger
+    if (el.toolsSetupBtn) el.toolsSetupBtn.onclick = openToolsSetupModal;
+    if (el.bannerOpenToolsBtn) el.bannerOpenToolsBtn.onclick = openToolsSetupModal;
+    if (el.closeToolsSetupBtn) el.closeToolsSetupBtn.onclick = closeToolsSetupModal;
+    if (el.toolsSetupDoneBtn) el.toolsSetupDoneBtn.onclick = closeToolsSetupModal;
+    if (el.reverifyAllToolsBtn) el.reverifyAllToolsBtn.onclick = () => verifyToolsOnBackend('');
+    if (el.toolsSetupModal) {
+      el.toolsSetupModal.addEventListener('mousedown', (e) => {
+        if (e.target === el.toolsSetupModal) closeToolsSetupModal();
+      });
+    }
+    if (el.toolsFallbackSlotSelect) {
+      el.toolsFallbackSlotSelect.onchange = () => {
+        const f = el.toolsFallbackFileInput?.files?.[0];
+        showToolFallbackCommand(el.toolsFallbackSlotSelect.value, f ? f.name : '');
+      };
+    }
+    if (el.toolsFallbackFileInput) {
+      el.toolsFallbackFileInput.onchange = () => {
+        const f = el.toolsFallbackFileInput.files?.[0];
+        if (f) showToolFallbackCommand(el.toolsFallbackSlotSelect?.value || 'ffmpeg', f.name);
+      };
+    }
+    if (el.copyFallbackCmdBtn) {
+      el.copyFallbackCmdBtn.onclick = async () => {
+        const txt = el.toolsFallbackCmd?.textContent || '';
+        if (!txt) return;
+        try {
+          await navigator.clipboard.writeText(txt);
+          showToast('Terminal command copied to clipboard.', 'success');
+        } catch {
+          showToast('Select the command box and press Cmd+C to copy.', 'info');
+        }
+      };
+    }
+    if (el.reverifyFallbackBtn) {
+      el.reverifyFallbackBtn.onclick = () => verifyToolsOnBackend(el.toolsFallbackSlotSelect?.value || '');
+    }
+
+    // Master Audio Studio Modal & A/B Bypass Transport
+    if (el.masterAudioBtn) el.masterAudioBtn.onclick = () => openMasterAudioModal();
+    if (el.inspectorMasterAudioBtn) {
+      el.inspectorMasterAudioBtn.onclick = () => {
+        const sel = getSelectedClipObj?.();
+        openMasterAudioModal(sel ? { sourceId: sel.clip?.sourceId, targetClipId: sel.clip?.id } : {});
+      };
+    }
+    if (el.masterOpenToolsLinkBtn) {
+      el.masterOpenToolsLinkBtn.onclick = () => openToolsSetupModal();
+    }
+    if (el.closeMasterAudioModalBtn) el.closeMasterAudioModalBtn.onclick = closeMasterAudioModal;
+    if (el.masterCloseFooterBtn) el.masterCloseFooterBtn.onclick = closeMasterAudioModal;
+    if (el.masterAudioModal) {
+      el.masterAudioModal.addEventListener('mousedown', (e) => {
+        if (e.target === el.masterAudioModal) closeMasterAudioModal();
+      });
+    }
+    if (el.masterSourceSelect) {
+      el.masterSourceSelect.onchange = () => {
+        if (el.masterSourceSelect.value) {
+          state.mastering.uploadId = null;
+          const src = (state.project?.sources || []).find((s) => s.id === el.masterSourceSelect.value);
+          if (src && el.masterFormatSelect) {
+            const ext = String(src.name || '').split('.').pop().toLowerCase();
+            if (['m4a', 'mp3', 'wav'].includes(ext)) el.masterFormatSelect.value = ext;
+          }
+          if (src?.mediaType === 'video' && el.masterMuxVideoSelect) {
+            el.masterMuxVideoSelect.value = src.id;
+          }
+        }
+      };
+    }
+    if (el.masterDropZone && el.masterFileInput) {
+      el.masterDropZone.onclick = () => el.masterFileInput.click();
+      el.masterFileInput.onchange = () => {
+        if (el.masterFileInput.files?.[0]) {
+          uploadMasterSongFile(el.masterFileInput.files[0]);
+          el.masterFileInput.value = '';
+        }
+      };
+      el.masterDropZone.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        el.masterDropZone.classList.add('drag-over');
+      });
+      el.masterDropZone.addEventListener('dragleave', () => el.masterDropZone.classList.remove('drag-over'));
+      el.masterDropZone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        el.masterDropZone.classList.remove('drag-over');
+        const f = e.dataTransfer?.files?.[0];
+        if (f) uploadMasterSongFile(f);
+      });
+    }
+    if (el.masterPresetSelect) {
+      el.masterPresetSelect.onchange = () => applyMasterPresetToControls(el.masterPresetSelect.value);
+    }
+    [
+      el.masterTargetLufsRange, el.masterTruePeakRange, el.masterHpHzRange, el.masterLowMidRange,
+      el.masterPresenceRange, el.masterAirRange, el.masterWidthRange, el.masterCompThreshRange,
+      el.masterCompRatioRange, el.masterCompAttackRange, el.masterCompReleaseRange, el.masterWarmthRange,
+    ].forEach((inp) => {
+      if (!inp) return;
+      inp.addEventListener('input', () => {
+        if (el.masterPresetSelect && el.masterPresetSelect.value !== 'custom') {
+          el.masterPresetSelect.value = 'custom';
+        }
+        syncMasterSliderLabels();
+      });
+    });
+    if (el.masterMonoBassCheck) {
+      el.masterMonoBassCheck.onchange = () => {
+        if (el.masterPresetSelect && el.masterPresetSelect.value !== 'custom') {
+          el.masterPresetSelect.value = 'custom';
+        }
+      };
+    }
+    [
+      el.masterStemVocalsRange, el.masterStemDrumsRange, el.masterStemBassRange, el.masterStemOtherRange,
+    ].forEach((inp) => inp && inp.addEventListener('input', syncMasterSliderLabels));
+    if (el.masterUseStemsCheck) el.masterUseStemsCheck.onchange = syncMasterToolAvailabilityUI;
+    if (el.masterUseMatcheringCheck) el.masterUseMatcheringCheck.onchange = syncMasterToolAvailabilityUI;
+    if (el.runMasterBtn) el.runMasterBtn.onclick = runMasterPipelineJob;
+
+    if (el.masterPlayPauseBtn) {
+      el.masterPlayPauseBtn.onclick = async () => {
+        const m = state.mastering;
+        if (!m.audioOrig || !m.audioMast) return;
+        if (m.audioCtx?.state === 'suspended') await m.audioCtx.resume();
+        if (m.isPlaying) {
+          stopMasterAbPlayback(false);
+          drawMasterWaveform();
+          return;
+        }
+        m.audioOrig.currentTime = m.audioMast.currentTime;
+        applyMasterAbGains();
+        m.isPlaying = true;
+        if (el.masterPlayPauseIcon) el.masterPlayPauseIcon.textContent = 'pause';
+        try { await Promise.all([m.audioOrig.play(), m.audioMast.play()]); } catch {}
+        const tick = () => {
+          if (!state.mastering.isPlaying) return;
+          const aO = state.mastering.audioOrig;
+          const aM = state.mastering.audioMast;
+          if (aO && aM && Math.abs(aO.currentTime - aM.currentTime) > 0.04) {
+            aO.currentTime = aM.currentTime;
+          }
+          drawMasterWaveform();
+          state.mastering.rafId = requestAnimationFrame(tick);
+        };
+        state.mastering.rafId = requestAnimationFrame(tick);
+      };
+    }
+    if (el.masterAbOrigBtn) {
+      el.masterAbOrigBtn.onclick = () => {
+        state.mastering.activeVariant = 'original';
+        applyMasterAbGains();
+        drawMasterWaveform();
+      };
+    }
+    if (el.masterAbMastBtn) {
+      el.masterAbMastBtn.onclick = () => {
+        state.mastering.activeVariant = 'mastered';
+        applyMasterAbGains();
+        drawMasterWaveform();
+      };
+    }
+    if (el.masterLevelMatchCheck) {
+      el.masterLevelMatchCheck.onchange = () => {
+        state.mastering.levelMatch = Boolean(el.masterLevelMatchCheck.checked);
+        applyMasterAbGains();
+      };
+    }
+    if (el.masterWaveformCanvas) {
+      el.masterWaveformCanvas.onclick = (e) => {
+        const m = state.mastering;
+        if (!m.audioOrig || !m.audioMast || !Number.isFinite(m.audioMast.duration) || m.audioMast.duration <= 0) return;
+        const rect = el.masterWaveformCanvas.getBoundingClientRect();
+        const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+        const t = frac * m.audioMast.duration;
+        m.audioOrig.currentTime = t;
+        m.audioMast.currentTime = t;
+        drawMasterWaveform();
+      };
+    }
+    if (el.masterDownloadBtn) {
+      el.masterDownloadBtn.onclick = () => {
+        const job = state.mastering.job;
+        if (!state.project || !job || job.status !== 'completed') return;
+        const fmt = el.masterFormatSelect?.value || 'm4a';
+        const url = `/api/projects/${encodeURIComponent(state.project.id)}/master/${encodeURIComponent(job.id)}/download?format=${encodeURIComponent(fmt)}`;
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = '';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      };
+    }
+    if (el.masterApplySourceBtn) el.masterApplySourceBtn.onclick = () => applyMasterResultToProject('add_source');
+    if (el.masterApplyTimelineBtn) el.masterApplyTimelineBtn.onclick = () => applyMasterResultToProject('replace_timeline_audio');
+    if (el.masterApplyMuxBtn) el.masterApplyMuxBtn.onclick = () => applyMasterResultToProject('mux_video');
+    if (el.masterMuxVideoSelect) {
+      el.masterMuxVideoSelect.onchange = () => {
+        const done = state.mastering.job?.status === 'completed';
+        if (el.masterApplyMuxBtn) el.masterApplyMuxBtn.disabled = !done || !el.masterMuxVideoSelect.value;
+      };
+    }
+
     // 16:9 Full-Screen Preview & Floating HUD
     if (el.fullscreenBtn) {
       el.fullscreenBtn.onclick = () => {
@@ -9611,6 +10866,14 @@
         closeA0MenuPopover();
         closeFxMenuPopover();
         closeVideoClipContextMenu();
+        return;
+      }
+      if (e.key === 'Escape' && el.masterAudioModal && !el.masterAudioModal.classList.contains('hidden')) {
+        closeMasterAudioModal();
+        return;
+      }
+      if (e.key === 'Escape' && el.toolsSetupModal && !el.toolsSetupModal.classList.contains('hidden')) {
+        closeToolsSetupModal();
         return;
       }
       if (e.key === 'Escape' && el.mergeProjectModal && !el.mergeProjectModal.classList.contains('hidden')) {
@@ -9716,9 +10979,8 @@
       }
       if (!state.systemStatus.ffmpegFound || !state.systemStatus.ffprobeFound) {
         el.ffmpegBanner.classList.remove('hidden');
-        el.ffmpegBannerText.innerHTML =
-          'FFmpeg or FFprobe was not found in <code>/opt/homebrew/bin</code>, <code>/usr/local/bin</code>, or <code>PATH</code>. Install via <code>brew install ffmpeg</code> and restart.';
       }
+      syncToolStatusIndicators();
     } catch {
       // Non-fatal
     }

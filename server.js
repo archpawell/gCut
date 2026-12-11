@@ -39,6 +39,14 @@ const ALLOWED_INTERP_ENGINES = new Set(['ffmpeg', 'rife']);
 const DEFAULT_RIFE_CHUNK_FRAMES = 72;
 const VERSION_FILE = path.join(__dirname, 'version.json');
 const REMOTE_VERSION_URL = 'https://raw.githubusercontent.com/archpawell/gCut/main/version.json';
+const TOOL_SLOTS = ['ffmpeg', 'ffprobe', 'demucs', 'matchering', 'vst3_dir', 'au_dir'];
+const TOOL_ARCHIVE_EXTS = new Set(['.zip', '.7z', '.tar', '.gz', '.tgz', '.xz', '.bz2', '.dmg']);
+const ALLOWED_MASTER_FORMATS = new Set(['m4a', 'mp3', 'wav']);
+const ALLOWED_MASTER_UPLOAD_EXTS = new Set(['.m4a', '.mp3', '.wav', '.mp4', '.mov', '.mkv', '.aac', '.flac', '.ogg']);
+const TOOL_TMP_UPLOAD_DIR = path.join(os.tmpdir(), 'gcut_tool_uploads');
+const MASTER_TMP_UPLOAD_DIR = path.join(os.tmpdir(), 'gcut_master_uploads');
+const masterJobs = new Map();
+const masterUploads = new Map();
 
 const MONTAGE_ROOT = path.join(os.homedir(), 'Documents', 'MontageStudio');
 const PROJECTS_ROOT = path.join(MONTAGE_ROOT, 'projects');
@@ -84,10 +92,284 @@ app.get('/magnet.png', (req, res, next) => {
 });
 
 // ---------------------------------------------------------------------------
-// Binary Discovery & Hardware Acceleration Probe
+// Binary Discovery, Host Hardware Detection & Local Tool Registry
 // ---------------------------------------------------------------------------
 
+function getLocalToolsPaths() {
+  const root = path.resolve(String(process.env.GCUT_LOCAL_TOOLS_DIR || '').trim() || path.join(__dirname, 'local_tools'));
+  return {
+    root,
+    binDir: path.join(root, 'bin'),
+    appsDir: path.join(root, 'apps'),
+    pluginsDir: path.join(root, 'plugins'),
+    registryFile: path.join(root, 'registry.json'),
+  };
+}
+
+function loadToolRegistry() {
+  const { registryFile } = getLocalToolsPaths();
+  try {
+    if (fs.existsSync(registryFile)) {
+      const data = JSON.parse(fs.readFileSync(registryFile, 'utf8'));
+      if (data && typeof data === 'object' && data.tools && typeof data.tools === 'object') {
+        return { version: 1, tools: JSON.parse(JSON.stringify(data.tools)) };
+      }
+    }
+  } catch {
+    // Ignore malformed registry
+  }
+  return { version: 1, tools: {} };
+}
+
+function saveToolRegistryAtomic(registryData) {
+  const { root, registryFile } = getLocalToolsPaths();
+  fs.mkdirSync(root, { recursive: true });
+  const tmpFile = `${registryFile}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  const payload = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    tools: (registryData && registryData.tools && typeof registryData.tools === 'object') ? registryData.tools : {},
+  };
+  fs.writeFileSync(tmpFile, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmpFile, registryFile);
+}
+
+let cachedStaticHw = null;
+
+function runQuietStdout(cmd, args, timeout = 3000) {
+  try {
+    return execFileSync(cmd, args, { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return '';
+  }
+}
+
+function probeStaticHardwareFields() {
+  if (cachedStaticHw) return { ...cachedStaticHw };
+  const plat = process.platform;
+  const logicalCores = (os.cpus() || []).length || 2;
+  let physicalCores = logicalCores > 1 ? Math.max(1, Math.floor(logicalCores / 2)) : 1;
+  let cpuBrand = (os.cpus()[0]?.model || '').trim();
+  let ramGb = null;
+  const totalMem = os.totalmem();
+  if (Number.isFinite(totalMem) && totalMem > 0) {
+    const rawGb = Math.round((totalMem / (1024 ** 3)) * 10) / 10;
+    ramGb = Math.abs(rawGb - Math.round(rawGb)) < 0.05 ? Math.round(rawGb) : rawGb;
+  }
+  let gpuSummary = '';
+
+  if (plat === 'darwin') {
+    const brand = runQuietStdout('sysctl', ['-n', 'machdep.cpu.brand_string']);
+    if (brand) cpuBrand = brand;
+    const phys = runQuietStdout('sysctl', ['-n', 'hw.physicalcpu']);
+    if (/^\d+$/.test(phys) && Number(phys) > 0) physicalCores = Number(phys);
+    const sp = runQuietStdout('system_profiler', ['SPDisplaysDataType'], 5000);
+    const gpus = [];
+    for (const line of sp.split(/\r?\n/)) {
+      const m = /^\s*Chipset Model:\s*(.+)$/.exec(line);
+      if (m && !gpus.includes(m[1].trim())) gpus.push(m[1].trim());
+    }
+    if (gpus.length) gpuSummary = gpus.join(', ');
+  }
+
+  cachedStaticHw = {
+    platform: plat,
+    physicalCores: Math.max(1, physicalCores),
+    logicalCores: Math.max(1, logicalCores),
+    cpuBrand,
+    ramGb,
+    gpuSummary,
+  };
+  return { ...cachedStaticHw };
+}
+
+function normalizeCpuArch(rawArch) {
+  const s = String(rawArch || '').trim().toLowerCase();
+  if (s === 'arm64' || s === 'aarch64' || s === 'arm64e') return 'arm64';
+  if (s === 'x86_64' || s === 'x64' || s === 'amd64') return 'x86_64';
+  return s || 'unknown';
+}
+
+function detectHostHardware() {
+  const base = probeStaticHardwareFields();
+  const envArch = String(process.env.GCUT_HOST_ARCH || '').trim();
+  const arch = normalizeCpuArch(envArch || os.arch());
+  const plat = base.platform;
+  const isMacLike = plat === 'darwin' || Boolean(envArch);
+  const isAppleSilicon = isMacLike && arch === 'arm64';
+  const isIntelMac = isMacLike && arch === 'x86_64';
+  const phys = base.physicalCores;
+
+  let stemDevice = 'cpu';
+  let stemModeLabel = 'CPU Mode';
+  let recommendedJobs = Math.max(1, Math.min(phys, 8));
+  let stemNote = `Stems run in bounded CPU mode (--jobs ${recommendedJobs} --segment 7).`;
+  if (isAppleSilicon) {
+    stemDevice = 'mps';
+    stemModeLabel = 'Apple Silicon (MPS / MLX)';
+    stemNote = 'Apple Silicon executes stems with MPS/MLX acceleration and VideoToolbox hardware encoding.';
+  } else if (isIntelMac) {
+    recommendedJobs = Math.max(1, Math.min(Math.max(1, phys - 1), 12));
+    stemModeLabel = 'Intel CPU (AVX2 Multi-Threaded)';
+    stemNote = `Intel Macs (including AMD Radeon GPUs) do not support PyTorch ROCm/CUDA on macOS; stem separation runs via multi-threaded AVX2 CPU (--jobs ${recommendedJobs} --segment 7).`;
+  }
+
+  const parts = [`${phys} cores`];
+  if (base.ramGb) parts.push(`${base.ramGb} GB`);
+  const osName = isMacLike ? 'macOS' : (plat === 'win32' ? 'Windows' : plat);
+  const badgeLabel = isAppleSilicon
+    ? `${osName} arm64 (Apple Silicon • ${parts.join(' • ')})`
+    : (isIntelMac
+      ? `${osName} x86_64 (Intel CPU • ${parts.join(' • ')} — CPU Stem Mode)`
+      : `${osName} ${arch} (${parts.join(' • ')})`);
+
+  return {
+    platform: plat,
+    arch,
+    isAppleSilicon,
+    isIntelMac,
+    cpuBrand: base.cpuBrand || (isAppleSilicon ? 'Apple Silicon' : arch),
+    physicalCores: phys,
+    logicalCores: base.logicalCores,
+    ramGb: base.ramGb,
+    gpuSummary: base.gpuSummary,
+    stemDevice,
+    stemModeLabel,
+    recommendedJobs,
+    recommendedSegment: 7,
+    stemNote,
+    badgeLabel,
+  };
+}
+
+function mapMachoCputype(cputype) {
+  if (cputype === 0x0100000C) return 'arm64';
+  if (cputype === 0x01000007) return 'x86_64';
+  if (cputype === 7) return 'i386';
+  return null;
+}
+
+function inspectMachoArches(filePath) {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    const head = Buffer.alloc(4096);
+    const bytesRead = fs.readSync(fd, head, 0, 4096, 0);
+    fs.closeSync(fd);
+    if (bytesRead < 4) return [];
+    const buf = head.subarray(0, bytesRead);
+    if (buf[0] === 0x23 && buf[1] === 0x21) return ['script'];
+    if (buf[0] === 0x4D && buf[1] === 0x5A) return ['pe'];
+    if (buf[0] === 0x7F && buf[1] === 0x45 && buf[2] === 0x4C && buf[3] === 0x46) return ['elf'];
+
+    const magicBe = buf.readUInt32BE(0);
+    const arches = [];
+    if ((magicBe === 0xFEEDFACF || magicBe === 0xFEEDFACE) && bytesRead >= 8) {
+      const mapped = mapMachoCputype(buf.readUInt32BE(4));
+      if (mapped) arches.push(mapped);
+    } else if ((magicBe === 0xCFFAEDFE || magicBe === 0xCEFAEDFE) && bytesRead >= 8) {
+      const mapped = mapMachoCputype(buf.readUInt32LE(4));
+      if (mapped) arches.push(mapped);
+    } else if ((magicBe === 0xCAFEBABE || magicBe === 0xCAFEBABF) && bytesRead >= 8) {
+      const nfat = buf.readUInt32BE(4);
+      if (nfat >= 1 && nfat <= 16) {
+        const entrySize = magicBe === 0xCAFEBABF ? 32 : 20;
+        for (let i = 0; i < nfat; i++) {
+          const off = 8 + i * entrySize;
+          if (off + 4 <= bytesRead) {
+            const mapped = mapMachoCputype(buf.readUInt32BE(off));
+            if (mapped && !arches.includes(mapped)) arches.push(mapped);
+          }
+        }
+      }
+    }
+    return arches;
+  } catch {
+    return [];
+  }
+}
+
+function resolveBundleExecutable(bundlePath) {
+  const macosDir = path.join(bundlePath, 'Contents', 'MacOS');
+  if (!fs.existsSync(macosDir)) return null;
+  try {
+    const entries = fs.readdirSync(macosDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      const p = path.join(macosDir, ent.name);
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+    }
+  } catch {
+    // Ignore
+  }
+  return null;
+}
+
+function inspectBinaryArch(filePath) {
+  const target = (fs.existsSync(filePath) && fs.statSync(filePath).isDirectory())
+    ? resolveBundleExecutable(filePath)
+    : filePath;
+  if (!target || !fs.existsSync(target) || !fs.statSync(target).isFile()) {
+    return { arch: 'unknown', arches: [], raw: '' };
+  }
+  let arches = inspectMachoArches(target);
+  let raw = '';
+  if (arches.length === 0 || process.platform === 'darwin') {
+    raw = runQuietStdout('file', ['-b', target], 5000);
+    const low = raw.toLowerCase();
+    if (arches.length === 0 && low) {
+      const parsed = [];
+      if (low.includes('arm64')) parsed.push('arm64');
+      if (low.includes('x86_64') || low.includes('x86-64')) parsed.push('x86_64');
+      if (parsed.length === 0 && (low.includes('text executable') || low.includes('script'))) parsed.push('script');
+      arches = parsed;
+    }
+  }
+  const arch = (arches.includes('arm64') && arches.includes('x86_64'))
+    ? 'universal'
+    : (arches[0] || 'unknown');
+  return { arch, arches, raw };
+}
+
+function validateArchForHost(archInfo, hostHw) {
+  const detected = archInfo?.arch || 'unknown';
+  const hostArch = hostHw?.arch || 'unknown';
+  if (hostArch === 'x86_64' && detected === 'arm64') {
+    return {
+      compatible: false,
+      rosettaWarning: false,
+      error: 'Architecture mismatch: this binary is Apple Silicon (arm64) only and cannot run on an Intel (x86_64) Mac. Please download the Intel (x86_64) build.',
+      warning: null,
+    };
+  }
+  if (hostArch === 'arm64' && detected === 'x86_64') {
+    return {
+      compatible: true,
+      rosettaWarning: true,
+      error: null,
+      warning: 'Intel (x86_64) binary detected on Apple Silicon: it will run via Rosetta 2. For best speed, download the native arm64 build.',
+    };
+  }
+  return { compatible: true, rosettaWarning: false, error: null, warning: null };
+}
+
 function findBinary(name) {
+  const { registryFile, binDir } = getLocalToolsPaths();
+  try {
+    if (fs.existsSync(registryFile)) {
+      const reg = JSON.parse(fs.readFileSync(registryFile, 'utf8'));
+      const entry = reg?.tools?.[name];
+      if (entry && entry.path && fs.existsSync(entry.path) && fs.statSync(entry.path).isFile()) {
+        return entry.path;
+      }
+    }
+  } catch {
+    // Fallback
+  }
+  const localNames = process.platform === 'win32' ? [`${name}.exe`, name] : [name];
+  for (const lname of localNames) {
+    const cand = path.join(binDir, lname);
+    if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+  }
+
   const candidates = [
     `/opt/homebrew/bin/${name}`,
     `/usr/local/bin/${name}`,
@@ -109,8 +391,8 @@ function findBinary(name) {
   return null;
 }
 
-const ffmpegPath = findBinary('ffmpeg');
-const ffprobePath = findBinary('ffprobe');
+let ffmpegPath = findBinary('ffmpeg');
+let ffprobePath = findBinary('ffprobe');
 
 function findRifeBinary() {
   const envPath = String(process.env.GCUT_RIFE_PATH || '').trim();
@@ -161,8 +443,564 @@ function findRifeModelDir(rifeBin = null) {
   return null;
 }
 
-const rifePath = findRifeBinary();
-const rifeModelDir = findRifeModelDir(rifePath);
+let rifePath = findRifeBinary();
+let rifeModelDir = findRifeModelDir(rifePath);
+
+function refreshToolBinaries(reprobeHw = false) {
+  const prevFfmpeg = ffmpegPath;
+  ffmpegPath = findBinary('ffmpeg');
+  ffprobePath = findBinary('ffprobe');
+  rifePath = findRifeBinary();
+  rifeModelDir = findRifeModelDir(rifePath);
+  if (reprobeHw && ffmpegPath && ffmpegPath !== prevFfmpeg) {
+    probeHardwareEncoders();
+  }
+}
+
+function createManualFallbackError(msg) {
+  const err = new Error(msg);
+  err.needsManualFallback = true;
+  return err;
+}
+
+function prepareMacExecutable(targetPath) {
+  if (process.platform === 'darwin') {
+    try {
+      execFileSync('xattr', ['-cr', targetPath], { stdio: 'pipe', timeout: 15000 });
+    } catch (err) {
+      const msg = String(err.stderr || err.message || '');
+      if (msg.toLowerCase().includes('operation not permitted') || msg.toLowerCase().includes('permission denied')) {
+        throw createManualFallbackError(`Gatekeeper xattr -cr requires manual Terminal execution: ${msg}`);
+      }
+    }
+  }
+  try {
+    if (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
+      const exe = resolveBundleExecutable(targetPath);
+      if (exe) fs.chmodSync(exe, fs.statSync(exe).mode | 0o755);
+    } else if (fs.existsSync(targetPath)) {
+      fs.chmodSync(targetPath, fs.statSync(targetPath).mode | 0o755);
+    }
+  } catch (err) {
+    if (err && (err.code === 'EACCES' || err.code === 'EPERM')) {
+      throw createManualFallbackError(`chmod permission error: ${err.message}`);
+    }
+  }
+}
+
+function verifyToolTarget(toolId, targetPath, hostHw = null) {
+  const hw = hostHw || detectHostHardware();
+  if (!targetPath || !fs.existsSync(targetPath)) {
+    return { verified: false, error: 'Registered path does not exist' };
+  }
+
+  if (toolId === 'vst3_dir' || toolId === 'au_dir') {
+    const wantedExt = toolId === 'vst3_dir' ? '.vst3' : '.component';
+    let bundles = [];
+    if (fs.statSync(targetPath).isDirectory() && targetPath.toLowerCase().endsWith(wantedExt)) {
+      bundles = [targetPath];
+    } else if (fs.statSync(targetPath).isDirectory()) {
+      bundles = fs.readdirSync(targetPath, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && e.name.toLowerCase().endsWith(wantedExt))
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((e) => path.join(targetPath, e.name));
+    }
+    if (bundles.length === 0) {
+      return { verified: false, error: `No ${wantedExt} plugin bundles found` };
+    }
+    let compatibleCount = 0;
+    let rosettaAny = false;
+    const bundleArches = [];
+    for (const bp of bundles.slice(0, 40)) {
+      const ai = inspectBinaryArch(bp);
+      const av = validateArchForHost(ai, hw);
+      bundleArches.push(ai.arch);
+      if (av.compatible) compatibleCount++;
+      if (av.rosettaWarning) rosettaAny = true;
+    }
+    if (compatibleCount === 0) {
+      return {
+        verified: false,
+        archMismatch: true,
+        arch: 'arm64',
+        error: `Architecture mismatch: found ${bundles.length} bundle(s), all Apple Silicon (arm64) only on an Intel (x86_64) host.`,
+      };
+    }
+    const uniq = [...new Set(bundleArches.filter((a) => a && a !== 'unknown'))];
+    const summaryArch = uniq.length === 1 ? uniq[0] : (uniq.length > 1 ? 'universal' : 'unknown');
+    return {
+      verified: true,
+      arch: summaryArch,
+      rosettaWarning: rosettaAny,
+      warning: rosettaAny ? 'One or more Intel (x86_64) plugins will run via Rosetta 2 on Apple Silicon.' : null,
+      version: `${bundles.length} ${wantedExt} bundle${bundles.length === 1 ? '' : 's'}`,
+      bundleCount: bundles.length,
+    };
+  }
+
+  const archInfo = inspectBinaryArch(targetPath);
+  const archVal = validateArchForHost(archInfo, hw);
+  if (!archVal.compatible) {
+    return { verified: false, archMismatch: true, arch: archInfo.arch, error: archVal.error };
+  }
+
+  if (fs.statSync(targetPath).isDirectory() && targetPath.toLowerCase().endsWith('.app')) {
+    const exe = resolveBundleExecutable(targetPath);
+    if (!exe) return { verified: false, error: 'macOS .app bundle is missing Contents/MacOS executable' };
+    return {
+      verified: true,
+      arch: archInfo.arch,
+      rosettaWarning: archVal.rosettaWarning,
+      warning: archVal.warning,
+      version: 'macOS App Bundle',
+      isAppBundle: true,
+    };
+  }
+
+  if (!fs.statSync(targetPath).isFile()) {
+    return { verified: false, error: 'Selected tool path is not a binary file' };
+  }
+
+  prepareMacExecutable(targetPath);
+  const flagSets = (toolId === 'ffmpeg' || toolId === 'ffprobe')
+    ? [['-version']]
+    : [['--help'], ['--version'], ['-h']];
+  const isPy = targetPath.toLowerCase().endsWith('.py');
+  const cmd = isPy ? (process.platform === 'win32' ? 'py' : 'python3') : targetPath;
+  const baseArgs = isPy ? (process.platform === 'win32' ? ['-3', targetPath] : [targetPath]) : [];
+
+  let lastErr = '';
+  for (const flags of flagSets) {
+    try {
+      const stdout = execFileSync(cmd, [...baseArgs, ...flags], { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] });
+      const firstLine = (stdout || '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) || 'Verified';
+      return {
+        verified: true,
+        arch: archInfo.arch,
+        rosettaWarning: archVal.rosettaWarning,
+        warning: archVal.warning,
+        version: firstLine.slice(0, 140),
+        isAppBundle: false,
+      };
+    } catch (err) {
+      if (err && (err.code === 'EACCES' || err.code === 'EPERM')) {
+        throw createManualFallbackError(`Permission denied executing ${targetPath}: ${err.message}`);
+      }
+      const combined = `${err.stdout || ''}\n${err.stderr || ''}`.trim();
+      const line = combined.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
+      if ((toolId === 'demucs' || toolId === 'matchering') && err.status === 2 && line) {
+        return {
+          verified: true,
+          arch: archInfo.arch,
+          rosettaWarning: archVal.rosettaWarning,
+          warning: archVal.warning,
+          version: line.slice(0, 140),
+          isAppBundle: false,
+        };
+      }
+      lastErr = line || err.message || 'Verification failed';
+    }
+  }
+  return { verified: false, arch: archInfo.arch, error: `Verification failed: ${lastErr}` };
+}
+
+function detectDefaultToolEntry(toolId, hostHw) {
+  const { root } = getLocalToolsPaths();
+  if (toolId === 'ffmpeg' || toolId === 'ffprobe') {
+    const p = findBinary(toolId);
+    if (!p) return null;
+    const ai = inspectBinaryArch(p);
+    const av = validateArchForHost(ai, hostHw);
+    return {
+      tool: toolId,
+      path: p,
+      source: path.resolve(p).startsWith(root + path.sep) ? 'local_tools' : 'system',
+      arch: ai.arch,
+      rosettaWarning: Boolean(av.rosettaWarning),
+      warning: av.warning,
+      version: 'Detected on host',
+      verified: Boolean(av.compatible),
+      registeredAt: null,
+    };
+  }
+  if (toolId === 'demucs' || toolId === 'matchering') {
+    const names = toolId === 'demucs' ? ['demucs-mlx', 'demucs'] : ['matchering', 'mg'];
+    for (const nm of names) {
+      const p = findBinary(nm);
+      if (p) {
+        const ai = inspectBinaryArch(p);
+        const av = validateArchForHost(ai, hostHw);
+        return {
+          tool: toolId,
+          path: p,
+          source: path.resolve(p).startsWith(root + path.sep) ? 'local_tools' : 'system',
+          arch: ai.arch,
+          rosettaWarning: Boolean(av.rosettaWarning),
+          warning: av.warning,
+          version: 'Detected on host',
+          verified: Boolean(av.compatible),
+          registeredAt: null,
+        };
+      }
+    }
+  }
+  if (toolId === 'vst3_dir' || toolId === 'au_dir') {
+    const stdDir = toolId === 'vst3_dir'
+      ? path.join(os.homedir(), 'Library', 'Audio', 'Plug-Ins', 'VST3')
+      : path.join(os.homedir(), 'Library', 'Audio', 'Plug-Ins', 'Components');
+    if (fs.existsSync(stdDir) && fs.statSync(stdDir).isDirectory()) {
+      const ver = verifyToolTarget(toolId, stdDir, hostHw);
+      if (ver.verified) {
+        return {
+          tool: toolId,
+          path: stdDir,
+          source: 'system',
+          arch: ver.arch || 'unknown',
+          rosettaWarning: Boolean(ver.rosettaWarning),
+          warning: ver.warning || null,
+          version: ver.version,
+          bundleCount: ver.bundleCount || 0,
+          verified: true,
+          registeredAt: null,
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function buildToolRegistrySnapshot(runLiveVerify = false) {
+  const hostHardware = detectHostHardware();
+  const reg = loadToolRegistry();
+  const regTools = reg.tools || {};
+  const tools = {};
+  for (const slot of TOOL_SLOTS) {
+    const entry = regTools[slot];
+    if (entry && entry.path) {
+      const copy = { ...entry };
+      if (!fs.existsSync(copy.path)) {
+        copy.verified = false;
+        copy.error = 'Registered path no longer exists on disk';
+      } else if (runLiveVerify) {
+        try {
+          Object.assign(copy, verifyToolTarget(slot, copy.path, hostHardware));
+        } catch (err) {
+          copy.verified = false;
+          copy.error = err.message;
+        }
+      }
+      tools[slot] = copy;
+    } else {
+      tools[slot] = detectDefaultToolEntry(slot, hostHardware) || {
+        tool: slot,
+        path: null,
+        source: null,
+        arch: null,
+        rosettaWarning: false,
+        warning: null,
+        version: null,
+        verified: false,
+        registeredAt: null,
+      };
+    }
+  }
+  return {
+    hostHardware,
+    localToolsDir: getLocalToolsPaths().root,
+    tools,
+  };
+}
+
+function extractArchiveToDir(srcArchive, extractDir) {
+  fs.mkdirSync(extractDir, { recursive: true });
+  const low = srcArchive.toLowerCase();
+  if (low.endsWith('.zip')) {
+    if (process.platform === 'darwin') {
+      try {
+        execFileSync('ditto', ['-xk', srcArchive, extractDir], { timeout: 120000 });
+        return;
+      } catch {
+        // Fallback
+      }
+    }
+    try {
+      execFileSync('unzip', ['-o', '-q', srcArchive, '-d', extractDir], { timeout: 120000 });
+      return;
+    } catch {
+      try {
+        const py = process.platform === 'win32' ? 'py' : 'python3';
+        const args = process.platform === 'win32' ? ['-3', '-m', 'zipfile', '-e', srcArchive, extractDir] : ['-m', 'zipfile', '-e', srcArchive, extractDir];
+        execFileSync(py, args, { timeout: 120000 });
+        return;
+      } catch (err) {
+        throw createManualFallbackError(`Failed extracting ZIP archive: ${err.message}`);
+      }
+    }
+  }
+  if (low.endsWith('.tar.gz') || low.endsWith('.tgz') || low.endsWith('.tar.xz') || low.endsWith('.tar.bz2') || low.endsWith('.tar')) {
+    execFileSync('tar', ['-xf', srcArchive, '-C', extractDir], { timeout: 120000 });
+    return;
+  }
+  if (low.endsWith('.7z')) {
+    for (const cmd of ['7zz', '7z', '7za']) {
+      const bin = findBinary(cmd);
+      if (bin) {
+        execFileSync(bin, ['x', '-y', `-o${extractDir}`, srcArchive], { timeout: 120000 });
+        return;
+      }
+    }
+    throw createManualFallbackError('No .7z extractor (7z/7zz) installed for automated extraction.');
+  }
+  if (low.endsWith('.dmg')) {
+    if (process.platform !== 'darwin') {
+      throw createManualFallbackError('DMG mounting requires macOS hdiutil.');
+    }
+    const mountDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gcut_dmg_'));
+    try {
+      execFileSync('hdiutil', ['attach', '-nobrowse', '-readonly', '-mountpoint', mountDir, srcArchive], { timeout: 60000 });
+      for (const ent of fs.readdirSync(mountDir, { withFileTypes: true })) {
+        if (ent.name.startsWith('.') || ent.name === 'Applications') continue;
+        execFileSync('ditto', [path.join(mountDir, ent.name), path.join(extractDir, ent.name)], { timeout: 120000 });
+      }
+    } finally {
+      try { execFileSync('hdiutil', ['detach', mountDir, '-force'], { timeout: 30000 }); } catch {}
+      try { fs.rmSync(mountDir, { recursive: true, force: true }); } catch {}
+    }
+    return;
+  }
+  throw new Error(`Unsupported archive format: ${path.basename(srcArchive)}`);
+}
+
+function scanTreeForTools(rootDir) {
+  const files = [];
+  const bundles = [];
+  function walk(cur, depth) {
+    if (depth > 5 || !fs.existsSync(cur)) return;
+    let entries = [];
+    try { entries = fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch { return; }
+    for (const ent of entries) {
+      if (ent.name.startsWith('.') || ent.name === '__MACOSX') continue;
+      const full = path.join(cur, ent.name);
+      const low = ent.name.toLowerCase();
+      if (ent.isDirectory()) {
+        if (low.endsWith('.app') || low.endsWith('.vst3') || low.endsWith('.component')) {
+          bundles.push(full);
+        } else if (!low.endsWith('.framework')) {
+          walk(full, depth + 1);
+        }
+      } else if (ent.isFile()) {
+        files.push(full);
+      }
+    }
+  }
+  walk(rootDir, 0);
+  return { files, bundles };
+}
+
+function pickToolArtifact(toolId, files, bundles) {
+  const matchName = (p, targets) => {
+    const base = path.basename(p).toLowerCase();
+    const stem = base.endsWith('.exe') ? base.slice(0, -4) : base;
+    return targets.includes(stem) || targets.includes(base);
+  };
+  if (toolId === 'ffmpeg') return files.find((f) => matchName(f, ['ffmpeg'])) || (files.length === 1 ? files[0] : null);
+  if (toolId === 'ffprobe') return files.find((f) => matchName(f, ['ffprobe'])) || (files.length === 1 ? files[0] : null);
+  if (toolId === 'demucs') {
+    return files.find((f) => matchName(f, ['demucs-mlx', 'demucs', 'demucs.py']))
+      || bundles.find((b) => b.toLowerCase().endsWith('.app') && /uvr|vocal|demucs/i.test(b))
+      || bundles.find((b) => b.toLowerCase().endsWith('.app'))
+      || (files.length === 1 ? files[0] : null);
+  }
+  if (toolId === 'matchering') {
+    return files.find((f) => matchName(f, ['matchering', 'mg', 'matchering.py'])) || (files.length === 1 ? files[0] : null);
+  }
+  if (toolId === 'vst3_dir') return bundles.filter((b) => b.toLowerCase().endsWith('.vst3'));
+  if (toolId === 'au_dir') return bundles.filter((b) => b.toLowerCase().endsWith('.component'));
+  return null;
+}
+
+function installToolArtifact(toolId, artifactPath, origFilename = '') {
+  const { binDir, appsDir, pluginsDir } = getLocalToolsPaths();
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(appsDir, { recursive: true });
+  fs.mkdirSync(pluginsDir, { recursive: true });
+
+  if (fs.statSync(artifactPath).isDirectory()) {
+    const leaf = path.basename(artifactPath);
+    let dest;
+    if (toolId === 'vst3_dir' || toolId === 'au_dir') {
+      const sub = path.join(pluginsDir, toolId === 'vst3_dir' ? 'vst3' : 'au');
+      fs.mkdirSync(sub, { recursive: true });
+      dest = path.join(sub, leaf);
+    } else {
+      dest = path.join(appsDir, leaf);
+    }
+    if (path.resolve(artifactPath) !== path.resolve(dest)) {
+      fs.rmSync(dest, { recursive: true, force: true });
+      fs.cpSync(artifactPath, dest, { recursive: true });
+    }
+    prepareMacExecutable(dest);
+    return dest;
+  }
+
+  const leafName = path.basename(artifactPath);
+  const low = leafName.toLowerCase();
+  let targetName;
+  if (toolId === 'ffmpeg' || toolId === 'ffprobe') {
+    const ext = (low.endsWith('.exe') || (process.platform === 'win32' && (origFilename || '').toLowerCase().includes('.exe'))) ? '.exe' : '';
+    targetName = toolId + ext;
+  } else {
+    targetName = sanitizeFilenameComponent(leafName).trim() || toolId;
+    if (targetName.startsWith('gcut_tool_')) {
+      targetName = sanitizeFilenameComponent(path.basename(origFilename || toolId)).trim() || toolId;
+    }
+  }
+  const dest = path.join(binDir, targetName);
+  if (path.resolve(artifactPath) !== path.resolve(dest)) {
+    fs.copyFileSync(artifactPath, dest);
+  }
+  prepareMacExecutable(dest);
+  return dest;
+}
+
+function registerAndVerifySingleTool(toolId, artifactPath, origFilename = '', sourceKind = 'local_tools', directDir = false) {
+  const hw = detectHostHardware();
+  const destPath = directDir ? path.resolve(artifactPath) : installToolArtifact(toolId, artifactPath, origFilename);
+  if (directDir) prepareMacExecutable(destPath);
+
+  const ver = verifyToolTarget(toolId, destPath, hw);
+  if (!ver.verified) {
+    if (!directDir) {
+      try { fs.rmSync(destPath, { recursive: true, force: true }); } catch {}
+    }
+    return { record: null, ver };
+  }
+
+  const reg = loadToolRegistry();
+  reg.tools = reg.tools || {};
+  const record = {
+    tool: toolId,
+    path: destPath,
+    source: sourceKind,
+    arch: ver.arch || 'unknown',
+    rosettaWarning: Boolean(ver.rosettaWarning),
+    warning: ver.warning || null,
+    version: ver.version || 'Verified',
+    isAppBundle: Boolean(ver.isAppBundle),
+    bundleCount: ver.bundleCount || null,
+    verified: true,
+    registeredAt: new Date().toISOString(),
+  };
+  reg.tools[toolId] = record;
+  saveToolRegistryAtomic(reg);
+  return { record, ver };
+}
+
+function processToolRegistrationSource(toolId, sourcePath, origFilename = '') {
+  if (!TOOL_SLOTS.includes(toolId)) throw new Error(`Unknown tool slot: ${toolId}`);
+  const hw = detectHostHardware();
+  const cleanName = origFilename || path.basename(sourcePath);
+  const low = cleanName.toLowerCase();
+  const isArchive = ['.zip', '.tar.gz', '.tgz', '.tar.xz', '.tar.bz2', '.tar', '.7z', '.dmg'].some((ext) => low.endsWith(ext));
+  let tmpExtract = null;
+
+  try {
+    if (fs.statSync(sourcePath).isDirectory()) {
+      if (toolId === 'vst3_dir' || toolId === 'au_dir') {
+        const wantedExt = toolId === 'vst3_dir' ? '.vst3' : '.component';
+        if (sourcePath.toLowerCase().endsWith(wantedExt)) {
+          const { record, ver } = registerAndVerifySingleTool(toolId, sourcePath, cleanName);
+          if (!record) return { ok: false, status: 400, error: ver.error, archMismatch: Boolean(ver.archMismatch), detectedArch: ver.arch, hostHardware: hw };
+          const parentDir = path.dirname(record.path);
+          const dirVer = verifyToolTarget(toolId, parentDir, hw);
+          record.path = parentDir;
+          record.bundleCount = dirVer.bundleCount || 1;
+          record.version = dirVer.version || record.version;
+          const reg = loadToolRegistry();
+          reg.tools[toolId] = record;
+          saveToolRegistryAtomic(reg);
+        } else {
+          const { record, ver } = registerAndVerifySingleTool(toolId, sourcePath, cleanName, 'linked_dir', true);
+          if (!record) return { ok: false, status: 400, error: ver.error, archMismatch: Boolean(ver.archMismatch), detectedArch: ver.arch, hostHardware: hw };
+        }
+        refreshToolBinaries(false);
+        return { ok: true, entry: loadToolRegistry().tools[toolId], hostHardware: hw, registry: buildToolRegistrySnapshot(false) };
+      }
+      if (sourcePath.toLowerCase().endsWith('.app')) {
+        const { record, ver } = registerAndVerifySingleTool(toolId, sourcePath, cleanName);
+        if (!record) return { ok: false, status: 400, error: ver.error, archMismatch: Boolean(ver.archMismatch), detectedArch: ver.arch, hostHardware: hw };
+        refreshToolBinaries(false);
+        return { ok: true, entry: record, hostHardware: hw, registry: buildToolRegistrySnapshot(false) };
+      }
+      const { files, bundles } = scanTreeForTools(sourcePath);
+      const artifact = pickToolArtifact(toolId, files, bundles);
+      if (!artifact) return { ok: false, status: 400, error: `No matching ${toolId} executable found inside folder.` };
+      const { record, ver } = registerAndVerifySingleTool(toolId, artifact, path.basename(artifact));
+      if (!record) return { ok: false, status: 400, error: ver.error, archMismatch: Boolean(ver.archMismatch), detectedArch: ver.arch, hostHardware: hw };
+      refreshToolBinaries(toolId === 'ffmpeg');
+      return { ok: true, entry: record, hostHardware: hw, registry: buildToolRegistrySnapshot(false) };
+    }
+
+    let companionRegistered = null;
+    let recOut = null;
+    if (isArchive) {
+      tmpExtract = fs.mkdtempSync(path.join(os.tmpdir(), 'gcut_tool_ext_'));
+      extractArchiveToDir(sourcePath, tmpExtract);
+      const { files, bundles } = scanTreeForTools(tmpExtract);
+      const artifact = pickToolArtifact(toolId, files, bundles);
+      if (toolId === 'vst3_dir' || toolId === 'au_dir') {
+        if (!artifact || artifact.length === 0) return { ok: false, status: 400, error: 'No plugin bundles found in archive.' };
+        let lastRec = null;
+        for (const bp of artifact) {
+          const { record, ver } = registerAndVerifySingleTool(toolId, bp, path.basename(bp));
+          if (!record && ver.archMismatch) return { ok: false, status: 400, error: ver.error, archMismatch: true, detectedArch: ver.arch, hostHardware: hw };
+          if (record) lastRec = record;
+        }
+        if (!lastRec) return { ok: false, status: 400, error: 'Failed to register plugin bundle(s) from archive.' };
+        const pRoot = path.dirname(lastRec.path);
+        const dirVer = verifyToolTarget(toolId, pRoot, hw);
+        lastRec.path = pRoot;
+        lastRec.bundleCount = dirVer.bundleCount || 1;
+        lastRec.version = dirVer.version;
+        const reg = loadToolRegistry();
+        reg.tools[toolId] = lastRec;
+        saveToolRegistryAtomic(reg);
+        return { ok: true, entry: lastRec, hostHardware: hw, registry: buildToolRegistrySnapshot(false) };
+      }
+      if (!artifact) return { ok: false, status: 400, error: `Could not locate ${toolId} binary inside archive ${cleanName}` };
+      const { record, ver } = registerAndVerifySingleTool(toolId, artifact, path.basename(artifact));
+      if (!record) return { ok: false, status: 400, error: ver.error, archMismatch: Boolean(ver.archMismatch), detectedArch: ver.arch, hostHardware: hw };
+      recOut = record;
+
+      if (toolId === 'ffmpeg' || toolId === 'ffprobe') {
+        const otherId = toolId === 'ffmpeg' ? 'ffprobe' : 'ffmpeg';
+        const otherArt = pickToolArtifact(otherId, files, bundles);
+        if (otherArt) {
+          const { record: otherRec } = registerAndVerifySingleTool(otherId, otherArt, path.basename(otherArt));
+          if (otherRec) companionRegistered = otherId;
+        }
+      }
+    } else {
+      if (toolId === 'vst3_dir' || toolId === 'au_dir') {
+        return { ok: false, status: 400, error: `Select a .vst3 / .component bundle, plugin folder, or archive for ${toolId}.` };
+      }
+      const { record, ver } = registerAndVerifySingleTool(toolId, sourcePath, cleanName);
+      if (!record) return { ok: false, status: 400, error: ver.error, archMismatch: Boolean(ver.archMismatch), detectedArch: ver.arch, hostHardware: hw };
+      recOut = record;
+    }
+    refreshToolBinaries(toolId === 'ffmpeg' || companionRegistered === 'ffmpeg');
+    return { ok: true, entry: recOut, companionRegistered, hostHardware: hw, registry: buildToolRegistrySnapshot(false) };
+  } catch (err) {
+    if (err && err.needsManualFallback) {
+      return { ok: false, status: 422, needsManualFallback: true, filename: cleanName, tool: toolId, error: err.message, hostHardware: hw };
+    }
+    throw err;
+  } finally {
+    if (tmpExtract) {
+      try { fs.rmSync(tmpExtract, { recursive: true, force: true }); } catch {}
+    }
+  }
+}
 
 const hwSupport = {
   h264_videotoolbox: false,
@@ -956,7 +1794,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.4.1',
+    version: '1.5.0',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -964,7 +1802,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.4.1').replace(/^v/i, '').trim() || '1.4.1';
+        const version = String(data.version || '1.5.0').replace(/^v/i, '').trim() || '1.5.0';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -1101,10 +1939,161 @@ app.get('/api/system/status', (_req, res) => {
     rifeModelDir,
     rifeModelName: rifeModelDir ? path.basename(rifeModelDir) : null,
     hwSupport,
+    hostHardware: detectHostHardware(),
+    localToolsDir: getLocalToolsPaths().root,
+    toolRegistrySummary: Object.fromEntries(
+      Object.entries(buildToolRegistrySnapshot(false).tools).map(([k, v]) => [
+        k,
+        { verified: Boolean(v.verified), path: v.path, arch: v.arch, rosettaWarning: Boolean(v.rosettaWarning) },
+      ])
+    ),
     downloadsDir: fs.existsSync(DOWNLOADS_DIR) ? DOWNLOADS_DIR : os.homedir(),
     projectsRoot: PROJECTS_ROOT,
     installHint: 'brew install ffmpeg',
   });
+});
+
+app.get('/api/tools/registry', (_req, res) => {
+  res.json(buildToolRegistrySnapshot(false));
+});
+
+const toolUploadStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    fs.mkdirSync(TOOL_TMP_UPLOAD_DIR, { recursive: true });
+    cb(null, TOOL_TMP_UPLOAD_DIR);
+  },
+  filename: (_req, file, cb) => {
+    const safe = sanitizeFilenameComponent(path.basename(file.originalname || 'tool')).trim() || 'tool';
+    cb(null, `gcut_tool_${crypto.randomBytes(4).toString('hex')}_${safe}`);
+  },
+});
+const toolUploadMiddleware = multer({ storage: toolUploadStorage });
+
+app.post('/api/tools/registry/upload', toolUploadMiddleware.any(), (req, res) => {
+  const uploaded = req.files || [];
+  const cleanup = () => {
+    for (const f of uploaded) {
+      try { if (f.path && fs.existsSync(f.path)) fs.unlinkSync(f.path); } catch {}
+    }
+  };
+  try {
+    const toolId = String(req.query.tool || '').trim();
+    if (!TOOL_SLOTS.includes(toolId)) {
+      cleanup();
+      return res.status(400).json({ error: `Invalid tool slot: ${toolId}` });
+    }
+    if (uploaded.length === 0) {
+      return res.status(400).json({ error: 'No tool file or archive uploaded' });
+    }
+    const f0 = uploaded[0];
+    const result = processToolRegistrationSource(toolId, f0.path, f0.originalname || '');
+    return res.status(result.ok ? 200 : (result.status || 400)).json(result);
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  } finally {
+    cleanup();
+  }
+});
+
+app.post('/api/tools/registry/register-path', (req, res) => {
+  try {
+    const toolId = String(req.body?.tool || '').trim();
+    const rawPath = String(req.body?.path || '').trim();
+    if (!TOOL_SLOTS.includes(toolId)) return res.status(400).json({ error: `Invalid tool slot: ${toolId}` });
+    if (!rawPath) return res.status(400).json({ error: 'File or bundle path is required' });
+    const resolved = path.resolve(rawPath.startsWith('~/') ? path.join(os.homedir(), rawPath.slice(2)) : rawPath);
+    if (!fs.existsSync(resolved)) return res.status(404).json({ error: `Path does not exist: ${resolved}` });
+    const result = processToolRegistrationSource(toolId, resolved, path.basename(resolved));
+    return res.status(result.ok ? 200 : (result.status || 400)).json(result);
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/tools/registry/verify', (req, res) => {
+  try {
+    const toolId = String(req.body?.tool || '').trim();
+    const hw = detectHostHardware();
+    const { root, binDir, appsDir, pluginsDir } = getLocalToolsPaths();
+    const targets = TOOL_SLOTS.includes(toolId) ? [toolId] : [...TOOL_SLOTS];
+    const reg = loadToolRegistry();
+    reg.tools = reg.tools || {};
+
+    for (const slot of targets) {
+      const cur = reg.tools[slot];
+      let candPath = (cur && cur.path) ? String(cur.path) : null;
+      if (!candPath || !fs.existsSync(candPath)) {
+        if (slot === 'ffmpeg' || slot === 'ffprobe') {
+          candPath = findBinary(slot);
+        } else if (slot === 'demucs' || slot === 'matchering') {
+          for (const dir of [binDir, appsDir]) {
+            if (fs.existsSync(dir)) {
+              const { files, bundles } = scanTreeForTools(dir);
+              const picked = pickToolArtifact(slot, files, bundles);
+              if (picked) { candPath = picked; break; }
+            }
+          }
+          if (!candPath) candPath = detectDefaultToolEntry(slot, hw)?.path || null;
+        } else {
+          const sub = path.join(pluginsDir, slot === 'vst3_dir' ? 'vst3' : 'au');
+          candPath = fs.existsSync(sub) ? sub : (detectDefaultToolEntry(slot, hw)?.path || null);
+        }
+      }
+      if (candPath && fs.existsSync(candPath)) {
+        try {
+          const ver = verifyToolTarget(slot, candPath, hw);
+          reg.tools[slot] = {
+            tool: slot,
+            path: candPath,
+            source: path.resolve(candPath).startsWith(root + path.sep) ? 'local_tools' : 'system',
+            arch: ver.arch || 'unknown',
+            rosettaWarning: Boolean(ver.rosettaWarning),
+            warning: ver.warning || null,
+            version: ver.version || null,
+            isAppBundle: Boolean(ver.isAppBundle),
+            bundleCount: ver.bundleCount || null,
+            verified: Boolean(ver.verified),
+            error: ver.error || null,
+            registeredAt: cur?.registeredAt || new Date().toISOString(),
+          };
+        } catch (err) {
+          reg.tools[slot] = { tool: slot, path: candPath, verified: false, needsManualFallback: true, error: err.message };
+        }
+      } else if (cur) {
+        delete reg.tools[slot];
+      }
+    }
+
+    saveToolRegistryAtomic(reg);
+    refreshToolBinaries(true);
+    res.json({ ok: true, registry: buildToolRegistrySnapshot(false) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/tools/registry/:toolId', (req, res) => {
+  const toolId = String(req.params.toolId || '').trim();
+  if (!TOOL_SLOTS.includes(toolId)) return res.status(400).json({ error: `Invalid tool slot: ${toolId}` });
+  try {
+    const deleteFile = String(req.query.deleteFile || '') === '1';
+    const { root } = getLocalToolsPaths();
+    const reg = loadToolRegistry();
+    reg.tools = reg.tools || {};
+    const removed = reg.tools[toolId];
+    delete reg.tools[toolId];
+    saveToolRegistryAtomic(reg);
+    if (deleteFile && removed?.path) {
+      const p = path.resolve(String(removed.path));
+      if (p.startsWith(root + path.sep) && fs.existsSync(p)) {
+        fs.rmSync(p, { recursive: true, force: true });
+      }
+    }
+    refreshToolBinaries(true);
+    res.json({ ok: true, removed: toolId, registry: buildToolRegistrySnapshot(false) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.get('/api/system/version', (_req, res) => {
@@ -1251,7 +2240,8 @@ app.get('/api/fs/browse', (req, res) => {
     const requested = typeof req.query.dir === 'string' && req.query.dir.trim()
       ? req.query.dir.trim()
       : (fs.existsSync(DOWNLOADS_DIR) ? DOWNLOADS_DIR : os.homedir());
-    const browseFilter = req.query.filter === 'png' ? 'png' : 'media';
+    const rawFilter = String(req.query.filter || '');
+    const browseFilter = rawFilter === 'png' ? 'png' : (rawFilter === 'tools' ? 'tools' : 'media');
 
     const resolvedDir = path.resolve(requested);
     if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
@@ -1271,8 +2261,24 @@ app.get('/api/fs/browse', (req, res) => {
         const stat = fs.statSync(fullPath);
         const changeMs = Math.max(Number(stat.mtimeMs) || 0, Number(stat.ctimeMs) || 0);
         const ext = path.extname(entry.name).toLowerCase();
-        const matchesFilter = browseFilter === 'png' ? ext === '.png' : hasAllowedExtension(entry.name);
-        if (stat.isDirectory()) {
+        const isBundle = browseFilter === 'tools' && stat.isDirectory() && (ext === '.app' || ext === '.vst3' || ext === '.component');
+        const matchesFilter = browseFilter === 'png'
+          ? ext === '.png'
+          : (browseFilter === 'tools'
+            ? (TOOL_ARCHIVE_EXTS.has(ext) || ['.py', '.sh', '.exe', ''].includes(ext) || Boolean(stat.mode & 0o111))
+            : hasAllowedExtension(entry.name));
+        if (isBundle) {
+          files.push({
+            name: entry.name,
+            path: fullPath,
+            isDirectory: false,
+            isBundle: true,
+            ext,
+            size: stat.size,
+            changeMs,
+            mtime: stat.mtime.toISOString(),
+          });
+        } else if (stat.isDirectory()) {
           directories.push({
             name: entry.name,
             path: fullPath,
@@ -1304,13 +2310,21 @@ app.get('/api/fs/browse', (req, res) => {
 
     const parentDir = path.dirname(resolvedDir);
     const home = os.homedir();
-    const shortcuts = [
+    const shortcutList = [
       { label: 'Downloads', path: path.join(home, 'Downloads') },
       { label: 'Desktop', path: path.join(home, 'Desktop') },
       { label: 'Documents', path: path.join(home, 'Documents') },
       { label: 'Movies', path: path.join(home, 'Movies') },
       { label: 'Home', path: home },
-    ].filter((s) => fs.existsSync(s.path));
+    ];
+    if (browseFilter === 'tools') {
+      shortcutList.push(
+        { label: 'Applications', path: '/Applications' },
+        { label: 'Audio Plug-Ins', path: path.join(home, 'Library', 'Audio', 'Plug-Ins') },
+        { label: 'Local Tools', path: getLocalToolsPaths().root }
+      );
+    }
+    const shortcuts = shortcutList.filter((s) => fs.existsSync(s.path));
 
     res.json({
       currentDir: resolvedDir,
@@ -3330,40 +4344,14 @@ app.delete('/api/projects/:id/media/:filename', (req, res) => {
 // API: HTTP 206 Byte-Range Media Streaming & Cache Assets
 // ---------------------------------------------------------------------------
 
-app.get('/api/projects/:id/stream/:sourceId', (req, res) => {
-  const pathsObj = getProjectPaths(req.params.id);
-  if (!pathsObj) return res.status(400).send('Invalid project id');
-
+function sendRangeMediaFile(req, res, filePath, contentTypeOverride = null) {
   try {
-    const project = readProjectJson(pathsObj);
-    if (!project) return res.status(404).send('Project not found');
-    const source = (project.sources || []).find((s) => s.id === req.params.sourceId);
-    if (!source || !source.path || !fs.existsSync(source.path)) {
-      return res.status(404).send('Media source missing on disk');
+    if (!filePath || !fs.existsSync(filePath)) {
+      return res.status(404).send('Media file missing on disk');
     }
-
-    let filePath = source.path;
-    if (String(req.query.variant || '') === '48') {
-      const reqEng = String(req.query.engine || '').trim().toLowerCase();
-      const candidates = [];
-      if (ALLOWED_INTERP_ENGINES.has(reqEng)) {
-        candidates.push(getSource48CachePath(pathsObj, source.id, reqEng));
-      }
-      if (source.interpolated48 && source.interpolated48.cacheFile) {
-        candidates.push(path.join(pathsObj.cacheDir, path.basename(String(source.interpolated48.cacheFile))));
-      }
-      candidates.push(getSource48CachePath(pathsObj, source.id, project.interpolationEngine));
-      for (const cand of candidates) {
-        if (cand && fs.existsSync(cand) && fs.statSync(cand).size > 0) {
-          filePath = cand;
-          break;
-        }
-      }
-    }
-
     const stat = fs.statSync(filePath);
     const totalSize = stat.size;
-    const contentType = getMimeTypeForExt(path.extname(filePath));
+    const contentType = contentTypeOverride || getMimeTypeForExt(path.extname(filePath));
     const range = req.headers.range;
 
     res.setHeader('Accept-Ranges', 'bytes');
@@ -3399,6 +4387,43 @@ app.get('/api/projects/:id/stream/:sourceId', (req, res) => {
       res.setHeader('Content-Length', totalSize);
       fs.createReadStream(filePath).pipe(res);
     }
+  } catch (err) {
+    if (!res.headersSent) res.status(500).send(err.message);
+  }
+}
+
+app.get('/api/projects/:id/stream/:sourceId', (req, res) => {
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj) return res.status(400).send('Invalid project id');
+
+  try {
+    const project = readProjectJson(pathsObj);
+    if (!project) return res.status(404).send('Project not found');
+    const source = (project.sources || []).find((s) => s.id === req.params.sourceId);
+    if (!source || !source.path || !fs.existsSync(source.path)) {
+      return res.status(404).send('Media source missing on disk');
+    }
+
+    let filePath = source.path;
+    if (String(req.query.variant || '') === '48') {
+      const reqEng = String(req.query.engine || '').trim().toLowerCase();
+      const candidates = [];
+      if (ALLOWED_INTERP_ENGINES.has(reqEng)) {
+        candidates.push(getSource48CachePath(pathsObj, source.id, reqEng));
+      }
+      if (source.interpolated48 && source.interpolated48.cacheFile) {
+        candidates.push(path.join(pathsObj.cacheDir, path.basename(String(source.interpolated48.cacheFile))));
+      }
+      candidates.push(getSource48CachePath(pathsObj, source.id, project.interpolationEngine));
+      for (const cand of candidates) {
+        if (cand && fs.existsSync(cand) && fs.statSync(cand).size > 0) {
+          filePath = cand;
+          break;
+        }
+      }
+    }
+
+    return sendRangeMediaFile(req, res, filePath);
   } catch (err) {
     res.status(500).send(err.message);
   }
@@ -4355,6 +5380,872 @@ app.get('/api/projects/:id/exports/:jobId', (req, res) => {
     return res.status(404).json({ error: 'Export job not found' });
   }
   res.json({ job });
+});
+
+// ---------------------------------------------------------------------------
+// Integrated Hardware-Aware Song Mastering Pipeline (5 Stages)
+// ---------------------------------------------------------------------------
+
+const MASTER_PRESETS = {
+  streaming: {
+    label: 'Streaming Modern (-14 LUFS)',
+    targetLufs: -14.0,
+    truePeak: -1.0,
+    targetLra: 11.0,
+    hpHz: 30.0,
+    lowMidCutDb: -1.5,
+    presenceDb: 1.5,
+    airDb: 1.5,
+    stereoWidthPct: 112.0,
+    monoBassEnabled: true,
+    compThresholdDb: -16.0,
+    compRatio: 2.0,
+    compAttackMs: 35.0,
+    compReleaseMs: 180.0,
+    warmthPct: 18.0,
+  },
+  broadcast: {
+    label: 'Broadcast / Cinema (-16 LUFS)',
+    targetLufs: -16.0,
+    truePeak: -1.0,
+    targetLra: 11.0,
+    hpHz: 35.0,
+    lowMidCutDb: -2.0,
+    presenceDb: 1.0,
+    airDb: 0.8,
+    stereoWidthPct: 105.0,
+    monoBassEnabled: true,
+    compThresholdDb: -18.0,
+    compRatio: 1.8,
+    compAttackMs: 40.0,
+    compReleaseMs: 220.0,
+    warmthPct: 10.0,
+  },
+  acoustic: {
+    label: 'Dynamic Acoustic (-18 LUFS)',
+    targetLufs: -18.0,
+    truePeak: -1.0,
+    targetLra: 13.0,
+    hpHz: 28.0,
+    lowMidCutDb: -0.8,
+    presenceDb: 0.6,
+    airDb: 1.0,
+    stereoWidthPct: 108.0,
+    monoBassEnabled: true,
+    compThresholdDb: -20.0,
+    compRatio: 1.5,
+    compAttackMs: 50.0,
+    compReleaseMs: 260.0,
+    warmthPct: 8.0,
+  },
+  custom: { label: 'Custom' },
+};
+
+function fmtMasterNum(val, decimals = 2) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return '0';
+  let text = num.toFixed(decimals);
+  if (text.includes('.')) text = text.replace(/0+$/, '').replace(/\.$/, '');
+  return text === '-0' ? '0' : text;
+}
+
+function clampMasterNum(val, lo, hi, fallback) {
+  if (val === undefined || val === null || typeof val === 'boolean') return fallback;
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(lo, Math.min(hi, num));
+}
+
+function normalizeMasterSettings(raw, presetName = null) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  let preset = String(presetName || src.preset || 'streaming').trim().toLowerCase();
+  if (!MASTER_PRESETS[preset]) preset = 'streaming';
+  const base = { ...MASTER_PRESETS[preset === 'custom' ? 'streaming' : preset], preset };
+  const pick = (k, lo, hi) => Number(clampMasterNum(src[k], lo, hi, base[k]).toFixed(2));
+  const monoRaw = src.monoBassEnabled !== undefined ? src.monoBassEnabled : base.monoBassEnabled;
+  const monoEnabled = typeof monoRaw === 'string'
+    ? ['1', 'true', 'yes', 'on'].includes(monoRaw.trim().toLowerCase())
+    : Boolean(monoRaw);
+  return {
+    preset,
+    targetLufs: pick('targetLufs', -24, -8),
+    truePeak: pick('truePeak', -3, -0.2),
+    targetLra: pick('targetLra', 5, 18),
+    hpHz: pick('hpHz', 0, 120),
+    lowMidCutDb: pick('lowMidCutDb', -6, 3),
+    presenceDb: pick('presenceDb', -4, 6),
+    airDb: pick('airDb', -4, 6),
+    stereoWidthPct: pick('stereoWidthPct', 50, 160),
+    monoBassEnabled: monoEnabled,
+    compThresholdDb: pick('compThresholdDb', -36, -4),
+    compRatio: pick('compRatio', 1, 6),
+    compAttackMs: pick('compAttackMs', 5, 120),
+    compReleaseMs: pick('compReleaseMs', 40, 600),
+    warmthPct: pick('warmthPct', 0, 100),
+  };
+}
+
+function normalizeStemGains(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const out = {};
+  for (const k of ['vocals', 'drums', 'bass', 'other']) {
+    out[k] = Number(clampMasterNum(src[k], -24, 12, 0).toFixed(2));
+  }
+  return out;
+}
+
+function parseLoudnormJson(stderrText) {
+  const matches = String(stderrText || '').match(/\{[^{}]*"(?:input_i|output_i)"[^{}]*\}/g);
+  if (!matches || matches.length === 0) return null;
+  try {
+    const parsed = JSON.parse(matches[matches.length - 1]);
+    const numOrNull = (key) => {
+      const val = parsed[key];
+      if (val === undefined || val === null || typeof val === 'boolean') return null;
+      const f = Number(val);
+      return Number.isFinite(f) ? Number(f.toFixed(3)) : null;
+    };
+    return {
+      input_i: numOrNull('input_i'),
+      input_tp: numOrNull('input_tp'),
+      input_lra: numOrNull('input_lra'),
+      input_thresh: numOrNull('input_thresh'),
+      output_i: numOrNull('output_i'),
+      output_tp: numOrNull('output_tp'),
+      output_lra: numOrNull('output_lra'),
+      output_thresh: numOrNull('output_thresh'),
+      target_offset: numOrNull('target_offset'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function buildMasterDspFilterComplex(settings) {
+  const s = normalizeMasterSettings(settings);
+  const eqParts = [];
+  if (s.hpHz > 0.5) eqParts.push(`highpass=f=${fmtMasterNum(s.hpHz, 1)}`);
+  if (Math.abs(s.lowMidCutDb) >= 0.05) eqParts.push(`equalizer=f=250:width_type=q:w=1.2:g=${fmtMasterNum(s.lowMidCutDb, 2)}`);
+  if (Math.abs(s.presenceDb) >= 0.05) eqParts.push(`equalizer=f=3000:width_type=q:w=1.0:g=${fmtMasterNum(s.presenceDb, 2)}`);
+  if (Math.abs(s.airDb) >= 0.05) eqParts.push(`treble=f=10000:g=${fmtMasterNum(s.airDb, 2)}`);
+
+  const widthRatio = Math.max(0.015625, Math.min(4.0, s.stereoWidthPct / 100.0));
+  let headGraph;
+  if (s.monoBassEnabled) {
+    const pre = eqParts.length ? eqParts.join(',') : 'anull';
+    headGraph =
+      `[0:a]${pre},asplit=2[mlow][mhigh];` +
+      `[mlow]lowpass=f=120,stereotools=slev=0.015625[mlowm];` +
+      `[mhigh]highpass=f=120,stereotools=slev=${fmtMasterNum(widthRatio, 4)}[mhighw];` +
+      `[mlowm][mhighw]amix=inputs=2:normalize=0:dropout_transition=0`;
+  } else {
+    const chain = [...eqParts];
+    if (Math.abs(s.stereoWidthPct - 100) >= 0.5) {
+      chain.push(`stereotools=slev=${fmtMasterNum(widthRatio, 4)}`);
+    }
+    headGraph = `[0:a]${chain.length ? chain.join(',') : 'anull'}`;
+  }
+
+  const postParts = [];
+  if (s.compRatio > 1.05) {
+    const threshLin = Math.max(0.001, Math.min(1.0, Math.pow(10, s.compThresholdDb / 20)));
+    postParts.push(
+      `acompressor=threshold=${threshLin.toFixed(6)}:ratio=${fmtMasterNum(s.compRatio, 2)}:attack=${fmtMasterNum(s.compAttackMs, 1)}:release=${fmtMasterNum(s.compReleaseMs, 1)}:knee=2.5:makeup=1`
+    );
+  }
+  if (s.warmthPct > 0.5) {
+    const softThresh = Math.max(0.55, Math.min(1.0, 1.0 - (s.warmthPct / 100.0) * 0.40));
+    postParts.push(`asoftclip=type=tanh:threshold=${softThresh.toFixed(4)}:output=1:oversample=2`);
+  }
+  const limitLin = Math.max(0.0625, Math.min(1.0, Math.pow(10, s.truePeak / 20)));
+  postParts.push(`alimiter=limit=${limitLin.toFixed(6)}:attack=5:release=50:level=0`);
+
+  return `${headGraph},${postParts.join(',')}[outa]`;
+}
+
+async function runFfmpegMasterCmd(args) {
+  if (!ffmpegPath) throw new Error('FFmpeg binary is not available');
+  const res = await spawnAsync(ffmpegPath, args);
+  if (res.code !== 0) {
+    const tail = String(res.stderr || '').trim().split(/\r?\n/).slice(-10).join('\n');
+    throw new Error(`FFmpeg mastering command failed (code ${res.code}): ${tail || 'unknown error'}`);
+  }
+  return res.stderr || '';
+}
+
+async function encodeMasteredAudioFile(stage4Wav, outPath, targetFmt) {
+  const fmt = ALLOWED_MASTER_FORMATS.has(String(targetFmt || '').toLowerCase()) ? String(targetFmt).toLowerCase() : 'm4a';
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  const parsed = path.parse(outPath);
+  const tmpPath = path.join(parsed.dir, `${parsed.name}.tmp_${crypto.randomBytes(4).toString('hex')}.${fmt}`);
+  const codecArgs = fmt === 'mp3'
+    ? ['-c:a', 'libmp3lame', '-b:a', '320k', '-ar', '48000', '-ac', '2']
+    : fmt === 'wav'
+      ? ['-c:a', 'pcm_s24le', '-ar', '48000', '-ac', '2']
+      : ['-c:a', 'aac', '-b:a', '256k', '-ar', '48000', '-ac', '2', '-movflags', '+faststart'];
+  try {
+    await runFfmpegMasterCmd(['-hide_banner', '-loglevel', 'error', '-y', '-i', stage4Wav, '-vn', ...codecArgs, tmpPath]);
+    fs.renameSync(tmpPath, outPath);
+    return outPath;
+  } catch (err) {
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+}
+
+function findDemucsStemsInDir(rootDir) {
+  const found = {};
+  const wanted = { 'vocals.wav': 'vocals', 'drums.wav': 'drums', 'bass.wav': 'bass', 'other.wav': 'other' };
+  const walk = (dir) => {
+    if (!fs.existsSync(dir)) return;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.isFile()) {
+        const k = wanted[ent.name.toLowerCase()];
+        if (k && !found[k]) found[k] = full;
+      }
+    }
+  };
+  walk(rootDir);
+  return found;
+}
+
+async function measureLoudnorm(wavPath, targetLufs, truePeak, targetLra) {
+  const af = `loudnorm=I=${fmtMasterNum(targetLufs, 2)}:TP=${fmtMasterNum(truePeak, 2)}:LRA=${fmtMasterNum(targetLra, 2)}:print_format=json`;
+  const stderrText = await runFfmpegMasterCmd(['-hide_banner', '-nostats', '-i', wavPath, '-vn', '-af', af, '-f', 'null', '-']);
+  return parseLoudnormJson(stderrText);
+}
+
+async function runMasterPipelineWorker(jobId, plan) {
+  const job = masterJobs.get(jobId);
+  if (!job) return;
+  const { pathsObj, jobDir, settings, stemGains, hardware: hw } = plan;
+  fs.mkdirSync(jobDir, { recursive: true });
+  fs.mkdirSync(pathsObj.cacheDir, { recursive: true });
+
+  const stage1Wav = path.join(jobDir, 'stage1_f32.wav');
+  const stage2Wav = path.join(jobDir, 'stage2_stems_f32.wav');
+  const stage2MatchWav = path.join(jobDir, 'stage2_match_f32.wav');
+  const stage3Wav = path.join(jobDir, 'stage3_dsp_f32.wav');
+  const stage4Wav = path.join(jobDir, 'stage4_mastered_f32.wav');
+  const origPreviewWav = path.join(jobDir, 'original_preview.wav');
+  const mastPreviewWav = path.join(jobDir, 'mastered_preview.wav');
+  const origPeaksLeaf = `${jobId}_orig_peaks.json`;
+  const mastPeaksLeaf = `${jobId}_mast_peaks.json`;
+  const origPeaksPath = path.join(pathsObj.cacheDir, origPeaksLeaf);
+  const mastPeaksPath = path.join(pathsObj.cacheDir, mastPeaksLeaf);
+  const warnings = [];
+
+  try {
+    job.stage = 'stage1_decode';
+    job.stageLabel = 'Stage 1/4: Decoding to 32-bit float (48 kHz)...';
+    job.percent = 10;
+    await runFfmpegMasterCmd([
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-i', plan.inputPath, '-vn', '-ac', '2', '-ar', '48000', '-c:a', 'pcm_f32le', stage1Wav,
+    ]);
+    await runFfmpegMasterCmd([
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-i', stage1Wav, '-vn', '-ac', '2', '-ar', '48000', '-c:a', 'pcm_s24le', origPreviewWav,
+    ]);
+    await generateWaveformPeaks(stage1Wav, origPeaksPath, 800);
+    const projEnc = encodeURIComponent(pathsObj.id);
+    const jobEnc = encodeURIComponent(jobId);
+    job.originalPeaksUrl = fs.existsSync(origPeaksPath) ? `/api/projects/${projEnc}/cache/${encodeURIComponent(origPeaksLeaf)}` : null;
+
+    const beforeRaw = (await measureLoudnorm(stage1Wav, settings.targetLufs, settings.truePeak, settings.targetLra)) || {};
+    const beforeMetrics = {
+      integratedLufs: beforeRaw.input_i,
+      truePeakDbtp: beforeRaw.input_tp,
+      lraLu: beforeRaw.input_lra,
+      thresholdLufs: beforeRaw.input_thresh,
+    };
+    job.metrics = { before: beforeMetrics, after: null };
+    job.percent = 22;
+
+    let currentWav = stage1Wav;
+
+    if (plan.useStems) {
+      job.stage = 'stage2_stems';
+      job.stageLabel = `Stage 2/4: Separating 4 stems (${hw.stemModeLabel || 'CPU'})...`;
+      job.percent = 30;
+      const stemsOutDir = path.join(jobDir, 'stems');
+      fs.mkdirSync(stemsOutDir, { recursive: true });
+      const demucsExe = plan.demucsPath;
+      const isPy = demucsExe.toLowerCase().endsWith('.py');
+      const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+      const cmdBin = isPy ? pyBin : demucsExe;
+      const jobsN = Math.max(1, Number(hw.recommendedJobs) || 2);
+      const segLen = Number(hw.recommendedSegment) || 7;
+      const demucsLeaf = path.basename(demucsExe).toLowerCase();
+
+      const attemptFlags = hw.isAppleSilicon
+        ? (demucsLeaf.includes('mlx')
+            ? [
+                ['-o', stemsOutDir, '--jobs', String(jobsN), '--segment', String(segLen), currentWav],
+                ['-d', 'cpu', '--jobs', String(jobsN), '--segment', String(segLen), '-o', stemsOutDir, currentWav],
+              ]
+            : [
+                ['-d', 'mps', '--jobs', String(jobsN), '--segment', String(segLen), '-o', stemsOutDir, currentWav],
+                ['-d', 'cpu', '--jobs', String(jobsN), '--segment', String(segLen), '-o', stemsOutDir, currentWav],
+              ])
+        : [['-d', 'cpu', '--jobs', String(jobsN), '--segment', String(segLen), '-o', stemsOutDir, currentWav]];
+
+      let demucsOk = false;
+      let lastErr = '';
+      for (let i = 0; i < attemptFlags.length; i += 1) {
+        const flags = attemptFlags[i];
+        job.demucsArgsUsed = flags;
+        const fullArgs = isPy ? [demucsExe, ...flags] : flags;
+        const res = await spawnAsync(cmdBin, fullArgs);
+        if (res.code === 0) {
+          demucsOk = true;
+          if (i > 0) warnings.push('MPS stem execution fell back to multi-threaded CPU mode.');
+          break;
+        }
+        lastErr = String(res.stderr || res.stdout || '').trim();
+      }
+      if (!demucsOk) {
+        throw new Error(`Stem separation failed: ${lastErr.split(/\r?\n/).slice(-6).join('\n') || 'unknown error'}`);
+      }
+
+      job.percent = 48;
+      const stemsMap = findDemucsStemsInDir(stemsOutDir);
+      const ordered = ['vocals', 'drums', 'bass', 'other'].filter((k) => stemsMap[k]).map((k) => [k, stemsMap[k]]);
+      if (ordered.length === 0) {
+        throw new Error(`Demucs completed but produced no recognized stem WAV files in ${stemsOutDir}`);
+      }
+      const sumArgs = ['-hide_banner', '-loglevel', 'error', '-y'];
+      const fcLines = [];
+      const mixPads = [];
+      ordered.forEach(([stemName, stemPath], idx) => {
+        sumArgs.push('-i', stemPath);
+        const pad = `s${idx}`;
+        fcLines.push(`[${idx}:a]volume=${fmtMasterNum(stemGains[stemName] || 0, 2)}dB[${pad}]`);
+        mixPads.push(`[${pad}]`);
+      });
+      fcLines.push(`${mixPads.join('')}amix=inputs=${ordered.length}:normalize=0:dropout_transition=0,aresample=48000[stemsum]`);
+      await runFfmpegMasterCmd([...sumArgs, '-filter_complex', fcLines.join(';'), '-map', '[stemsum]', '-ac', '2', '-ar', '48000', '-c:a', 'pcm_f32le', stage2Wav]);
+      currentWav = stage2Wav;
+    }
+
+    if (plan.useMatchering && plan.matcheringPath && plan.referencePath) {
+      job.stage = 'stage2_matchering';
+      job.stageLabel = 'Applying Matchering reference curve...';
+      job.percent = 54;
+      const mExe = plan.matcheringPath;
+      const isPy = mExe.toLowerCase().endsWith('.py');
+      const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+      const mRes = await spawnAsync(isPy ? pyBin : mExe, isPy ? [mExe, currentWav, plan.referencePath, stage2MatchWav] : [currentWav, plan.referencePath, stage2MatchWav]);
+      if (mRes.code === 0 && fs.existsSync(stage2MatchWav) && fs.statSync(stage2MatchWav).size > 0) {
+        currentWav = stage2MatchWav;
+      } else {
+        const tail = String(mRes.stderr || mRes.stdout || '').trim().split(/\r?\n/).slice(-1)[0];
+        warnings.push(`Matchering pass skipped: ${tail || 'non-zero exit'}`);
+      }
+    }
+
+    job.stage = 'stage3_dsp';
+    job.stageLabel = 'Stage 3/4: Applying Mastering EQ, Stereo, Glue Compression & Limiter...';
+    job.percent = 65;
+    job.warnings = [...warnings];
+    const fcDsp = buildMasterDspFilterComplex(settings);
+    await runFfmpegMasterCmd([
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-i', currentWav, '-filter_complex', fcDsp, '-map', '[outa]',
+      '-ac', '2', '-ar', '48000', '-c:a', 'pcm_f32le', stage3Wav,
+    ]);
+
+    job.stage = 'stage4_loudnorm';
+    job.stageLabel = 'Stage 4/4: Running Two-Pass EBU R128 Loudness Normalization...';
+    job.percent = 82;
+    const p1 = await measureLoudnorm(stage3Wav, settings.targetLufs, settings.truePeak, settings.targetLra);
+    const linearReady = Boolean(p1 && p1.input_i !== null && p1.input_tp !== null && p1.input_lra !== null && p1.input_thresh !== null && p1.target_offset !== null);
+    let lnFilter;
+    if (linearReady) {
+      lnFilter =
+        `loudnorm=I=${fmtMasterNum(settings.targetLufs, 2)}:TP=${fmtMasterNum(settings.truePeak, 2)}:LRA=${fmtMasterNum(settings.targetLra, 2)}:` +
+        `measured_I=${fmtMasterNum(p1.input_i, 3)}:measured_TP=${fmtMasterNum(p1.input_tp, 3)}:measured_LRA=${fmtMasterNum(p1.input_lra, 3)}:` +
+        `measured_thresh=${fmtMasterNum(p1.input_thresh, 3)}:offset=${fmtMasterNum(p1.target_offset, 3)}:linear=true:print_format=json`;
+    } else {
+      warnings.push('Input had near-silent measurements; applied single-pass loudnorm fallback.');
+      lnFilter = `loudnorm=I=${fmtMasterNum(settings.targetLufs, 2)}:TP=${fmtMasterNum(settings.truePeak, 2)}:LRA=${fmtMasterNum(settings.targetLra, 2)}:print_format=json`;
+    }
+    const p2Stderr = await runFfmpegMasterCmd([
+      '-hide_banner', '-nostats', '-y',
+      '-i', stage3Wav, '-vn', '-af', lnFilter,
+      '-ac', '2', '-ar', '48000', '-c:a', 'pcm_f32le', stage4Wav,
+    ]);
+    const afterRaw = parseLoudnormJson(p2Stderr) || {};
+    let afterMetrics;
+    if (afterRaw.output_i === null || afterRaw.output_i === undefined) {
+      const verifyRaw = (await measureLoudnorm(stage4Wav, settings.targetLufs, settings.truePeak, settings.targetLra)) || {};
+      afterMetrics = {
+        integratedLufs: verifyRaw.input_i,
+        truePeakDbtp: verifyRaw.input_tp,
+        lraLu: verifyRaw.input_lra,
+        thresholdLufs: verifyRaw.input_thresh,
+      };
+    } else {
+      afterMetrics = {
+        integratedLufs: afterRaw.output_i,
+        truePeakDbtp: afterRaw.output_tp,
+        lraLu: afterRaw.output_lra,
+        thresholdLufs: afterRaw.output_thresh,
+      };
+    }
+
+    await runFfmpegMasterCmd([
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-i', stage4Wav, '-vn', '-ac', '2', '-ar', '48000', '-c:a', 'pcm_s24le', mastPreviewWav,
+    ]);
+    await generateWaveformPeaks(stage4Wav, mastPeaksPath, 800);
+    const mastPeaksUrl = fs.existsSync(mastPeaksPath) ? `/api/projects/${projEnc}/cache/${encodeURIComponent(mastPeaksLeaf)}` : null;
+
+    const targetFmt = plan.targetFormat;
+    await encodeMasteredAudioFile(stage4Wav, path.join(jobDir, `mastered_out.${targetFmt}`), targetFmt);
+
+    job.status = 'completed';
+    job.stage = 'completed';
+    job.stageLabel = 'Mastering complete';
+    job.percent = 100;
+    job.warnings = warnings;
+    job.metrics = { before: beforeMetrics, after: afterMetrics };
+    job.masteredAudioUrl = `/api/projects/${projEnc}/master/${jobEnc}/audio/mastered`;
+    job.masteredPeaksUrl = mastPeaksUrl;
+    job.downloadUrl = `/api/projects/${projEnc}/master/${jobEnc}/download?format=${targetFmt}`;
+    job.stage4WavPath = stage4Wav;
+    job.origPreviewPath = origPreviewWav;
+    job.mastPreviewPath = mastPreviewWav;
+    job.completedAt = new Date().toISOString();
+  } catch (err) {
+    job.status = 'failed';
+    job.stage = 'failed';
+    job.stageLabel = 'Mastering failed';
+    job.error = err.message || 'Song mastering failed';
+    job.warnings = warnings;
+    job.completedAt = new Date().toISOString();
+  }
+}
+
+function publicMasterJobView(job) {
+  if (!job) return null;
+  const copy = JSON.parse(JSON.stringify(job));
+  delete copy.stage4WavPath;
+  delete copy.origPreviewPath;
+  delete copy.mastPreviewPath;
+  return copy;
+}
+
+const masterUploadStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    fs.mkdirSync(MASTER_TMP_UPLOAD_DIR, { recursive: true });
+    cb(null, MASTER_TMP_UPLOAD_DIR);
+  },
+  filename: (_req, file, cb) => {
+    const safe = sanitizeFilenameComponent(path.basename(file.originalname || 'song')).trim() || 'song';
+    cb(null, `gcut_master_${crypto.randomBytes(4).toString('hex')}_${safe}`);
+  },
+});
+const masterUploadMiddleware = multer({ storage: masterUploadStorage });
+
+app.post('/api/projects/:id/master/upload', masterUploadMiddleware.any(), (req, res) => {
+  const pathsObj = getProjectPaths(req.params.id);
+  const uploaded = req.files || [];
+  const cleanup = () => {
+    for (const f of uploaded) {
+      try { if (f.path && fs.existsSync(f.path)) fs.unlinkSync(f.path); } catch {}
+    }
+  };
+  if (!pathsObj || !fs.existsSync(pathsObj.jsonFile)) {
+    cleanup();
+    return res.status(pathsObj ? 404 : 400).json({ error: pathsObj ? 'Project not found' : 'Invalid project id' });
+  }
+  if (uploaded.length === 0) {
+    return res.status(400).json({ error: 'No audio or media file uploaded' });
+  }
+  const f0 = uploaded[0];
+  for (const extra of uploaded.slice(1)) {
+    try { if (extra.path && fs.existsSync(extra.path)) fs.unlinkSync(extra.path); } catch {}
+  }
+  const origName = path.basename(f0.originalname || f0.path);
+  const extLow = path.extname(origName).toLowerCase();
+  if (!ALLOWED_MASTER_UPLOAD_EXTS.has(extLow)) {
+    cleanup();
+    return res.status(400).json({ error: `Unsupported song format: ${extLow || origName}` });
+  }
+  const uploadId = `mup_${crypto.randomBytes(6).toString('hex')}`;
+  const rawFmt = extLow.replace(/^\./, '');
+  const normFmt = ALLOWED_MASTER_FORMATS.has(rawFmt) ? rawFmt : 'm4a';
+  const sizeBytes = fs.statSync(f0.path).size;
+  masterUploads.set(uploadId, {
+    id: uploadId,
+    projectId: pathsObj.id,
+    path: f0.path,
+    filename: origName,
+    format: normFmt,
+    sizeBytes,
+    createdAt: new Date().toISOString(),
+  });
+  return res.json({ ok: true, uploadId, filename: origName, format: normFmt, sizeBytes });
+});
+
+app.post('/api/projects/:id/master/start', (req, res) => {
+  if (!ffmpegPath) {
+    return res.status(400).json({ error: 'FFmpeg not found. Open Tools Setup to register static FFmpeg first.' });
+  }
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj) return res.status(400).json({ error: 'Invalid project id' });
+
+  try {
+    const project = readProjectJson(pathsObj);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    ensureProjectDirs(pathsObj);
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const jobId = `mst_${crypto.randomBytes(6).toString('hex')}`;
+    const jobDir = path.join(pathsObj.cacheDir, `master_${jobId}`);
+    fs.mkdirSync(jobDir, { recursive: true });
+
+    const sourceId = String(body.sourceId || '').trim() || null;
+    const uploadId = String(body.uploadId || '').trim() || null;
+    let inputPath = null;
+    let inputName = null;
+    let inputMediaType = 'audio';
+
+    if (sourceId) {
+      const src = (project.sources || []).find((s) => s && s.id === sourceId);
+      if (!src) return res.status(404).json({ error: 'Selected source was not found in project' });
+      if (!src.hasAudio) return res.status(400).json({ error: 'Selected clip has no audio stream to master' });
+      if (!src.path || !fs.existsSync(String(src.path))) return res.status(404).json({ error: 'Source file is missing on disk' });
+      inputPath = String(src.path);
+      inputName = String(src.name || path.basename(inputPath));
+      inputMediaType = String(src.mediaType || 'audio');
+    } else if (uploadId) {
+      const up = masterUploads.get(uploadId);
+      if (!up || up.projectId !== pathsObj.id) return res.status(404).json({ error: 'Uploaded song session not found or expired' });
+      if (!fs.existsSync(up.path)) return res.status(404).json({ error: 'Uploaded song file is no longer on disk' });
+      inputName = up.filename;
+      const ext = path.extname(inputName).toLowerCase() || '.audio';
+      const copiedIn = path.join(jobDir, `uploaded_input${ext}`);
+      fs.copyFileSync(up.path, copiedIn);
+      inputPath = copiedIn;
+      inputMediaType = VIDEO_EXTENSIONS.has(ext) ? 'video' : 'audio';
+    } else {
+      return res.status(400).json({ error: 'Provide either sourceId or uploadId' });
+    }
+
+    const hw = detectHostHardware();
+    const regTools = buildToolRegistrySnapshot(false).tools || {};
+    const useStems = Boolean(body.useStems);
+    let demucsPath = null;
+    if (useStems) {
+      const dEntry = regTools.demucs || {};
+      if (!dEntry.verified || !dEntry.path || !fs.existsSync(String(dEntry.path))) {
+        return res.status(400).json({ error: 'Stem Separation requires a verified Demucs CLI tool in Tools Setup.' });
+      }
+      if (dEntry.isAppBundle || String(dEntry.path).toLowerCase().endsWith('.app')) {
+        return res.status(400).json({ error: 'Registered stem tool is a GUI .app bundle; register CLI demucs or demucs-mlx for in-app stems.' });
+      }
+      demucsPath = String(dEntry.path);
+    }
+
+    const useMatchering = Boolean(body.useMatchering);
+    let matcheringPath = null;
+    let referencePath = null;
+    if (useMatchering) {
+      const mEntry = regTools.matchering || {};
+      if (!mEntry.verified || !mEntry.path || !fs.existsSync(String(mEntry.path))) {
+        return res.status(400).json({ error: 'Matchering requires a verified Matchering CLI tool in Tools Setup.' });
+      }
+      matcheringPath = String(mEntry.path);
+      const refSid = String(body.referenceSourceId || '').trim();
+      if (refSid) {
+        const refSrc = (project.sources || []).find((s) => s && s.id === refSid);
+        if (refSrc && refSrc.path && fs.existsSync(String(refSrc.path))) referencePath = String(refSrc.path);
+      } else if (body.referencePath && fs.existsSync(String(body.referencePath))) {
+        referencePath = String(body.referencePath);
+      }
+      if (!referencePath) return res.status(400).json({ error: 'Matchering requires selecting a valid reference track in the project' });
+    }
+
+    let rawFmt = String(body.targetFormat || '').trim().toLowerCase();
+    if (!ALLOWED_MASTER_FORMATS.has(rawFmt)) {
+      const origExtFmt = path.extname(inputName || '').toLowerCase().replace(/^\./, '');
+      rawFmt = ALLOWED_MASTER_FORMATS.has(origExtFmt) ? origExtFmt : 'm4a';
+    }
+
+    const settings = normalizeMasterSettings(body.settings, body.preset);
+    const stemGains = normalizeStemGains(body.stemGains);
+    const projEnc = encodeURIComponent(pathsObj.id);
+    const jobEnc = encodeURIComponent(jobId);
+
+    const job = {
+      id: jobId,
+      projectId: pathsObj.id,
+      status: 'running',
+      stage: 'stage1_decode',
+      stageLabel: 'Queued for mastering...',
+      percent: 2,
+      inputName,
+      inputSourceId: sourceId,
+      inputMediaType,
+      targetFormat: rawFmt,
+      settings,
+      useStems,
+      stemGains,
+      useMatchering,
+      demucsArgsUsed: null,
+      hardware: hw,
+      metrics: { before: null, after: null },
+      warnings: [],
+      originalAudioUrl: `/api/projects/${projEnc}/master/${jobEnc}/audio/original`,
+      masteredAudioUrl: null,
+      originalPeaksUrl: null,
+      masteredPeaksUrl: null,
+      downloadUrl: null,
+      error: null,
+      startedAt: new Date().toISOString(),
+      completedAt: null,
+    };
+    masterJobs.set(jobId, job);
+
+    res.status(202).json({ job: publicMasterJobView(job) });
+    runMasterPipelineWorker(jobId, {
+      pathsObj,
+      jobDir,
+      inputPath,
+      inputName,
+      targetFormat: rawFmt,
+      settings,
+      useStems,
+      stemGains,
+      demucsPath,
+      useMatchering,
+      matcheringPath,
+      referencePath,
+      hardware: hw,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/projects/:id/master/:jobId/audio/:variant', (req, res) => {
+  const job = masterJobs.get(req.params.jobId);
+  if (!job || job.projectId !== req.params.id) return res.status(404).send('Mastering job not found');
+  const variant = String(req.params.variant || '').trim().toLowerCase();
+  const target = variant === 'original' ? job.origPreviewPath : variant === 'mastered' ? job.mastPreviewPath : null;
+  if (variant !== 'original' && variant !== 'mastered') return res.status(400).send('Variant must be original or mastered');
+  if (!target || !fs.existsSync(target)) return res.status(404).send('Master preview audio not ready yet');
+  return sendRangeMediaFile(req, res, target, 'audio/wav');
+});
+
+app.get('/api/projects/:id/master/:jobId/download', async (req, res) => {
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj) return res.status(400).send('Invalid project id');
+  const job = masterJobs.get(req.params.jobId);
+  if (!job || job.projectId !== pathsObj.id) return res.status(404).send('Mastering job not found');
+  if (job.status !== 'completed' || !job.stage4WavPath || !fs.existsSync(job.stage4WavPath)) {
+    return res.status(400).send('Mastered output is not ready yet');
+  }
+  const reqFmt = ALLOWED_MASTER_FORMATS.has(String(req.query.format || '').trim().toLowerCase())
+    ? String(req.query.format).trim().toLowerCase()
+    : (job.targetFormat || 'm4a');
+  const jobDir = path.dirname(job.stage4WavPath);
+  const outPath = path.join(jobDir, `mastered_out.${reqFmt}`);
+  try {
+    if (!fs.existsSync(outPath)) await encodeMasteredAudioFile(job.stage4WavPath, outPath, reqFmt);
+    const stem = sanitizeFilenameComponent(path.parse(job.inputName || 'song').name).trim() || 'song';
+    return res.download(outPath, `${stem}_mastered.${reqFmt}`);
+  } catch (err) {
+    return res.status(500).send(err.message);
+  }
+});
+
+app.get('/api/projects/:id/master/:jobId', (req, res) => {
+  const job = masterJobs.get(req.params.jobId);
+  if (!job || job.projectId !== req.params.id) {
+    return res.status(404).json({ error: 'Mastering job not found' });
+  }
+  res.json({ job: publicMasterJobView(job) });
+});
+
+app.post('/api/projects/:id/master/:jobId/apply', async (req, res) => {
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj) return res.status(400).json({ error: 'Invalid project id' });
+  const job = masterJobs.get(req.params.jobId);
+  if (!job || job.projectId !== pathsObj.id) return res.status(404).json({ error: 'Mastering job not found' });
+  if (job.status !== 'completed' || !job.stage4WavPath || !fs.existsSync(job.stage4WavPath)) {
+    return res.status(400).json({ error: 'Mastering job is not completed yet' });
+  }
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const mode = String(body.mode || 'add_source').trim().toLowerCase();
+  if (!['add_source', 'replace_timeline_audio', 'mux_video'].includes(mode)) {
+    return res.status(400).json({ error: 'mode must be add_source, replace_timeline_audio, or mux_video' });
+  }
+  const rawFmt = String(body.format || job.targetFormat || 'm4a').trim().toLowerCase();
+  const reqFmt = ALLOWED_MASTER_FORMATS.has(rawFmt) ? rawFmt : 'm4a';
+
+  try {
+    ensureProjectDirs(pathsObj);
+    const stem = sanitizeFilenameComponent(path.parse(job.inputName || 'song').name).trim() || 'song';
+    const destAudPath = getUniqueDestPath(pathsObj.sourcesDir, `${stem}_mastered.${reqFmt}`);
+    await encodeMasteredAudioFile(job.stage4WavPath, destAudPath, reqFmt);
+    const audioSource = await inspectAndCacheSource(pathsObj, pathsObj.id, destAudPath, path.basename(destAudPath), 'copied');
+
+    let muxSource = null;
+    let encoderUsed = 'copy';
+    if (mode === 'mux_video') {
+      const snapProj = readProjectJson(pathsObj);
+      if (!snapProj) return res.status(404).json({ error: 'Project not found' });
+      const vSid = String(body.videoSourceId || job.inputSourceId || '').trim();
+      const vSrc = (snapProj.sources || []).find((s) => s && s.id === vSid && s.mediaType === 'video');
+      if (!vSrc || !vSrc.path || !fs.existsSync(String(vSrc.path))) {
+        return res.status(400).json({ error: 'Mux Video requires a valid video source in the project' });
+      }
+      const vStem = sanitizeFilenameComponent(path.parse(vSrc.name || 'video').name).trim() || 'video';
+      const destMp4Path = getUniqueDestPath(pathsObj.sourcesDir, `${vStem}_mastered.mp4`);
+      const reencode = Boolean(body.reencode);
+      const reqCodec = String(body.codec || '').toLowerCase() === 'h265' ? 'h265' : 'h264';
+
+      let muxDone = false;
+      if (!reencode) {
+        const cres = await spawnAsync(ffmpegPath, [
+          '-hide_banner', '-loglevel', 'error', '-y',
+          '-i', String(vSrc.path), '-i', destAudPath,
+          '-map', '0:v:0', '-map', '1:a:0',
+          '-c:v', 'copy', '-c:a', 'aac', '-b:a', '256k',
+          '-shortest', '-movflags', '+faststart', destMp4Path,
+        ]);
+        if (cres.code === 0 && fs.existsSync(destMp4Path) && fs.statSync(destMp4Path).size > 0) {
+          muxDone = true;
+          encoderUsed = 'copy';
+        } else if (fs.existsSync(destMp4Path)) {
+          try { fs.unlinkSync(destMp4Path); } catch {}
+        }
+      }
+      if (!muxDone) {
+        let vArgs;
+        if (reqCodec === 'h265' && hwSupport.hevc_videotoolbox) {
+          vArgs = ['-c:v', 'hevc_videotoolbox', '-allow_sw', '1', '-q:v', '85', '-tag:v', 'hvc1'];
+          encoderUsed = 'hevc_videotoolbox';
+        } else if (reqCodec === 'h264' && hwSupport.h264_videotoolbox) {
+          vArgs = ['-c:v', 'h264_videotoolbox', '-allow_sw', '1', '-q:v', '85'];
+          encoderUsed = 'h264_videotoolbox';
+        } else {
+          vArgs = ['-c:v', 'libx264', '-preset', 'medium', '-crf', '16'];
+          encoderUsed = 'libx264';
+        }
+        await runFfmpegMasterCmd([
+          '-hide_banner', '-loglevel', 'error', '-y',
+          '-i', String(vSrc.path), '-i', destAudPath,
+          '-map', '0:v:0', '-map', '1:a:0',
+          ...vArgs, '-c:a', 'aac', '-b:a', '256k', '-shortest', '-movflags', '+faststart', destMp4Path,
+        ]);
+      }
+      muxSource = await inspectAndCacheSource(pathsObj, pathsObj.id, destMp4Path, path.basename(destMp4Path), 'copied');
+    }
+
+    const project = readProjectJson(pathsObj);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    normalizeProjectData(project);
+    project.sources.push(audioSource);
+    if (muxSource) project.sources.push(muxSource);
+
+    if (mode === 'replace_timeline_audio') {
+      const tracks = project.tracks;
+      const targetClipId = String(body.targetClipId || '').trim();
+      const maxAudFrames = Math.max(1, Math.round((Number(audioSource.durationSec) || 1) * FPS));
+      let replaced = false;
+
+      for (const tk of AUDIO_TRACK_KEYS) {
+        for (const c of (tracks[tk] || [])) {
+          if (c && ((targetClipId && c.id === targetClipId) || (!targetClipId && job.inputSourceId && c.sourceId === job.inputSourceId))) {
+            c.sourceId = audioSource.id;
+            c.inFrame = Math.min(Math.max(0, Math.round(Number(c.inFrame) || 0)), maxAudFrames - 1);
+            c.outFrame = Math.min(Math.max(c.inFrame + 1, Math.round(Number(c.outFrame) || maxAudFrames)), maxAudFrames);
+            replaced = true;
+          }
+        }
+      }
+
+      if (!replaced) {
+        const vTargets = (tracks.track1 || []).filter(
+          (c) => c && ((targetClipId && c.id === targetClipId) || (!targetClipId && job.inputSourceId && c.sourceId === job.inputSourceId))
+        );
+        for (const vc of vTargets) {
+          const existingA0 = (tracks.track0 || []).find((c) => c && c.linkedVideoClipId === vc.id);
+          if (existingA0) {
+            existingA0.sourceId = audioSource.id;
+            existingA0.inFrame = Math.min(Math.max(0, Math.round(Number(existingA0.inFrame) || 0)), maxAudFrames - 1);
+            existingA0.outFrame = Math.min(Math.max(existingA0.inFrame + 1, Math.round(Number(existingA0.outFrame) || maxAudFrames)), maxAudFrames);
+          } else {
+            const inF = Math.min(Math.max(0, Math.round(Number(vc.inFrame) || 0)), maxAudFrames - 1);
+            const outF = Math.min(Math.max(inF + 1, Math.round(Number(vc.outFrame) || maxAudFrames)), maxAudFrames);
+            tracks.track0.push({
+              id: `clip_${crypto.randomBytes(6).toString('hex')}`,
+              sourceId: audioSource.id,
+              inFrame: inF,
+              outFrame: outF,
+              timelineStartFrame: Math.max(0, Math.round(Number(vc.timelineStartFrame) || 0)),
+              linkedVideoClipId: vc.id,
+              volume: vc.volume !== undefined ? Number(vc.volume) : 1,
+              speed: Number(vc.speed) > 0 ? Number(vc.speed) : 1,
+              reversed: Boolean(vc.reversed),
+              mirrored: Boolean(vc.mirrored),
+              fadeInSec: 0,
+              fadeOutSec: 0,
+              muted: false,
+            });
+          }
+          replaced = true;
+        }
+      }
+
+      if (!replaced) {
+        let placedTrack = MANUAL_AUDIO_TRACK_KEYS.find((tk) => !(tracks[tk] || []).some((c) => {
+          if (!c) return false;
+          const st = Math.round(Number(c.timelineStartFrame) || 0);
+          const sp = Number(c.speed) > 0 ? Number(c.speed) : 1;
+          const dur = Math.max(1, Math.round(((Number(c.outFrame) || 1) - (Number(c.inFrame) || 0)) / sp));
+          return st < maxAudFrames && (st + dur) > 0;
+        }));
+        if (!placedTrack) placedTrack = MANUAL_AUDIO_TRACK_KEYS[0];
+        tracks[placedTrack].push({
+          id: `clip_${crypto.randomBytes(6).toString('hex')}`,
+          sourceId: audioSource.id,
+          inFrame: 0,
+          outFrame: maxAudFrames,
+          timelineStartFrame: 0,
+          volume: 1,
+          speed: 1,
+          reversed: false,
+          mirrored: false,
+          fadeInSec: 0,
+          fadeOutSec: 0,
+          muted: false,
+        });
+      }
+    }
+
+    project.updatedAt = new Date().toISOString();
+    normalizeProjectData(project);
+    verifyProjectSources(project, pathsObj);
+    writeProjectJsonAtomic(pathsObj, project);
+    return res.json({
+      ok: true,
+      mode,
+      source: muxSource || audioSource,
+      audioSource,
+      encoderUsed,
+      project,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
 });
 
 // ---------------------------------------------------------------------------

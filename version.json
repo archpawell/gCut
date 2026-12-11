@@ -1,11 +1,23 @@
 {
-  "version": "1.4.1",
+  "version": "1.5.0",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.0",
+      "type": "minor",
+      "date": "2026-12-11",
+      "title": "Local Song Mastering Studio & Hardware-Aware Tool Registration",
+      "changes": [
+        "Added Mastering Tools Setup (zero-console drag-and-drop or disk registration into ./local_tools) supporting both Apple Silicon (arm64) and Intel Macs (x86_64) for FFmpeg, FFprobe, Demucs/Stem Separator, Matchering CLI, VST3, and AU (.component) bundles",
+        "Implemented Mach-O architecture validation (rejecting arm64-only binaries on Intel Macs and warning about Rosetta 2 on arm64 hosts), automatic Gatekeeper quarantine removal (xattr -cr), chmod +x, binary verification, and a Dynamic Terminal Command Generator fallback",
+        "Added Master Audio Studio (accessible from the toolbar, Sources rows, and Audio Inspector) with a 5-stage 32-bit float DSP pipeline: optional hardware-aware 4-stem rebalancing, subtractive/tonal EQ, mono sub-bass & stereo width, glue compression, harmonic warmth, true-peak brickwall limiter, and verified two-pass EBU R128 loudness normalization",
+        "Added sample-accurate WAV A/B bypass preview with 15ms click-free crossfade & loudness level-matching, .m4a/.mp3/.wav export formats, Timeline replacement, and Video MP4 muxing (preserving lossless -c:v copy or VideoToolbox hardware encoding)"
+      ]
+    },
     {
       "version": "1.4.1",
       "type": "tiny",

@@ -8,19 +8,24 @@ Drop-in API & FFmpeg export parity with server.js.
 
 import array
 import copy
+import ctypes
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import mimetypes
 import os
+import platform
+import plistlib
 import re
 import secrets
 import shutil
 import queue
 import signal
+import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -65,6 +70,10 @@ DEFAULT_RIFE_CHUNK_FRAMES = 72
 ZIP_STORED_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.m4a', '.mp3', '.jpg', '.jpeg', '.png', '.webp'}
 GITHUB_REPO_URL = 'https://github.com/archpawell/gCut.git'
 REMOTE_VERSION_URL = 'https://raw.githubusercontent.com/archpawell/gCut/main/version.json'
+TOOL_SLOTS = ('ffmpeg', 'ffprobe', 'demucs', 'matchering', 'vst3_dir', 'au_dir')
+TOOL_ARCHIVE_EXTS = {'.zip', '.7z', '.tar', '.gz', '.tgz', '.xz', '.bz2', '.dmg'}
+ALLOWED_MASTER_FORMATS = {'m4a', 'mp3', 'wav'}
+ALLOWED_MASTER_UPLOAD_EXTS = {'.m4a', '.mp3', '.wav', '.mp4', '.mov', '.mkv', '.aac', '.flac', '.ogg'}
 
 project_write_lock = threading.Lock()
 audio_extract_jobs_lock = threading.Lock()
@@ -73,6 +82,11 @@ interp_jobs_lock = threading.Lock()
 interp_jobs = {}
 interp_queue = queue.Queue()
 interp_worker_started = False
+tool_registry_lock = threading.Lock()
+master_jobs_lock = threading.Lock()
+master_jobs = {}
+master_uploads_lock = threading.Lock()
+master_uploads = {}
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PUBLIC_DIR = os.path.join(APP_DIR, 'public')
@@ -81,7 +95,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.4.1',
+        'version': '1.5.0',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -90,7 +104,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.4.1').lstrip('vV').strip() or '1.4.1'
+                ver = str(data.get('version') or '1.5.0').lstrip('vV').strip() or '1.5.0'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -166,6 +180,8 @@ MONTAGE_ROOT = os.path.join(HOME_DIR, 'Documents', 'MontageStudio')
 PROJECTS_ROOT = os.path.join(MONTAGE_ROOT, 'projects')
 DOWNLOADS_DIR = os.path.join(HOME_DIR, 'Downloads')
 PNG_TMP_UPLOAD_DIR = os.path.join(tempfile.gettempdir(), 'gcut_png_uploads')
+TOOL_TMP_UPLOAD_DIR = os.path.join(tempfile.gettempdir(), 'gcut_tool_uploads')
+MASTER_TMP_UPLOAD_DIR = os.path.join(tempfile.gettempdir(), 'gcut_master_uploads')
 
 STATIC_MIME_MAP = {
     '.html': 'text/html; charset=utf-8',
@@ -211,10 +227,576 @@ def sync_asset_to_public(filename):
 
 
 # ---------------------------------------------------------------------------
-# Binary Discovery & Hardware Acceleration Probe
+# Binary Discovery, Host Hardware Detection & Local Tool Registry
 # ---------------------------------------------------------------------------
 
+def get_local_tools_paths():
+    root = str(os.environ.get('GCUT_LOCAL_TOOLS_DIR') or '').strip() or os.path.join(APP_DIR, 'local_tools')
+    root = os.path.abspath(root)
+    return {
+        'root': root,
+        'binDir': os.path.join(root, 'bin'),
+        'appsDir': os.path.join(root, 'apps'),
+        'pluginsDir': os.path.join(root, 'plugins'),
+        'registryFile': os.path.join(root, 'registry.json'),
+    }
+
+
+def load_tool_registry():
+    paths = get_local_tools_paths()
+    reg_file = paths['registryFile']
+    with tool_registry_lock:
+        try:
+            if os.path.isfile(reg_file):
+                with open(reg_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and isinstance(data.get('tools'), dict):
+                    return {'version': 1, 'tools': copy.deepcopy(data['tools'])}
+        except Exception:
+            pass
+        return {'version': 1, 'tools': {}}
+
+
+def save_tool_registry_atomic(registry_data):
+    paths = get_local_tools_paths()
+    os.makedirs(paths['root'], exist_ok=True)
+    reg_file = paths['registryFile']
+    tmp_file = '{}.{}.tmp'.format(reg_file, secrets.token_hex(4))
+    payload = {
+        'version': 1,
+        'updatedAt': iso_now(),
+        'tools': registry_data.get('tools') if isinstance(registry_data.get('tools'), dict) else {},
+    }
+    with tool_registry_lock:
+        with open(tmp_file, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+            f.write('\n')
+        os.replace(tmp_file, reg_file)
+
+
+_hw_info_lock = threading.Lock()
+_hw_info_static = None
+
+
+def _run_probe_stdout(cmd, timeout=3):
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+        if res.returncode == 0:
+            return res.stdout.decode('utf-8', errors='replace').strip()
+    except Exception:
+        pass
+    return ''
+
+
+def _probe_static_hardware_fields():
+    global _hw_info_static
+    with _hw_info_lock:
+        if _hw_info_static is not None:
+            return dict(_hw_info_static)
+
+    plat = sys.platform
+    logical_cores = os.cpu_count() or 2
+    physical_cores = max(1, logical_cores // 2) if logical_cores > 1 else 1
+    cpu_brand = ''
+    ram_gb = None
+    gpu_summary = ''
+
+    if plat == 'darwin':
+        brand = _run_probe_stdout(['sysctl', '-n', 'machdep.cpu.brand_string'])
+        if brand:
+            cpu_brand = brand
+        phys = _run_probe_stdout(['sysctl', '-n', 'hw.physicalcpu'])
+        if phys.isdigit() and int(phys) > 0:
+            physical_cores = int(phys)
+        mem = _run_probe_stdout(['sysctl', '-n', 'hw.memsize'])
+        if mem.isdigit() and int(mem) > 0:
+            ram_gb = round(int(mem) / float(1024 ** 3), 1)
+            if abs(ram_gb - round(ram_gb)) < 0.05:
+                ram_gb = int(round(ram_gb))
+        sp_out = _run_probe_stdout(['system_profiler', 'SPDisplaysDataType'], timeout=5)
+        gpus = []
+        for line in sp_out.splitlines():
+            m = re.match(r'^\s*Chipset Model:\s*(.+)$', line)
+            if m:
+                gpus.append(m.group(1).strip())
+        if gpus:
+            gpu_summary = ', '.join(dict.fromkeys(gpus))
+    elif plat == 'win32':
+        cpu_brand = platform.processor() or ''
+        try:
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ('dwLength', ctypes.c_ulong),
+                    ('dwMemoryLoad', ctypes.c_ulong),
+                    ('ullTotalPhys', ctypes.c_ulonglong),
+                    ('ullAvailPhys', ctypes.c_ulonglong),
+                    ('ullTotalPageFile', ctypes.c_ulonglong),
+                    ('ullAvailPageFile', ctypes.c_ulonglong),
+                    ('ullTotalVirtual', ctypes.c_ulonglong),
+                    ('ullAvailVirtual', ctypes.c_ulonglong),
+                    ('ullAvailExtendedVirtual', ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                ram_gb = round(stat.ullTotalPhys / float(1024 ** 3), 1)
+                if abs(ram_gb - round(ram_gb)) < 0.05:
+                    ram_gb = int(round(ram_gb))
+        except Exception:
+            pass
+    else:
+        cpu_brand = platform.processor() or ''
+        try:
+            if os.path.isfile('/proc/meminfo'):
+                with open('/proc/meminfo', 'r', encoding='utf-8', errors='replace') as f:
+                    for line in f:
+                        if line.startswith('MemTotal:'):
+                            kb = int(re.findall(r'\d+', line)[0])
+                            ram_gb = round(kb / float(1024 * 1024), 1)
+                            break
+        except Exception:
+            pass
+
+    info = {
+        'platform': plat,
+        'physicalCores': max(1, int(physical_cores)),
+        'logicalCores': max(1, int(logical_cores)),
+        'cpuBrand': cpu_brand,
+        'ramGb': ram_gb,
+        'gpuSummary': gpu_summary,
+    }
+    with _hw_info_lock:
+        _hw_info_static = dict(info)
+    return info
+
+
+def normalize_cpu_arch(raw_arch):
+    s = str(raw_arch or '').strip().lower()
+    if s in ('arm64', 'aarch64', 'arm64e'):
+        return 'arm64'
+    if s in ('x86_64', 'x64', 'amd64'):
+        return 'x86_64'
+    return s or 'unknown'
+
+
+def detect_host_hardware():
+    base = _probe_static_hardware_fields()
+    env_arch = str(os.environ.get('GCUT_HOST_ARCH') or '').strip()
+    arch = normalize_cpu_arch(env_arch or platform.machine())
+    plat = base['platform']
+    is_mac_like = (plat == 'darwin') or bool(env_arch)
+    is_apple_silicon = is_mac_like and arch == 'arm64'
+    is_intel_mac = is_mac_like and arch == 'x86_64'
+    phys = base['physicalCores']
+
+    if is_apple_silicon:
+        stem_device = 'mps'
+        stem_mode_label = 'Apple Silicon (MPS / MLX)'
+        recommended_jobs = max(1, min(phys, 8))
+        stem_note = 'Apple Silicon executes stems with MPS/MLX acceleration and VideoToolbox hardware encoding.'
+    elif is_intel_mac:
+        stem_device = 'cpu'
+        stem_mode_label = 'Intel CPU (AVX2 Multi-Threaded)'
+        recommended_jobs = max(1, min(max(1, phys - 1), 12))
+        stem_note = (
+            'Intel Macs (including AMD Radeon GPUs) do not support PyTorch ROCm/CUDA on macOS; '
+            'stem separation runs via multi-threaded AVX2 CPU (--jobs {} --segment 7).'.format(recommended_jobs)
+        )
+    else:
+        stem_device = 'cpu'
+        stem_mode_label = 'CPU Mode'
+        recommended_jobs = max(1, min(phys, 8))
+        stem_note = 'Stems run in bounded CPU mode (--jobs {} --segment 7).'.format(recommended_jobs)
+
+    parts = ['{} cores'.format(phys)]
+    if base.get('ramGb'):
+        parts.append('{} GB'.format(base['ramGb']))
+    os_name = 'macOS' if is_mac_like else ('Windows' if plat == 'win32' else plat)
+    if is_apple_silicon:
+        badge = '{} arm64 (Apple Silicon • {})'.format(os_name, ' • '.join(parts))
+    elif is_intel_mac:
+        badge = '{} x86_64 (Intel CPU • {} — CPU Stem Mode)'.format(os_name, ' • '.join(parts))
+    else:
+        badge = '{} {} ({})'.format(os_name, arch, ' • '.join(parts))
+
+    return {
+        'platform': plat,
+        'arch': arch,
+        'isAppleSilicon': is_apple_silicon,
+        'isIntelMac': is_intel_mac,
+        'cpuBrand': base['cpuBrand'] or ('Apple Silicon' if is_apple_silicon else arch),
+        'physicalCores': phys,
+        'logicalCores': base['logicalCores'],
+        'ramGb': base['ramGb'],
+        'gpuSummary': base['gpuSummary'],
+        'stemDevice': stem_device,
+        'stemModeLabel': stem_mode_label,
+        'recommendedJobs': recommended_jobs,
+        'recommendedSegment': 7,
+        'stemNote': stem_note,
+        'badgeLabel': badge,
+    }
+
+
+def _map_macho_cputype(cputype):
+    if cputype == 0x0100000C:
+        return 'arm64'
+    if cputype == 0x01000007:
+        return 'x86_64'
+    if cputype == 7:
+        return 'i386'
+    return None
+
+
+def inspect_macho_arches(file_path):
+    try:
+        with open(file_path, 'rb') as f:
+            head = f.read(4096)
+    except Exception:
+        return []
+    if len(head) < 4:
+        return []
+    if head.startswith(b'#!'):
+        return ['script']
+    if head[:2] == b'MZ':
+        return ['pe']
+    if head[:4] == b'\x7fELF':
+        return ['elf']
+
+    magic_be = struct.unpack('>I', head[:4])[0]
+    arches = []
+    if magic_be in (0xFEEDFACF, 0xFEEDFACE) and len(head) >= 8:
+        cputype = struct.unpack('>I', head[4:8])[0]
+        mapped = _map_macho_cputype(cputype)
+        if mapped:
+            arches.append(mapped)
+    elif magic_be in (0xCFFAEDFE, 0xCEFAEDFE) and len(head) >= 8:
+        cputype = struct.unpack('<I', head[4:8])[0]
+        mapped = _map_macho_cputype(cputype)
+        if mapped:
+            arches.append(mapped)
+    elif magic_be in (0xCAFEBABE, 0xCAFEBABF) and len(head) >= 8:
+        nfat = struct.unpack('>I', head[4:8])[0]
+        if 1 <= nfat <= 16:
+            entry_size = 32 if magic_be == 0xCAFEBABF else 20
+            for idx in range(nfat):
+                off = 8 + idx * entry_size
+                if off + 4 <= len(head):
+                    cputype = struct.unpack('>I', head[off:off + 4])[0]
+                    mapped = _map_macho_cputype(cputype)
+                    if mapped and mapped not in arches:
+                        arches.append(mapped)
+    return arches
+
+
+def _resolve_bundle_executable(bundle_path):
+    if not os.path.isdir(bundle_path):
+        return None
+    plist_path = os.path.join(bundle_path, 'Contents', 'Info.plist')
+    macos_dir = os.path.join(bundle_path, 'Contents', 'MacOS')
+    if os.path.isfile(plist_path):
+        try:
+            with open(plist_path, 'rb') as f:
+                plist_data = plistlib.load(f)
+            exe_name = plist_data.get('CFBundleExecutable')
+            if isinstance(exe_name, str) and exe_name.strip():
+                cand = os.path.join(macos_dir, exe_name.strip())
+                if os.path.isfile(cand):
+                    return cand
+        except Exception:
+            pass
+    if os.path.isdir(macos_dir):
+        try:
+            for entry in sorted(os.scandir(macos_dir), key=lambda e: e.name.lower()):
+                if entry.is_file(follow_symlinks=True):
+                    return entry.path
+        except Exception:
+            pass
+    return None
+
+
+def inspect_binary_arch(file_path):
+    target = _resolve_bundle_executable(file_path) if os.path.isdir(file_path) else file_path
+    if not target or not os.path.isfile(target):
+        return {'arch': 'unknown', 'arches': [], 'raw': ''}
+
+    arches = inspect_macho_arches(target)
+    raw = ''
+    if not arches or sys.platform == 'darwin':
+        if shutil.which('file'):
+            raw = _run_probe_stdout(['file', '-b', target], timeout=5)
+            low = raw.lower()
+            if not arches:
+                parsed = []
+                if 'arm64' in low:
+                    parsed.append('arm64')
+                if 'x86_64' in low or 'x86-64' in low:
+                    parsed.append('x86_64')
+                if not parsed and ('text executable' in low or 'script' in low):
+                    parsed.append('script')
+                arches = parsed
+
+    if 'arm64' in arches and 'x86_64' in arches:
+        summary = 'universal'
+    elif len(arches) == 1:
+        summary = arches[0]
+    elif arches:
+        summary = arches[0]
+    else:
+        summary = 'unknown'
+
+    return {'arch': summary, 'arches': arches, 'raw': raw}
+
+
+def validate_arch_for_host(arch_info, host_hw):
+    detected = (arch_info or {}).get('arch') or 'unknown'
+    host_arch = (host_hw or {}).get('arch') or 'unknown'
+    if host_arch == 'x86_64' and detected == 'arm64':
+        return {
+            'compatible': False,
+            'rosettaWarning': False,
+            'error': (
+                'Architecture mismatch: this binary is Apple Silicon (arm64) only and cannot run on an Intel (x86_64) Mac. '
+                'Please download the Intel (x86_64) build.'
+            ),
+            'warning': None,
+        }
+    if host_arch == 'arm64' and detected == 'x86_64':
+        return {
+            'compatible': True,
+            'rosettaWarning': True,
+            'error': None,
+            'warning': (
+                'Intel (x86_64) binary detected on Apple Silicon: it will run via Rosetta 2. '
+                'For best speed, download the native arm64 build.'
+            ),
+        }
+    return {
+        'compatible': True,
+        'rosettaWarning': False,
+        'error': None,
+        'warning': None,
+    }
+
+
+def _get_bundle_version(bundle_path):
+    plist_path = os.path.join(bundle_path, 'Contents', 'Info.plist')
+    if os.path.isfile(plist_path):
+        try:
+            with open(plist_path, 'rb') as f:
+                data = plistlib.load(f)
+            short_v = str(data.get('CFBundleShortVersionString') or '').strip()
+            build_v = str(data.get('CFBundleVersion') or '').strip()
+            if short_v and build_v and build_v != short_v:
+                return '{} ({})'.format(short_v, build_v)
+            if short_v or build_v:
+                return short_v or build_v
+        except Exception:
+            pass
+    return 'macOS App Bundle'
+
+
+class _NeedsManualFallbackError(Exception):
+    pass
+
+
+def _is_executable_candidate(path):
+    if not os.path.isfile(path):
+        return False
+    name = os.path.basename(path)
+    if name.startswith('.'):
+        return False
+    lower = name.lower()
+    if lower.endswith('.py') or lower.endswith('.sh') or lower.endswith('.exe'):
+        return True
+    arches = inspect_macho_arches(path)
+    if arches:
+        return True
+    return os.access(path, os.X_OK)
+
+
+def _prepare_mac_executable(target_path):
+    if sys.platform == 'darwin':
+        try:
+            res = subprocess.run(
+                ['xattr', '-cr', target_path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15,
+                check=False,
+            )
+            if res.returncode != 0:
+                err = res.stderr.decode('utf-8', errors='replace').strip()
+                if 'operation not permitted' in err.lower() or 'permission denied' in err.lower():
+                    raise _NeedsManualFallbackError('Gatekeeper xattr -cr requires manual Terminal execution: {}'.format(err))
+        except _NeedsManualFallbackError:
+            raise
+        except Exception:
+            pass
+
+    try:
+        if os.path.isdir(target_path):
+            exe = _resolve_bundle_executable(target_path)
+            if exe and os.path.isfile(exe):
+                os.chmod(exe, os.stat(exe).st_mode | 0o755)
+        elif os.path.isfile(target_path):
+            os.chmod(target_path, os.stat(target_path).st_mode | 0o755)
+    except PermissionError as exc:
+        raise _NeedsManualFallbackError('chmod permission error: {}'.format(exc))
+    except Exception:
+        pass
+
+
+def verify_tool_target(tool_id, target_path, host_hw=None):
+    host_hw = host_hw or detect_host_hardware()
+    if not target_path or not os.path.exists(target_path):
+        return {'verified': False, 'error': 'Registered path does not exist'}
+
+    if tool_id in ('vst3_dir', 'au_dir'):
+        wanted_ext = '.vst3' if tool_id == 'vst3_dir' else '.component'
+        bundles = []
+        if os.path.isdir(target_path) and target_path.lower().endswith(wanted_ext):
+            bundles = [target_path]
+        elif os.path.isdir(target_path):
+            try:
+                for entry in sorted(os.scandir(target_path), key=lambda e: e.name.lower()):
+                    if entry.is_dir(follow_symlinks=True) and entry.name.lower().endswith(wanted_ext):
+                        bundles.append(entry.path)
+            except Exception as exc:
+                return {'verified': False, 'error': str(exc)}
+        if not bundles:
+            return {'verified': False, 'error': 'No {} plugin bundles found'.format(wanted_ext)}
+
+        bundle_arches = []
+        compatible_count = 0
+        rosetta_any = False
+        for bpath in bundles[:40]:
+            ainfo = inspect_binary_arch(bpath)
+            aval = validate_arch_for_host(ainfo, host_hw)
+            bundle_arches.append(ainfo['arch'])
+            if aval['compatible']:
+                compatible_count += 1
+            if aval.get('rosettaWarning'):
+                rosetta_any = True
+
+        if compatible_count == 0:
+            return {
+                'verified': False,
+                'archMismatch': True,
+                'arch': 'arm64',
+                'error': (
+                    'Architecture mismatch: found {} bundle(s), all Apple Silicon (arm64) only on an Intel (x86_64) host.'
+                ).format(len(bundles)),
+            }
+
+        unique_arches = [a for a in dict.fromkeys(bundle_arches) if a and a != 'unknown']
+        summary_arch = unique_arches[0] if len(unique_arches) == 1 else ('universal' if unique_arches else 'unknown')
+        return {
+            'verified': True,
+            'arch': summary_arch,
+            'rosettaWarning': rosetta_any,
+            'warning': (
+                'One or more Intel (x86_64) plugins will run via Rosetta 2 on Apple Silicon.'
+                if rosetta_any else None
+            ),
+            'version': '{} {} bundle{}'.format(len(bundles), wanted_ext, '' if len(bundles) == 1 else 's'),
+            'bundleCount': len(bundles),
+        }
+
+    arch_info = inspect_binary_arch(target_path)
+    arch_val = validate_arch_for_host(arch_info, host_hw)
+    if not arch_val['compatible']:
+        return {
+            'verified': False,
+            'archMismatch': True,
+            'arch': arch_info['arch'],
+            'error': arch_val['error'],
+        }
+
+    if os.path.isdir(target_path) and target_path.lower().endswith('.app'):
+        exe = _resolve_bundle_executable(target_path)
+        if not exe:
+            return {'verified': False, 'error': 'macOS .app bundle is missing Contents/MacOS executable'}
+        return {
+            'verified': True,
+            'arch': arch_info['arch'],
+            'rosettaWarning': arch_val['rosettaWarning'],
+            'warning': arch_val['warning'],
+            'version': _get_bundle_version(target_path),
+            'isAppBundle': True,
+        }
+
+    if not os.path.isfile(target_path):
+        return {'verified': False, 'error': 'Selected tool path is not a binary file'}
+
+    _prepare_mac_executable(target_path)
+    flag_sets = [['-version']] if tool_id in ('ffmpeg', 'ffprobe') else [['--help'], ['--version'], ['-h']]
+    prefix_cmd = [sys.executable, target_path] if target_path.lower().endswith('.py') else [target_path]
+
+    last_err = ''
+    for flags in flag_sets:
+        try:
+            res = subprocess.run(
+                prefix_cmd + flags,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15,
+                check=False,
+            )
+            out_text = (res.stdout.decode('utf-8', errors='replace') + '\n' + res.stderr.decode('utf-8', errors='replace')).strip()
+            first_line = next((ln.strip() for ln in out_text.splitlines() if ln.strip()), '')
+            if res.returncode == 0 or (tool_id in ('demucs', 'matchering') and res.returncode == 2 and first_line):
+                return {
+                    'verified': True,
+                    'arch': arch_info['arch'],
+                    'rosettaWarning': arch_val['rosettaWarning'],
+                    'warning': arch_val['warning'],
+                    'version': (first_line[:140] or 'Verified'),
+                    'isAppBundle': False,
+                }
+            last_err = first_line or 'Exited with code {}'.format(res.returncode)
+        except PermissionError as exc:
+            raise _NeedsManualFallbackError('Permission denied executing {}: {}'.format(target_path, exc))
+        except Exception as exc:
+            last_err = str(exc)
+
+    return {
+        'verified': False,
+        'arch': arch_info['arch'],
+        'error': 'Verification failed: {}'.format(last_err or 'Unable to run binary'),
+    }
+
+
 def find_binary(name):
+    paths = get_local_tools_paths()
+    reg_file = paths['registryFile']
+    try:
+        if os.path.isfile(reg_file):
+            with tool_registry_lock:
+                with open(reg_file, 'r', encoding='utf-8') as f:
+                    reg = json.load(f)
+            entry = ((reg.get('tools') or {}).get(name)) if isinstance(reg, dict) else None
+            if isinstance(entry, dict) and entry.get('path') and os.path.isfile(str(entry['path'])):
+                return str(entry['path'])
+    except Exception:
+        pass
+
+    local_names = [name + '.exe', name] if sys.platform == 'win32' else [name]
+    for lname in local_names:
+        cand = os.path.join(paths['binDir'], lname)
+        if os.path.isfile(cand):
+            return cand
+
     candidates = [
         '/opt/homebrew/bin/' + name,
         '/usr/local/bin/' + name,
@@ -226,8 +808,519 @@ def find_binary(name):
     return found if found else None
 
 
-ffmpeg_path = find_binary('ffmpeg')
-ffprobe_path = find_binary('ffprobe')
+ffmpeg_path = None
+ffprobe_path = None
+rife_path = None
+rife_model_dir = None
+
+
+def refresh_tool_binaries(reprobe_hw=False):
+    global ffmpeg_path, ffprobe_path, rife_path, rife_model_dir
+    prev_ffmpeg = ffmpeg_path
+    ffmpeg_path = find_binary('ffmpeg')
+    ffprobe_path = find_binary('ffprobe')
+    rife_path = find_rife_binary()
+    rife_model_dir = find_rife_model_dir(rife_path)
+    if reprobe_hw and ffmpeg_path and ffmpeg_path != prev_ffmpeg:
+        probe_hardware_encoders()
+
+
+def _detect_default_tool_entry(tool_id, host_hw):
+    if tool_id in ('ffmpeg', 'ffprobe'):
+        p = find_binary(tool_id)
+        if not p:
+            return None
+        ainfo = inspect_binary_arch(p)
+        aval = validate_arch_for_host(ainfo, host_hw)
+        return {
+            'tool': tool_id,
+            'path': p,
+            'source': 'local_tools' if os.path.abspath(p).startswith(get_local_tools_paths()['root'] + os.sep) else 'system',
+            'arch': ainfo['arch'],
+            'rosettaWarning': aval.get('rosettaWarning', False),
+            'warning': aval.get('warning'),
+            'version': 'Detected on host',
+            'verified': bool(aval['compatible']),
+            'registeredAt': None,
+        }
+    if tool_id in ('demucs', 'matchering'):
+        names = ['demucs-mlx', 'demucs'] if tool_id == 'demucs' else ['matchering', 'mg']
+        for nm in names:
+            p = find_binary(nm)
+            if p:
+                ainfo = inspect_binary_arch(p)
+                aval = validate_arch_for_host(ainfo, host_hw)
+                return {
+                    'tool': tool_id,
+                    'path': p,
+                    'source': 'local_tools' if os.path.abspath(p).startswith(get_local_tools_paths()['root'] + os.sep) else 'system',
+                    'arch': ainfo['arch'],
+                    'rosettaWarning': aval.get('rosettaWarning', False),
+                    'warning': aval.get('warning'),
+                    'version': 'Detected on host',
+                    'verified': bool(aval['compatible']),
+                    'registeredAt': None,
+                }
+    if tool_id in ('vst3_dir', 'au_dir'):
+        std_dir = (
+            os.path.join(get_home_dir(), 'Library', 'Audio', 'Plug-Ins', 'VST3')
+            if tool_id == 'vst3_dir'
+            else os.path.join(get_home_dir(), 'Library', 'Audio', 'Plug-Ins', 'Components')
+        )
+        if os.path.isdir(std_dir):
+            ver = verify_tool_target(tool_id, std_dir, host_hw)
+            if ver.get('verified'):
+                return {
+                    'tool': tool_id,
+                    'path': std_dir,
+                    'source': 'system',
+                    'arch': ver.get('arch', 'unknown'),
+                    'rosettaWarning': bool(ver.get('rosettaWarning')),
+                    'warning': ver.get('warning'),
+                    'version': ver.get('version'),
+                    'bundleCount': ver.get('bundleCount', 0),
+                    'verified': True,
+                    'registeredAt': None,
+                }
+    return None
+
+
+def build_tool_registry_snapshot(run_live_verify=False):
+    host_hw = detect_host_hardware()
+    reg = load_tool_registry()
+    reg_tools = reg.get('tools') or {}
+    out_tools = {}
+    for slot in TOOL_SLOTS:
+        entry = reg_tools.get(slot)
+        if isinstance(entry, dict) and entry.get('path'):
+            e_copy = copy.deepcopy(entry)
+            target_p = str(e_copy['path'])
+            if not os.path.exists(target_p):
+                e_copy['verified'] = False
+                e_copy['error'] = 'Registered path no longer exists on disk'
+            elif run_live_verify:
+                try:
+                    ver = verify_tool_target(slot, target_p, host_hw)
+                    e_copy.update(ver)
+                except _NeedsManualFallbackError as exc:
+                    e_copy['verified'] = False
+                    e_copy['error'] = str(exc)
+            out_tools[slot] = e_copy
+        else:
+            detected = _detect_default_tool_entry(slot, host_hw)
+            out_tools[slot] = detected or {
+                'tool': slot,
+                'path': None,
+                'source': None,
+                'arch': None,
+                'rosettaWarning': False,
+                'warning': None,
+                'version': None,
+                'verified': False,
+                'registeredAt': None,
+            }
+    return {
+        'hostHardware': host_hw,
+        'localToolsDir': get_local_tools_paths()['root'],
+        'tools': out_tools,
+    }
+
+
+def _extract_archive_to_dir(src_archive, extract_dir):
+    os.makedirs(extract_dir, exist_ok=True)
+    lower = src_archive.lower()
+    if lower.endswith('.zip'):
+        if sys.platform == 'darwin' and shutil.which('ditto'):
+            res = subprocess.run(
+                ['ditto', '-xk', src_archive, extract_dir],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=120,
+                check=False,
+            )
+            if res.returncode == 0:
+                return
+        with zipfile.ZipFile(src_archive, 'r') as zf:
+            root_real = os.path.realpath(extract_dir)
+            for info in zf.infolist():
+                norm = info.filename.replace('\\', '/').lstrip('./')
+                if not norm or norm.startswith('__MACOSX/') or os.path.basename(norm).startswith('._'):
+                    continue
+                parts = [p for p in norm.split('/') if p]
+                if any(p in ('.', '..') for p in parts):
+                    continue
+                dest = os.path.realpath(os.path.join(root_real, *parts))
+                if dest != root_real and not dest.startswith(root_real + os.sep):
+                    raise ValueError('Unsafe path inside ZIP archive')
+                if info.is_dir():
+                    os.makedirs(dest, exist_ok=True)
+                else:
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    with zf.open(info, 'r') as src_f, open(dest, 'wb') as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+                    unix_mode = (info.external_attr >> 16) & 0o777
+                    if unix_mode:
+                        try:
+                            os.chmod(dest, unix_mode)
+                        except Exception:
+                            pass
+        return
+
+    if lower.endswith(('.tar.gz', '.tgz', '.tar.xz', '.tar.bz2', '.tar')):
+        root_real = os.path.realpath(extract_dir)
+        with tarfile.open(src_archive, 'r:*') as tf:
+            for member in tf.getmembers():
+                norm = (member.name or '').replace('\\', '/').lstrip('./')
+                if not norm or norm.startswith('__MACOSX/') or os.path.basename(norm).startswith('._'):
+                    continue
+                parts = [p for p in norm.split('/') if p]
+                if any(p in ('.', '..') for p in parts) or os.path.isabs(member.name):
+                    continue
+                dest = os.path.realpath(os.path.join(root_real, *parts))
+                if dest != root_real and not dest.startswith(root_real + os.sep):
+                    raise ValueError('Unsafe path inside TAR archive')
+                if member.isdir():
+                    os.makedirs(dest, exist_ok=True)
+                elif member.isfile():
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    src_f = tf.extractfile(member)
+                    if src_f:
+                        with src_f, open(dest, 'wb') as dst_f:
+                            shutil.copyfileobj(src_f, dst_f)
+                        if member.mode:
+                            try:
+                                os.chmod(dest, member.mode & 0o777)
+                            except Exception:
+                                pass
+        return
+
+    if lower.endswith('.7z'):
+        for cmd_name in ('7zz', '7z', '7za', 'unar'):
+            exe = shutil.which(cmd_name)
+            if not exe:
+                continue
+            args = [exe, '-o' + extract_dir, src_archive] if cmd_name == 'unar' else [exe, 'x', '-y', '-o' + extract_dir, src_archive]
+            res = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, check=False)
+            if res.returncode == 0:
+                return
+        raise _NeedsManualFallbackError('No .7z extractor (7z/7zz/unar) is installed for automated extraction.')
+
+    if lower.endswith('.dmg'):
+        if sys.platform != 'darwin' or not shutil.which('hdiutil'):
+            raise _NeedsManualFallbackError('DMG mounting requires macOS hdiutil.')
+        mount_point = None
+        try:
+            att = subprocess.run(
+                ['hdiutil', 'attach', '-nobrowse', '-readonly', '-plist', src_archive],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=60,
+                check=False,
+            )
+            if att.returncode != 0:
+                raise _NeedsManualFallbackError('Failed to mount DMG via hdiutil.')
+            plist = plistlib.loads(att.stdout)
+            for ent in plist.get('system-entities') or []:
+                mp = ent.get('mount-point')
+                if isinstance(mp, str) and mp and os.path.isdir(mp):
+                    mount_point = mp
+                    break
+            if not mount_point:
+                raise _NeedsManualFallbackError('Could not locate mounted DMG volume path.')
+            for item in os.scandir(mount_point):
+                if item.name.startswith('.') or item.name == 'Applications':
+                    continue
+                dest = os.path.join(extract_dir, item.name)
+                if item.is_dir(follow_symlinks=False):
+                    subprocess.run(['ditto', item.path, dest], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False)
+                elif item.is_file(follow_symlinks=False):
+                    shutil.copy2(item.path, dest)
+        finally:
+            if mount_point:
+                subprocess.run(['hdiutil', 'detach', mount_point, '-force'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+        return
+
+    raise ValueError('Unsupported archive format: {}'.format(os.path.basename(src_archive)))
+
+
+def _scan_tree_for_tools(root_dir):
+    found_files = []
+    found_bundles = []
+
+    def walk(cur, depth):
+        if depth > 5 or not os.path.isdir(cur):
+            return
+        try:
+            entries = sorted(os.scandir(cur), key=lambda e: e.name.lower())
+        except Exception:
+            return
+        for entry in entries:
+            if entry.name.startswith('.') or entry.name == '__MACOSX':
+                continue
+            low = entry.name.lower()
+            if entry.is_dir(follow_symlinks=True):
+                if low.endswith(('.app', '.vst3', '.component')):
+                    found_bundles.append(entry.path)
+                elif not low.endswith('.framework'):
+                    walk(entry.path, depth + 1)
+            elif entry.is_file(follow_symlinks=True):
+                found_files.append(entry.path)
+
+    walk(root_dir, 0)
+    return found_files, found_bundles
+
+
+def _pick_tool_artifact(tool_id, files, bundles):
+    def match_name(path, target_names):
+        base = os.path.basename(path).lower()
+        stem = base[:-4] if base.endswith('.exe') else base
+        return stem in target_names or base in target_names
+
+    if tool_id == 'ffmpeg':
+        cand = next((f for f in files if match_name(f, {'ffmpeg'})), None)
+        if not cand and len(files) == 1:
+            cand = files[0]
+        return cand
+    if tool_id == 'ffprobe':
+        cand = next((f for f in files if match_name(f, {'ffprobe'})), None)
+        if not cand and len(files) == 1:
+            cand = files[0]
+        return cand
+    if tool_id == 'demucs':
+        cand = next((f for f in files if match_name(f, {'demucs-mlx', 'demucs', 'demucs.py'})), None)
+        if not cand:
+            cand = next((b for b in bundles if b.lower().endswith('.app') and ('uvr' in b.lower() or 'vocal' in b.lower() or 'demucs' in b.lower())), None)
+        if not cand:
+            cand = next((b for b in bundles if b.lower().endswith('.app')), None)
+        if not cand:
+            exes = [f for f in files if _is_executable_candidate(f)]
+            cand = exes[0] if len(exes) == 1 else (files[0] if len(files) == 1 else None)
+        return cand
+    if tool_id == 'matchering':
+        cand = next((f for f in files if match_name(f, {'matchering', 'mg', 'matchering.py'})), None)
+        if not cand:
+            exes = [f for f in files if _is_executable_candidate(f)]
+            cand = exes[0] if len(exes) == 1 else (files[0] if len(files) == 1 else None)
+        return cand
+    if tool_id == 'vst3_dir':
+        return [b for b in bundles if b.lower().endswith('.vst3')]
+    if tool_id == 'au_dir':
+        return [b for b in bundles if b.lower().endswith('.component')]
+    return None
+
+
+def _install_tool_artifact(tool_id, artifact_path, orig_filename=''):
+    paths = get_local_tools_paths()
+    os.makedirs(paths['binDir'], exist_ok=True)
+    os.makedirs(paths['appsDir'], exist_ok=True)
+    os.makedirs(paths['pluginsDir'], exist_ok=True)
+
+    if os.path.isdir(artifact_path):
+        leaf = os.path.basename(artifact_path.rstrip('/\\'))
+        if tool_id in ('vst3_dir', 'au_dir'):
+            dest_root = os.path.join(paths['pluginsDir'], 'vst3' if tool_id == 'vst3_dir' else 'au')
+            os.makedirs(dest_root, exist_ok=True)
+            dest = os.path.join(dest_root, leaf)
+        else:
+            dest = os.path.join(paths['appsDir'], leaf)
+        if os.path.abspath(artifact_path) != os.path.abspath(dest):
+            if os.path.exists(dest):
+                shutil.rmtree(dest, ignore_errors=True)
+            copy_dir_recursive(artifact_path, dest)
+        _prepare_mac_executable(dest)
+        return dest
+
+    leaf_name = os.path.basename(artifact_path)
+    low = leaf_name.lower()
+    if tool_id in ('ffmpeg', 'ffprobe'):
+        ext = '.exe' if (low.endswith('.exe') or (sys.platform == 'win32' and '.exe' in (orig_filename or '').lower())) else ''
+        target_name = tool_id + ext
+    else:
+        safe_leaf = sanitize_filename_component(leaf_name).strip() or tool_id
+        target_name = safe_leaf
+        if safe_leaf.startswith('gcut_tool_'):
+            clean_orig = sanitize_filename_component(os.path.basename(orig_filename or tool_id)).strip()
+            target_name = clean_orig or tool_id
+
+    dest = os.path.join(paths['binDir'], target_name)
+    if os.path.abspath(artifact_path) != os.path.abspath(dest):
+        shutil.copy2(artifact_path, dest)
+    _prepare_mac_executable(dest)
+    return dest
+
+
+def _register_and_verify_single_tool(tool_id, artifact_path, orig_filename='', source_kind='local_tools', direct_dir=False):
+    host_hw = detect_host_hardware()
+    if direct_dir:
+        dest_path = os.path.abspath(artifact_path)
+        _prepare_mac_executable(dest_path)
+        cleanup_on_fail = False
+    else:
+        dest_path = _install_tool_artifact(tool_id, artifact_path, orig_filename=orig_filename)
+        cleanup_on_fail = True
+
+    try:
+        ver = verify_tool_target(tool_id, dest_path, host_hw)
+    except _NeedsManualFallbackError:
+        if cleanup_on_fail and os.path.exists(dest_path) and os.path.isdir(dest_path) is False:
+            try:
+                os.unlink(dest_path)
+            except Exception:
+                pass
+        raise
+
+    if not ver.get('verified'):
+        if cleanup_on_fail:
+            try:
+                if os.path.isdir(dest_path):
+                    shutil.rmtree(dest_path, ignore_errors=True)
+                elif os.path.isfile(dest_path):
+                    os.unlink(dest_path)
+            except Exception:
+                pass
+        return None, ver
+
+    reg = load_tool_registry()
+    reg_tools = reg.setdefault('tools', {})
+    record = {
+        'tool': tool_id,
+        'path': dest_path,
+        'source': source_kind,
+        'arch': ver.get('arch', 'unknown'),
+        'rosettaWarning': bool(ver.get('rosettaWarning')),
+        'warning': ver.get('warning'),
+        'version': ver.get('version'),
+        'isAppBundle': bool(ver.get('isAppBundle')),
+        'bundleCount': ver.get('bundleCount'),
+        'verified': True,
+        'registeredAt': iso_now(),
+    }
+    reg_tools[tool_id] = record
+    save_tool_registry_atomic(reg)
+    return record, ver
+
+
+def process_tool_registration_source(tool_id, source_path, orig_filename=''):
+    if tool_id not in TOOL_SLOTS:
+        raise ValueError('Unknown tool slot: {}'.format(tool_id))
+
+    host_hw = detect_host_hardware()
+    clean_name = orig_filename or os.path.basename(source_path)
+    low = clean_name.lower()
+    is_archive = any(low.endswith(ext) for ext in ('.zip', '.tar.gz', '.tgz', '.tar.xz', '.tar.bz2', '.tar', '.7z', '.dmg'))
+    tmp_extract = None
+
+    try:
+        if os.path.isdir(source_path):
+            if tool_id in ('vst3_dir', 'au_dir'):
+                wanted_ext = '.vst3' if tool_id == 'vst3_dir' else '.component'
+                if source_path.lower().endswith(wanted_ext):
+                    rec, ver = _register_and_verify_single_tool(tool_id, source_path, orig_filename=clean_name)
+                    if not rec:
+                        return {'ok': False, 'status': 400, 'error': ver.get('error'), 'archMismatch': bool(ver.get('archMismatch')), 'detectedArch': ver.get('arch'), 'hostHardware': host_hw}
+                    target_dir = os.path.dirname(rec['path'])
+                    ver_dir = verify_tool_target(tool_id, target_dir, host_hw)
+                    rec['path'] = target_dir
+                    rec['bundleCount'] = ver_dir.get('bundleCount', 1)
+                    rec['version'] = ver_dir.get('version') or rec.get('version')
+                    reg = load_tool_registry()
+                    reg.setdefault('tools', {})[tool_id] = rec
+                    save_tool_registry_atomic(reg)
+                else:
+                    rec, ver = _register_and_verify_single_tool(tool_id, source_path, orig_filename=clean_name, source_kind='linked_dir', direct_dir=True)
+                    if not rec:
+                        return {'ok': False, 'status': 400, 'error': ver.get('error'), 'archMismatch': bool(ver.get('archMismatch')), 'detectedArch': ver.get('arch'), 'hostHardware': host_hw}
+                refresh_tool_binaries(reprobe_hw=False)
+                return {'ok': True, 'entry': rec, 'hostHardware': host_hw, 'registry': build_tool_registry_snapshot()}
+
+            if source_path.lower().endswith('.app'):
+                rec, ver = _register_and_verify_single_tool(tool_id, source_path, orig_filename=clean_name)
+                if not rec:
+                    return {'ok': False, 'status': 400, 'error': ver.get('error'), 'archMismatch': bool(ver.get('archMismatch')), 'detectedArch': ver.get('arch'), 'hostHardware': host_hw}
+                refresh_tool_binaries(reprobe_hw=False)
+                return {'ok': True, 'entry': rec, 'hostHardware': host_hw, 'registry': build_tool_registry_snapshot()}
+
+            files, bundles = _scan_tree_for_tools(source_path)
+            artifact = _pick_tool_artifact(tool_id, files, bundles)
+            if not artifact:
+                return {'ok': False, 'status': 400, 'error': 'No matching {} executable found inside folder.'.format(tool_id)}
+            rec, ver = _register_and_verify_single_tool(tool_id, artifact, orig_filename=os.path.basename(artifact))
+            if not rec:
+                return {'ok': False, 'status': 400, 'error': ver.get('error'), 'archMismatch': bool(ver.get('archMismatch')), 'detectedArch': ver.get('arch'), 'hostHardware': host_hw}
+            refresh_tool_binaries(reprobe_hw=(tool_id == 'ffmpeg'))
+            return {'ok': True, 'entry': rec, 'hostHardware': host_hw, 'registry': build_tool_registry_snapshot()}
+
+        companion_tool = None
+        if is_archive:
+            tmp_extract = tempfile.mkdtemp(prefix='gcut_tool_ext_')
+            _extract_archive_to_dir(source_path, tmp_extract)
+            files, bundles = _scan_tree_for_tools(tmp_extract)
+            artifact = _pick_tool_artifact(tool_id, files, bundles)
+            if tool_id in ('vst3_dir', 'au_dir'):
+                if not artifact:
+                    return {'ok': False, 'status': 400, 'error': 'No plugin bundles found in archive.'}
+                last_rec = None
+                for bpath in artifact:
+                    rec, ver = _register_and_verify_single_tool(tool_id, bpath, orig_filename=os.path.basename(bpath))
+                    if not rec and ver.get('archMismatch'):
+                        return {'ok': False, 'status': 400, 'error': ver.get('error'), 'archMismatch': True, 'detectedArch': ver.get('arch'), 'hostHardware': host_hw}
+                    if rec:
+                        last_rec = rec
+                if not last_rec:
+                    return {'ok': False, 'status': 400, 'error': 'Failed to register plugin bundle(s) from archive.'}
+                plugin_root = os.path.dirname(last_rec['path'])
+                ver_dir = verify_tool_target(tool_id, plugin_root, host_hw)
+                last_rec['path'] = plugin_root
+                last_rec['bundleCount'] = ver_dir.get('bundleCount', 1)
+                last_rec['version'] = ver_dir.get('version')
+                reg = load_tool_registry()
+                reg.setdefault('tools', {})[tool_id] = last_rec
+                save_tool_registry_atomic(reg)
+                return {'ok': True, 'entry': last_rec, 'hostHardware': host_hw, 'registry': build_tool_registry_snapshot()}
+
+            if not artifact:
+                return {'ok': False, 'status': 400, 'error': 'Could not locate {} binary inside archive {}'.format(tool_id, clean_name)}
+            rec, ver = _register_and_verify_single_tool(tool_id, artifact, orig_filename=os.path.basename(artifact))
+            if not rec:
+                return {'ok': False, 'status': 400, 'error': ver.get('error'), 'archMismatch': bool(ver.get('archMismatch')), 'detectedArch': ver.get('arch'), 'hostHardware': host_hw}
+
+            if tool_id in ('ffmpeg', 'ffprobe'):
+                other_id = 'ffprobe' if tool_id == 'ffmpeg' else 'ffmpeg'
+                other_art = _pick_tool_artifact(other_id, files, bundles)
+                if other_art:
+                    other_rec, _ = _register_and_verify_single_tool(other_id, other_art, orig_filename=os.path.basename(other_art))
+                    if other_rec:
+                        companion_tool = other_id
+        else:
+            if tool_id in ('vst3_dir', 'au_dir'):
+                return {'ok': False, 'status': 400, 'error': 'Select a .vst3 / .component bundle, plugin folder, or archive for {}.'.format(tool_id)}
+            rec, ver = _register_and_verify_single_tool(tool_id, source_path, orig_filename=clean_name)
+            if not rec:
+                return {'ok': False, 'status': 400, 'error': ver.get('error'), 'archMismatch': bool(ver.get('archMismatch')), 'detectedArch': ver.get('arch'), 'hostHardware': host_hw}
+
+        refresh_tool_binaries(reprobe_hw=(tool_id == 'ffmpeg' or companion_tool == 'ffmpeg'))
+        return {
+            'ok': True,
+            'entry': rec,
+            'companionRegistered': companion_tool,
+            'hostHardware': host_hw,
+            'registry': build_tool_registry_snapshot(),
+        }
+    except _NeedsManualFallbackError as exc:
+        return {
+            'ok': False,
+            'status': 422,
+            'needsManualFallback': True,
+            'filename': clean_name,
+            'tool': tool_id,
+            'error': str(exc),
+            'hostHardware': host_hw,
+        }
+    finally:
+        if tmp_extract and os.path.isdir(tmp_extract):
+            shutil.rmtree(tmp_extract, ignore_errors=True)
 
 
 def find_rife_binary():
@@ -278,8 +1371,7 @@ def find_rife_model_dir(rife_bin=None):
     return None
 
 
-rife_path = find_rife_binary()
-rife_model_dir = find_rife_model_dir(rife_path)
+refresh_tool_binaries(reprobe_hw=False)
 
 hw_lock = threading.Lock()
 hw_support = {
@@ -2975,6 +4067,569 @@ def _enqueue_source_interpolation(paths_obj, source, engine):
 
 
 # ---------------------------------------------------------------------------
+# Integrated Hardware-Aware Song Mastering Pipeline (5 Stages)
+# ---------------------------------------------------------------------------
+
+MASTER_PRESETS = {
+    'streaming': {
+        'label': 'Streaming Modern (-14 LUFS)',
+        'targetLufs': -14.0,
+        'truePeak': -1.0,
+        'targetLra': 11.0,
+        'hpHz': 30.0,
+        'lowMidCutDb': -1.5,
+        'presenceDb': 1.5,
+        'airDb': 1.5,
+        'stereoWidthPct': 112.0,
+        'monoBassEnabled': True,
+        'compThresholdDb': -16.0,
+        'compRatio': 2.0,
+        'compAttackMs': 35.0,
+        'compReleaseMs': 180.0,
+        'warmthPct': 18.0,
+    },
+    'broadcast': {
+        'label': 'Broadcast / Cinema (-16 LUFS)',
+        'targetLufs': -16.0,
+        'truePeak': -1.0,
+        'targetLra': 11.0,
+        'hpHz': 35.0,
+        'lowMidCutDb': -2.0,
+        'presenceDb': 1.0,
+        'airDb': 0.8,
+        'stereoWidthPct': 105.0,
+        'monoBassEnabled': True,
+        'compThresholdDb': -18.0,
+        'compRatio': 1.8,
+        'compAttackMs': 40.0,
+        'compReleaseMs': 220.0,
+        'warmthPct': 10.0,
+    },
+    'acoustic': {
+        'label': 'Dynamic Acoustic (-18 LUFS)',
+        'targetLufs': -18.0,
+        'truePeak': -1.0,
+        'targetLra': 13.0,
+        'hpHz': 28.0,
+        'lowMidCutDb': -0.8,
+        'presenceDb': 0.6,
+        'airDb': 1.0,
+        'stereoWidthPct': 108.0,
+        'monoBassEnabled': True,
+        'compThresholdDb': -20.0,
+        'compRatio': 1.5,
+        'compAttackMs': 50.0,
+        'compReleaseMs': 260.0,
+        'warmthPct': 8.0,
+    },
+    'custom': {
+        'label': 'Custom',
+    },
+}
+
+
+def _clamp_num(val, lo, hi, default):
+    num = to_number(val, default)
+    return max(float(lo), min(float(hi), float(num)))
+
+
+def normalize_master_settings(raw, preset_name=None):
+    """Normalize mastering DSP and loudness parameters against a baseline preset."""
+    raw_dict = raw if isinstance(raw, dict) else {}
+    raw_preset = str(preset_name or raw_dict.get('preset') or 'streaming').strip().lower()
+    if raw_preset not in MASTER_PRESETS:
+        raw_preset = 'streaming'
+    base_key = 'streaming' if raw_preset == 'custom' else raw_preset
+    base = dict(MASTER_PRESETS[base_key])
+    base['preset'] = raw_preset
+
+    def pick(key, lo, hi):
+        val = raw_dict.get(key, base[key])
+        return round(_clamp_num(val, lo, hi, base[key]), 2)
+
+    mono_raw = raw_dict.get('monoBassEnabled', base['monoBassEnabled'])
+    mono_enabled = bool(mono_raw) if not isinstance(mono_raw, str) else mono_raw.strip().lower() in ('1', 'true', 'yes', 'on')
+
+    return {
+        'preset': raw_preset,
+        'targetLufs': pick('targetLufs', -24.0, -8.0),
+        'truePeak': pick('truePeak', -3.0, -0.2),
+        'targetLra': pick('targetLra', 5.0, 18.0),
+        'hpHz': pick('hpHz', 0.0, 120.0),
+        'lowMidCutDb': pick('lowMidCutDb', -6.0, 3.0),
+        'presenceDb': pick('presenceDb', -4.0, 6.0),
+        'airDb': pick('airDb', -4.0, 6.0),
+        'stereoWidthPct': pick('stereoWidthPct', 50.0, 160.0),
+        'monoBassEnabled': mono_enabled,
+        'compThresholdDb': pick('compThresholdDb', -36.0, -4.0),
+        'compRatio': pick('compRatio', 1.0, 6.0),
+        'compAttackMs': pick('compAttackMs', 5.0, 120.0),
+        'compReleaseMs': pick('compReleaseMs', 40.0, 600.0),
+        'warmthPct': pick('warmthPct', 0.0, 100.0),
+    }
+
+
+def normalize_stem_gains(raw):
+    d = raw if isinstance(raw, dict) else {}
+    return {
+        k: round(_clamp_num(d.get(k, 0.0), -24.0, 12.0, 0.0), 2)
+        for k in ('vocals', 'drums', 'bass', 'other')
+    }
+
+
+def parse_loudnorm_json(stderr_text):
+    """Extract finite loudnorm EBU R128 JSON measurements from FFmpeg stderr."""
+    text = str(stderr_text or '')
+    matches = re.findall(r'\{[^{}]*"(?:input_i|output_i)"[^{}]*\}', text, flags=re.DOTALL)
+    if not matches:
+        return None
+    try:
+        parsed = json.loads(matches[-1])
+    except Exception:
+        return None
+
+    def num_or_none(key):
+        val = parsed.get(key)
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            f = float(val)
+            return round(f, 3) if math.isfinite(f) else None
+        except Exception:
+            return None
+
+    return {
+        'input_i': num_or_none('input_i'),
+        'input_tp': num_or_none('input_tp'),
+        'input_lra': num_or_none('input_lra'),
+        'input_thresh': num_or_none('input_thresh'),
+        'output_i': num_or_none('output_i'),
+        'output_tp': num_or_none('output_tp'),
+        'output_lra': num_or_none('output_lra'),
+        'output_thresh': num_or_none('output_thresh'),
+        'target_offset': num_or_none('target_offset'),
+    }
+
+
+def build_master_dsp_filter_complex(settings):
+    """Build Stage-3 FFmpeg filter_complex graph (EQ, stereo/mono-bass, compression, warmth, limiter)."""
+    s = normalize_master_settings(settings)
+    eq_parts = []
+    if s['hpHz'] > 0.5:
+        eq_parts.append('highpass=f={}'.format(fmt_num_trim(s['hpHz'], 1)))
+    if abs(s['lowMidCutDb']) >= 0.05:
+        eq_parts.append('equalizer=f=250:width_type=q:w=1.2:g={}'.format(fmt_num_trim(s['lowMidCutDb'], 2)))
+    if abs(s['presenceDb']) >= 0.05:
+        eq_parts.append('equalizer=f=3000:width_type=q:w=1.0:g={}'.format(fmt_num_trim(s['presenceDb'], 2)))
+    if abs(s['airDb']) >= 0.05:
+        eq_parts.append('treble=f=10000:g={}'.format(fmt_num_trim(s['airDb'], 2)))
+
+    width_ratio = max(0.015625, min(4.0, s['stereoWidthPct'] / 100.0))
+    if s['monoBassEnabled']:
+        pre = ','.join(eq_parts) if eq_parts else 'anull'
+        head_graph = (
+            '[0:a]{},asplit=2[mlow][mhigh];'
+            '[mlow]lowpass=f=120,stereotools=slev=0.015625[mlowm];'
+            '[mhigh]highpass=f=120,stereotools=slev={}[mhighw];'
+            '[mlowm][mhighw]amix=inputs=2:normalize=0:dropout_transition=0'
+        ).format(pre, fmt_num_trim(width_ratio, 4))
+    else:
+        chain = list(eq_parts)
+        if abs(s['stereoWidthPct'] - 100.0) >= 0.5:
+            chain.append('stereotools=slev={}'.format(fmt_num_trim(width_ratio, 4)))
+        head_graph = '[0:a]' + (','.join(chain) if chain else 'anull')
+
+    post_parts = []
+    if s['compRatio'] > 1.05:
+        thresh_lin = max(0.001, min(1.0, 10.0 ** (s['compThresholdDb'] / 20.0)))
+        post_parts.append(
+            'acompressor=threshold={:.6f}:ratio={}:attack={}:release={}:knee=2.5:makeup=1'.format(
+                thresh_lin,
+                fmt_num_trim(s['compRatio'], 2),
+                fmt_num_trim(s['compAttackMs'], 1),
+                fmt_num_trim(s['compReleaseMs'], 1),
+            )
+        )
+    if s['warmthPct'] > 0.5:
+        soft_thresh = max(0.55, min(1.0, 1.0 - (s['warmthPct'] / 100.0) * 0.40))
+        post_parts.append(
+            'asoftclip=type=tanh:threshold={:.4f}:output=1:oversample=2'.format(soft_thresh)
+        )
+    limit_lin = max(0.0625, min(1.0, 10.0 ** (s['truePeak'] / 20.0)))
+    post_parts.append('alimiter=limit={:.6f}:attack=5:release=50:level=0'.format(limit_lin))
+
+    return '{},{}[outa]'.format(head_graph, ','.join(post_parts))
+
+
+def _run_ffmpeg_master_cmd(args, timeout_sec=600):
+    if not ffmpeg_path:
+        raise RuntimeError('FFmpeg binary is not available')
+    res = subprocess.run(
+        [ffmpeg_path] + args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout_sec,
+        check=False,
+    )
+    stderr_text = (res.stderr or b'').decode('utf-8', errors='replace')
+    if res.returncode != 0:
+        tail = '\n'.join(stderr_text.strip().splitlines()[-10:])
+        raise RuntimeError('FFmpeg mastering command failed (code {}): {}'.format(res.returncode, tail or 'unknown error'))
+    return stderr_text
+
+
+def _encode_mastered_audio_file(stage4_wav, out_path, target_fmt):
+    fmt = str(target_fmt or 'm4a').strip().lower()
+    if fmt not in ALLOWED_MASTER_FORMATS:
+        fmt = 'm4a'
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    tmp_path = '{}.tmp_{}.{}'.format(os.path.splitext(out_path)[0], secrets.token_hex(4), fmt)
+    try:
+        if fmt == 'mp3':
+            codec_args = ['-c:a', 'libmp3lame', '-b:a', '320k', '-ar', '48000', '-ac', '2']
+        elif fmt == 'wav':
+            codec_args = ['-c:a', 'pcm_s24le', '-ar', '48000', '-ac', '2']
+        else:
+            codec_args = ['-c:a', 'aac', '-b:a', '256k', '-ar', '48000', '-ac', '2', '-movflags', '+faststart']
+        _run_ffmpeg_master_cmd(['-hide_banner', '-loglevel', 'error', '-y', '-i', stage4_wav, '-vn'] + codec_args + [tmp_path])
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+        raise
+    return out_path
+
+
+def _find_demucs_stems_in_dir(root_dir):
+    found = {}
+    targets = {'vocals.wav': 'vocals', 'drums.wav': 'drums', 'bass.wav': 'bass', 'other.wav': 'other'}
+    for cur, _dirs, files in os.walk(root_dir):
+        for fn in files:
+            key = targets.get(fn.lower())
+            if key and key not in found:
+                found[key] = os.path.join(cur, fn)
+    return found
+
+
+def _update_master_job(job_id, **fields):
+    with master_jobs_lock:
+        j = master_jobs.get(job_id)
+        if j is not None:
+            j.update(fields)
+
+
+def _master_measure_loudnorm(wav_path, target_lufs, true_peak, target_lra):
+    af = 'loudnorm=I={}:TP={}:LRA={}:print_format=json'.format(
+        fmt_num_trim(target_lufs, 2),
+        fmt_num_trim(true_peak, 2),
+        fmt_num_trim(target_lra, 2),
+    )
+    stderr_text = _run_ffmpeg_master_cmd([
+        '-hide_banner', '-nostats', '-i', wav_path, '-vn', '-af', af, '-f', 'null', '-'
+    ])
+    return parse_loudnorm_json(stderr_text)
+
+
+def _run_master_pipeline_worker(job_id, plan):
+    paths_obj = plan['pathsObj']
+    job_dir = plan['jobDir']
+    settings = plan['settings']
+    stem_gains = plan['stemGains']
+    hw = plan['hardware']
+    os.makedirs(job_dir, exist_ok=True)
+    os.makedirs(paths_obj['cacheDir'], exist_ok=True)
+
+    stage1_wav = os.path.join(job_dir, 'stage1_f32.wav')
+    stage2_wav = os.path.join(job_dir, 'stage2_stems_f32.wav')
+    stage2_match_wav = os.path.join(job_dir, 'stage2_match_f32.wav')
+    stage3_wav = os.path.join(job_dir, 'stage3_dsp_f32.wav')
+    stage4_wav = os.path.join(job_dir, 'stage4_mastered_f32.wav')
+    orig_preview_wav = os.path.join(job_dir, 'original_preview.wav')
+    mast_preview_wav = os.path.join(job_dir, 'mastered_preview.wav')
+    orig_peaks_leaf = '{}_orig_peaks.json'.format(job_id)
+    mast_peaks_leaf = '{}_mast_peaks.json'.format(job_id)
+    orig_peaks_path = os.path.join(paths_obj['cacheDir'], orig_peaks_leaf)
+    mast_peaks_path = os.path.join(paths_obj['cacheDir'], mast_peaks_leaf)
+    warnings = list(plan.get('warnings') or [])
+
+    try:
+        # Stage 1: 32-bit float decode + Original preview + Before EBU R128 measurement
+        _update_master_job(
+            job_id,
+            stage='stage1_decode',
+            stageLabel='Stage 1/4: Decoding to 32-bit float (48 kHz)...',
+            percent=10,
+        )
+        _run_ffmpeg_master_cmd([
+            '-hide_banner', '-loglevel', 'error', '-y',
+            '-i', plan['inputPath'],
+            '-vn', '-ac', '2', '-ar', '48000', '-c:a', 'pcm_f32le',
+            stage1_wav,
+        ])
+        _run_ffmpeg_master_cmd([
+            '-hide_banner', '-loglevel', 'error', '-y',
+            '-i', stage1_wav,
+            '-vn', '-ac', '2', '-ar', '48000', '-c:a', 'pcm_s24le',
+            orig_preview_wav,
+        ])
+        generate_waveform_peaks(stage1_wav, orig_peaks_path, target_bins=800)
+        orig_peaks_url = '/api/projects/{}/cache/{}'.format(
+            urllib.parse.quote(paths_obj['id'], safe=''),
+            urllib.parse.quote(orig_peaks_leaf, safe=''),
+        ) if os.path.isfile(orig_peaks_path) else None
+
+        before_raw = _master_measure_loudnorm(
+            stage1_wav, settings['targetLufs'], settings['truePeak'], settings['targetLra']
+        ) or {}
+        before_metrics = {
+            'integratedLufs': before_raw.get('input_i'),
+            'truePeakDbtp': before_raw.get('input_tp'),
+            'lraLu': before_raw.get('input_lra'),
+            'thresholdLufs': before_raw.get('input_thresh'),
+        }
+        _update_master_job(
+            job_id,
+            metrics={'before': before_metrics, 'after': None},
+            originalPeaksUrl=orig_peaks_url,
+            percent=22,
+        )
+
+        current_wav = stage1_wav
+
+        # Stage 2: Optional hardware-aware Stem Separation + Re-Balancing
+        if plan.get('useStems'):
+            _update_master_job(
+                job_id,
+                stage='stage2_stems',
+                stageLabel='Stage 2/4: Separating 4 stems ({})...'.format(hw.get('stemModeLabel') or 'CPU'),
+                percent=30,
+            )
+            stems_out_dir = os.path.join(job_dir, 'stems')
+            os.makedirs(stems_out_dir, exist_ok=True)
+            demucs_exe = plan['demucsPath']
+            base_cmd = [sys.executable, demucs_exe] if demucs_exe.lower().endswith('.py') else [demucs_exe]
+            jobs_n = max(1, int(hw.get('recommendedJobs') or 2))
+            seg_len = int(hw.get('recommendedSegment') or 7)
+            demucs_leaf = os.path.basename(demucs_exe).lower()
+
+            if hw.get('isAppleSilicon'):
+                if 'mlx' in demucs_leaf:
+                    attempt_flags = [
+                        ['-o', stems_out_dir, '--jobs', str(jobs_n), '--segment', str(seg_len), current_wav],
+                        ['-d', 'cpu', '--jobs', str(jobs_n), '--segment', str(seg_len), '-o', stems_out_dir, current_wav],
+                    ]
+                else:
+                    attempt_flags = [
+                        ['-d', 'mps', '--jobs', str(jobs_n), '--segment', str(seg_len), '-o', stems_out_dir, current_wav],
+                        ['-d', 'cpu', '--jobs', str(jobs_n), '--segment', str(seg_len), '-o', stems_out_dir, current_wav],
+                    ]
+            else:
+                attempt_flags = [
+                    ['-d', 'cpu', '--jobs', str(jobs_n), '--segment', str(seg_len), '-o', stems_out_dir, current_wav],
+                ]
+
+            demucs_ok = False
+            demucs_args_used = []
+            last_demucs_err = ''
+            for idx, flags in enumerate(attempt_flags):
+                cmd = base_cmd + flags
+                demucs_args_used = list(flags)
+                res = subprocess.run(
+                    cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1800, check=False
+                )
+                if res.returncode == 0:
+                    demucs_ok = True
+                    if idx > 0:
+                        warnings.append('MPS stem execution fell back to multi-threaded CPU mode.')
+                    break
+                last_demucs_err = (res.stderr or res.stdout or b'').decode('utf-8', errors='replace').strip()
+
+            if not demucs_ok:
+                raise RuntimeError('Stem separation failed: {}'.format('\n'.join(last_demucs_err.splitlines()[-6:]) or 'unknown error'))
+
+            _update_master_job(job_id, demucsArgsUsed=demucs_args_used, percent=48)
+            stems_map = _find_demucs_stems_in_dir(stems_out_dir)
+            ordered_stems = [(k, stems_map[k]) for k in ('vocals', 'drums', 'bass', 'other') if k in stems_map]
+            if not ordered_stems:
+                raise RuntimeError('Demucs completed but produced no recognized stem WAV files in {}'.format(stems_out_dir))
+
+            sum_args = ['-hide_banner', '-loglevel', 'error', '-y']
+            fc_lines = []
+            mix_pads = []
+            for s_idx, (stem_name, stem_path) in enumerate(ordered_stems):
+                sum_args.extend(['-i', stem_path])
+                gain_db = stem_gains.get(stem_name, 0.0)
+                pad = 's{}'.format(s_idx)
+                fc_lines.append('[{}:a]volume={}dB[{}]'.format(s_idx, fmt_num_trim(gain_db, 2), pad))
+                mix_pads.append('[{}]'.format(pad))
+            fc_lines.append('{}amix=inputs={}:normalize=0:dropout_transition=0,aresample=48000[stemsum]'.format(
+                ''.join(mix_pads), len(ordered_stems)
+            ))
+            _run_ffmpeg_master_cmd(sum_args + [
+                '-filter_complex', ';'.join(fc_lines),
+                '-map', '[stemsum]',
+                '-ac', '2', '-ar', '48000', '-c:a', 'pcm_f32le',
+                stage2_wav,
+            ])
+            current_wav = stage2_wav
+
+        # Optional Matchering pre-stage if requested and registered
+        if plan.get('useMatchering') and plan.get('matcheringPath') and plan.get('referencePath'):
+            _update_master_job(
+                job_id,
+                stage='stage2_matchering',
+                stageLabel='Applying Matchering reference curve...',
+                percent=54,
+            )
+            m_exe = plan['matcheringPath']
+            m_cmd = ([sys.executable, m_exe] if m_exe.lower().endswith('.py') else [m_exe]) + [
+                current_wav, plan['referencePath'], stage2_match_wav
+            ]
+            m_res = subprocess.run(
+                m_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600, check=False
+            )
+            if m_res.returncode == 0 and os.path.isfile(stage2_match_wav) and os.path.getsize(stage2_match_wav) > 0:
+                current_wav = stage2_match_wav
+            else:
+                m_err = (m_res.stderr or m_res.stdout or b'').decode('utf-8', errors='replace').strip()
+                warnings.append('Matchering pass skipped: {}'.format(m_err.splitlines()[-1] if m_err else 'non-zero exit'))
+
+        # Stage 3: FFmpeg 32-bit float Mastering DSP filtergraph
+        _update_master_job(
+            job_id,
+            stage='stage3_dsp',
+            stageLabel='Stage 3/4: Applying Mastering EQ, Stereo, Glue Compression & Limiter...',
+            percent=65,
+            warnings=list(warnings),
+        )
+        fc_dsp = build_master_dsp_filter_complex(settings)
+        _run_ffmpeg_master_cmd([
+            '-hide_banner', '-loglevel', 'error', '-y',
+            '-i', current_wav,
+            '-filter_complex', fc_dsp,
+            '-map', '[outa]',
+            '-ac', '2', '-ar', '48000', '-c:a', 'pcm_f32le',
+            stage3_wav,
+        ])
+
+        # Stage 4: Two-Pass EBU R128 Loudness Normalization & Verification
+        _update_master_job(
+            job_id,
+            stage='stage4_loudnorm',
+            stageLabel='Stage 4/4: Running Two-Pass EBU R128 Loudness Normalization...',
+            percent=82,
+        )
+        p1 = _master_measure_loudnorm(
+            stage3_wav, settings['targetLufs'], settings['truePeak'], settings['targetLra']
+        )
+        linear_ready = bool(
+            p1
+            and p1.get('input_i') is not None
+            and p1.get('input_tp') is not None
+            and p1.get('input_lra') is not None
+            and p1.get('input_thresh') is not None
+            and p1.get('target_offset') is not None
+        )
+        if linear_ready:
+            ln_filter = (
+                'loudnorm=I={}:TP={}:LRA={}:measured_I={}:measured_TP={}:measured_LRA={}:'
+                'measured_thresh={}:offset={}:linear=true:print_format=json'
+            ).format(
+                fmt_num_trim(settings['targetLufs'], 2),
+                fmt_num_trim(settings['truePeak'], 2),
+                fmt_num_trim(settings['targetLra'], 2),
+                fmt_num_trim(p1['input_i'], 3),
+                fmt_num_trim(p1['input_tp'], 3),
+                fmt_num_trim(p1['input_lra'], 3),
+                fmt_num_trim(p1['input_thresh'], 3),
+                fmt_num_trim(p1['target_offset'], 3),
+            )
+        else:
+            warnings.append('Input had near-silent measurements; applied single-pass loudnorm fallback.')
+            ln_filter = 'loudnorm=I={}:TP={}:LRA={}:print_format=json'.format(
+                fmt_num_trim(settings['targetLufs'], 2),
+                fmt_num_trim(settings['truePeak'], 2),
+                fmt_num_trim(settings['targetLra'], 2),
+            )
+
+        p2_stderr = _run_ffmpeg_master_cmd([
+            '-hide_banner', '-nostats', '-y',
+            '-i', stage3_wav,
+            '-vn', '-af', ln_filter,
+            '-ac', '2', '-ar', '48000', '-c:a', 'pcm_f32le',
+            stage4_wav,
+        ])
+        after_raw = parse_loudnorm_json(p2_stderr) or {}
+        if after_raw.get('output_i') is None:
+            verify_raw = _master_measure_loudnorm(
+                stage4_wav, settings['targetLufs'], settings['truePeak'], settings['targetLra']
+            ) or {}
+            after_metrics = {
+                'integratedLufs': verify_raw.get('input_i'),
+                'truePeakDbtp': verify_raw.get('input_tp'),
+                'lraLu': verify_raw.get('input_lra'),
+                'thresholdLufs': verify_raw.get('input_thresh'),
+            }
+        else:
+            after_metrics = {
+                'integratedLufs': after_raw.get('output_i'),
+                'truePeakDbtp': after_raw.get('output_tp'),
+                'lraLu': after_raw.get('output_lra'),
+                'thresholdLufs': after_raw.get('output_thresh'),
+            }
+
+        # Sample-accurate 24-bit WAV A/B preview & peaks + target export file
+        _run_ffmpeg_master_cmd([
+            '-hide_banner', '-loglevel', 'error', '-y',
+            '-i', stage4_wav,
+            '-vn', '-ac', '2', '-ar', '48000', '-c:a', 'pcm_s24le',
+            mast_preview_wav,
+        ])
+        generate_waveform_peaks(stage4_wav, mast_peaks_path, target_bins=800)
+        mast_peaks_url = '/api/projects/{}/cache/{}'.format(
+            urllib.parse.quote(paths_obj['id'], safe=''),
+            urllib.parse.quote(mast_peaks_leaf, safe=''),
+        ) if os.path.isfile(mast_peaks_path) else None
+
+        target_fmt = plan['targetFormat']
+        target_out = os.path.join(job_dir, 'mastered_out.{}'.format(target_fmt))
+        _encode_mastered_audio_file(stage4_wav, target_out, target_fmt)
+
+        proj_q = urllib.parse.quote(paths_obj['id'], safe='')
+        job_q = urllib.parse.quote(job_id, safe='')
+        _update_master_job(
+            job_id,
+            status='completed',
+            stage='completed',
+            stageLabel='Mastering complete',
+            percent=100,
+            warnings=warnings,
+            metrics={'before': before_metrics, 'after': after_metrics},
+            masteredAudioUrl='/api/projects/{}/master/{}/audio/mastered'.format(proj_q, job_q),
+            masteredPeaksUrl=mast_peaks_url,
+            downloadUrl='/api/projects/{}/master/{}/download?format={}'.format(proj_q, job_q, target_fmt),
+            stage4WavPath=stage4_wav,
+            origPreviewPath=orig_preview_wav,
+            mastPreviewPath=mast_preview_wav,
+            completedAt=iso_now(),
+        )
+    except Exception as exc:
+        _update_master_job(
+            job_id,
+            status='failed',
+            stage='failed',
+            stageLabel='Mastering failed',
+            error=str(exc) or 'Song mastering failed',
+            warnings=warnings,
+            completedAt=iso_now(),
+        )
+
+
+# ---------------------------------------------------------------------------
 # HTTP Request Handler & Server
 # ---------------------------------------------------------------------------
 
@@ -2992,6 +4647,13 @@ RE_PROJECT_INTERPOLATE = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/int
 RE_PROJECT_INTERPOLATE_IN_USE = re.compile(r'^/api/projects/([^/]+)/interpolate-in-use$')
 RE_PROJECT_INTERPOLATE_LIST = re.compile(r'^/api/projects/([^/]+)/interpolate$')
 RE_PROJECT_INTERPOLATE_JOB = re.compile(r'^/api/projects/([^/]+)/interpolate/([^/]+)$')
+RE_TOOL_REGISTRY_ITEM = re.compile(r'^/api/tools/registry/([^/]+)$')
+RE_PROJECT_MASTER_START = re.compile(r'^/api/projects/([^/]+)/master/start$')
+RE_PROJECT_MASTER_UPLOAD = re.compile(r'^/api/projects/([^/]+)/master/upload$')
+RE_PROJECT_MASTER_JOB = re.compile(r'^/api/projects/([^/]+)/master/([^/]+)$')
+RE_PROJECT_MASTER_AUDIO = re.compile(r'^/api/projects/([^/]+)/master/([^/]+)/audio/([^/]+)$')
+RE_PROJECT_MASTER_DOWNLOAD = re.compile(r'^/api/projects/([^/]+)/master/([^/]+)/download$')
+RE_PROJECT_MASTER_APPLY = re.compile(r'^/api/projects/([^/]+)/master/([^/]+)/apply$')
 RE_PROJECT_MEDIA_DELETE = re.compile(r'^/api/projects/([^/]+)/media/([^/]+)$')
 RE_PROJECT_STREAM = re.compile(r'^/api/projects/([^/]+)/stream/([^/]+)$')
 RE_PROJECT_CACHE = re.compile(r'^/api/projects/([^/]+)/cache/([^/]+)$')
@@ -3156,10 +4818,19 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 'rifeModelDir': rife_model_dir,
                 'rifeModelName': os.path.basename(rife_model_dir) if rife_model_dir else None,
                 'hwSupport': get_hw_support_snapshot(),
+                'hostHardware': detect_host_hardware(),
+                'localToolsDir': get_local_tools_paths()['root'],
+                'toolRegistrySummary': {
+                    k: {'verified': bool(v.get('verified')), 'path': v.get('path'), 'arch': v.get('arch'), 'rosettaWarning': bool(v.get('rosettaWarning'))}
+                    for k, v in build_tool_registry_snapshot(run_live_verify=False)['tools'].items()
+                },
                 'downloadsDir': DOWNLOADS_DIR if os.path.exists(DOWNLOADS_DIR) else get_home_dir(),
                 'projectsRoot': PROJECTS_ROOT,
                 'installHint': 'brew install ffmpeg',
             }, head_only=head_only)
+
+        if req_path == '/api/tools/registry':
+            return self.send_json(200, build_tool_registry_snapshot(run_live_verify=False), head_only=head_only)
 
         if req_path == '/api/system/version':
             return self.send_json(200, load_local_version_info(), head_only=head_only)
@@ -3263,6 +4934,32 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 return self.send_json(404, {'error': 'Interpolation job not found'}, head_only=head_only)
             return self.send_json(200, {'job': job}, head_only=head_only)
 
+        m = RE_PROJECT_MASTER_AUDIO.match(req_path)
+        if m:
+            return self._handle_master_stream_audio(
+                urllib.parse.unquote(m.group(1)),
+                urllib.parse.unquote(m.group(2)),
+                urllib.parse.unquote(m.group(3)),
+                head_only=head_only,
+            )
+
+        m = RE_PROJECT_MASTER_DOWNLOAD.match(req_path)
+        if m:
+            return self._handle_master_download(
+                urllib.parse.unquote(m.group(1)),
+                urllib.parse.unquote(m.group(2)),
+                query=query,
+                head_only=head_only,
+            )
+
+        m = RE_PROJECT_MASTER_JOB.match(req_path)
+        if m:
+            return self._handle_master_get_job(
+                urllib.parse.unquote(m.group(1)),
+                urllib.parse.unquote(m.group(2)),
+                head_only=head_only,
+            )
+
         m = RE_PROJECT_ROOT.match(req_path)
         if m:
             proj_id = urllib.parse.unquote(m.group(1))
@@ -3285,6 +4982,15 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
         if req_path == '/api/system/update':
             return self._handle_system_update()
+
+        if req_path == '/api/tools/registry/upload':
+            return self._handle_tool_registry_upload()
+
+        if req_path == '/api/tools/registry/register-path':
+            return self._handle_tool_registry_register_path()
+
+        if req_path == '/api/tools/registry/verify':
+            return self._handle_tool_registry_verify()
 
         if req_path == '/api/tools/png1080/upload':
             return self._handle_png1080_upload()
@@ -3347,6 +5053,21 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         if m:
             return self._handle_start_export(urllib.parse.unquote(m.group(1)))
 
+        m = RE_PROJECT_MASTER_UPLOAD.match(req_path)
+        if m:
+            return self._handle_master_upload(urllib.parse.unquote(m.group(1)))
+
+        m = RE_PROJECT_MASTER_START.match(req_path)
+        if m:
+            return self._handle_master_start(urllib.parse.unquote(m.group(1)))
+
+        m = RE_PROJECT_MASTER_APPLY.match(req_path)
+        if m:
+            return self._handle_master_apply(
+                urllib.parse.unquote(m.group(1)),
+                urllib.parse.unquote(m.group(2)),
+            )
+
         self._drain_request_body()
         return self.send_json(404, {'error': 'Not found'})
 
@@ -3368,6 +5089,9 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         req_path, query = self._parse_url()
+        m = RE_TOOL_REGISTRY_ITEM.match(req_path)
+        if m:
+            return self._handle_tool_registry_delete(urllib.parse.unquote(m.group(1)), query)
         m = RE_PROJECT_MEDIA_DELETE.match(req_path)
         if m:
             return self._handle_delete_media(
@@ -3410,7 +5134,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 requested = DOWNLOADS_DIR if os.path.exists(DOWNLOADS_DIR) else home
             else:
                 requested = raw_dir
-            browse_filter = 'png' if (query.get('filter') or [''])[0] == 'png' else 'media'
+            raw_filter = (query.get('filter') or [''])[0]
+            browse_filter = 'png' if raw_filter == 'png' else ('tools' if raw_filter == 'tools' else 'media')
             resolved_dir = os.path.abspath(requested)
             if not os.path.isdir(resolved_dir):
                 return self.send_json(400, {'error': 'Directory not found: {}'.format(resolved_dir)}, head_only=head_only)
@@ -3429,8 +5154,29 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                         change_ms = max(mtime_ms, ctime_ms)
                         _, ext = os.path.splitext(entry.name)
                         ext_lower = ext.lower()
-                        matches = (ext_lower == '.png') if browse_filter == 'png' else has_allowed_extension(entry.name)
-                        if os.path.isdir(full_path):
+                        is_bundle = browse_filter == 'tools' and os.path.isdir(full_path) and ext_lower in ('.app', '.vst3', '.component')
+                        if browse_filter == 'png':
+                            matches = (ext_lower == '.png')
+                        elif browse_filter == 'tools':
+                            matches = (
+                                ext_lower in TOOL_ARCHIVE_EXTS
+                                or ext_lower in ('.py', '.sh', '.exe', '')
+                                or os.access(full_path, os.X_OK)
+                            )
+                        else:
+                            matches = has_allowed_extension(entry.name)
+                        if is_bundle:
+                            files.append({
+                                'name': entry.name,
+                                'path': full_path,
+                                'isDirectory': False,
+                                'isBundle': True,
+                                'ext': ext_lower,
+                                'size': st.st_size,
+                                'changeMs': change_ms,
+                                'mtime': iso_from_ts(st.st_mtime),
+                            })
+                        elif os.path.isdir(full_path):
                             directories.append({
                                 'name': entry.name,
                                 'path': full_path,
@@ -3459,14 +5205,21 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             )
 
             parent_dir = os.path.dirname(resolved_dir)
+            shortcut_candidates = [
+                {'label': 'Downloads', 'path': os.path.join(home, 'Downloads')},
+                {'label': 'Desktop', 'path': os.path.join(home, 'Desktop')},
+                {'label': 'Documents', 'path': os.path.join(home, 'Documents')},
+                {'label': 'Movies', 'path': os.path.join(home, 'Movies')},
+                {'label': 'Home', 'path': home},
+            ]
+            if browse_filter == 'tools':
+                shortcut_candidates.extend([
+                    {'label': 'Applications', 'path': '/Applications'},
+                    {'label': 'Audio Plug-Ins', 'path': os.path.join(home, 'Library', 'Audio', 'Plug-Ins')},
+                    {'label': 'Local Tools', 'path': get_local_tools_paths()['root']},
+                ])
             shortcuts = [
-                s for s in [
-                    {'label': 'Downloads', 'path': os.path.join(home, 'Downloads')},
-                    {'label': 'Desktop', 'path': os.path.join(home, 'Desktop')},
-                    {'label': 'Documents', 'path': os.path.join(home, 'Documents')},
-                    {'label': 'Movies', 'path': os.path.join(home, 'Movies')},
-                    {'label': 'Home', 'path': home},
-                ]
+                s for s in shortcut_candidates
                 if os.path.exists(s['path'])
             ]
 
@@ -3480,6 +5233,167 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             }, head_only=head_only)
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)}, head_only=head_only)
+
+    def _handle_tool_registry_upload(self):
+        uploaded_files = []
+
+        def cleanup_tmp():
+            for f in uploaded_files:
+                try:
+                    if f.get('path') and os.path.exists(f['path']):
+                        os.unlink(f['path'])
+                except Exception:
+                    pass
+
+        try:
+            _, query = self._parse_url()
+            tool_id = (query.get('tool') or [''])[0].strip()
+            content_type = self.headers.get('Content-Type', '')
+            content_length = int(self.headers.get('Content-Length', '0') or '0')
+            os.makedirs(TOOL_TMP_UPLOAD_DIR, exist_ok=True)
+
+            def file_factory(original_name):
+                leaf = os.path.basename(original_name or 'tool')
+                safe = sanitize_filename_component(leaf).strip() or 'tool'
+                dest = os.path.join(TOOL_TMP_UPLOAD_DIR, 'gcut_tool_{}_{}'.format(secrets.token_hex(4), safe))
+                return dest, open(dest, 'wb')
+
+            uploaded_files = parse_multipart_stream(
+                self.rfile, content_type, content_length, file_factory, expected_field=('file', 'files')
+            )
+            if tool_id not in TOOL_SLOTS:
+                return self.send_json(400, {'error': 'Invalid tool slot: {}'.format(tool_id)})
+            if not uploaded_files:
+                return self.send_json(400, {'error': 'No tool file or archive uploaded'})
+
+            f0 = uploaded_files[0]
+            result = process_tool_registration_source(tool_id, f0['path'], orig_filename=f0.get('originalname') or '')
+            status = 200 if result.get('ok') else int(result.get('status') or 400)
+            return self.send_json(status, result)
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+        finally:
+            cleanup_tmp()
+
+    def _handle_tool_registry_register_path(self):
+        try:
+            body = self.read_json_body()
+            tool_id = str(body.get('tool') or '').strip()
+            raw_path = str(body.get('path') or '').strip()
+            if tool_id not in TOOL_SLOTS:
+                return self.send_json(400, {'error': 'Invalid tool slot: {}'.format(tool_id)})
+            if not raw_path:
+                return self.send_json(400, {'error': 'File or bundle path is required'})
+            resolved = os.path.abspath(os.path.expanduser(raw_path))
+            if not os.path.exists(resolved):
+                return self.send_json(404, {'error': 'Path does not exist: {}'.format(resolved)})
+            result = process_tool_registration_source(tool_id, resolved, orig_filename=os.path.basename(resolved))
+            status = 200 if result.get('ok') else int(result.get('status') or 400)
+            return self.send_json(status, result)
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_tool_registry_verify(self):
+        try:
+            body = self.read_json_body()
+            tool_id = str((body or {}).get('tool') or '').strip()
+            host_hw = detect_host_hardware()
+            paths = get_local_tools_paths()
+            targets = [tool_id] if tool_id in TOOL_SLOTS else list(TOOL_SLOTS)
+
+            reg = load_tool_registry()
+            reg_tools = reg.setdefault('tools', {})
+            for slot in targets:
+                cur = reg_tools.get(slot)
+                cand_path = str(cur.get('path')) if isinstance(cur, dict) and cur.get('path') else None
+                if not cand_path or not os.path.exists(cand_path):
+                    # Also discover manually placed files in ./local_tools/ via terminal command
+                    if slot in ('ffmpeg', 'ffprobe'):
+                        cand_path = find_binary(slot)
+                    elif slot in ('demucs', 'matchering'):
+                        for entry_dir in (paths['binDir'], paths['appsDir']):
+                            if os.path.isdir(entry_dir):
+                                files, bundles = _scan_tree_for_tools(entry_dir)
+                                picked = _pick_tool_artifact(slot, files, bundles)
+                                if picked:
+                                    cand_path = picked
+                                    break
+                        if not cand_path:
+                            det = _detect_default_tool_entry(slot, host_hw)
+                            cand_path = det.get('path') if det else None
+                    elif slot in ('vst3_dir', 'au_dir'):
+                        sub = os.path.join(paths['pluginsDir'], 'vst3' if slot == 'vst3_dir' else 'au')
+                        if os.path.isdir(sub):
+                            cand_path = sub
+                        else:
+                            det = _detect_default_tool_entry(slot, host_hw)
+                            cand_path = det.get('path') if det else None
+
+                if cand_path and os.path.exists(cand_path):
+                    try:
+                        ver = verify_tool_target(slot, cand_path, host_hw)
+                        reg_tools[slot] = {
+                            'tool': slot,
+                            'path': cand_path,
+                            'source': 'local_tools' if os.path.abspath(cand_path).startswith(paths['root'] + os.sep) else 'system',
+                            'arch': ver.get('arch', 'unknown'),
+                            'rosettaWarning': bool(ver.get('rosettaWarning')),
+                            'warning': ver.get('warning'),
+                            'version': ver.get('version'),
+                            'isAppBundle': bool(ver.get('isAppBundle')),
+                            'bundleCount': ver.get('bundleCount'),
+                            'verified': bool(ver.get('verified')),
+                            'error': ver.get('error'),
+                            'registeredAt': (cur.get('registeredAt') if isinstance(cur, dict) else None) or iso_now(),
+                        }
+                    except _NeedsManualFallbackError as exc:
+                        reg_tools[slot] = {
+                            'tool': slot,
+                            'path': cand_path,
+                            'verified': False,
+                            'needsManualFallback': True,
+                            'error': str(exc),
+                        }
+                elif isinstance(cur, dict):
+                    reg_tools.pop(slot, None)
+
+            save_tool_registry_atomic(reg)
+            refresh_tool_binaries(reprobe_hw=True)
+            return self.send_json(200, {
+                'ok': True,
+                'registry': build_tool_registry_snapshot(run_live_verify=False),
+            })
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_tool_registry_delete(self, tool_id, query=None):
+        if tool_id not in TOOL_SLOTS:
+            return self.send_json(400, {'error': 'Invalid tool slot: {}'.format(tool_id)})
+        try:
+            delete_file = bool(query and (query.get('deleteFile') or ['0'])[0] == '1')
+            paths = get_local_tools_paths()
+            reg = load_tool_registry()
+            reg_tools = reg.setdefault('tools', {})
+            removed = reg_tools.pop(tool_id, None)
+            save_tool_registry_atomic(reg)
+
+            if delete_file and isinstance(removed, dict) and removed.get('path'):
+                p = os.path.abspath(str(removed['path']))
+                root_prefix = os.path.abspath(paths['root']) + os.sep
+                if p.startswith(root_prefix) and os.path.exists(p):
+                    if os.path.isdir(p):
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        os.unlink(p)
+
+            refresh_tool_binaries(reprobe_hw=True)
+            return self.send_json(200, {
+                'ok': True,
+                'removed': tool_id,
+                'registry': build_tool_registry_snapshot(run_live_verify=False),
+            })
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
 
     def _handle_system_update(self):
         backup_dir = '/tmp/gcut_assets_backup'
@@ -4626,9 +6540,22 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     if cand and os.path.isfile(cand) and os.path.getsize(cand) > 0:
                         file_path = cand
                         break
+            return self._send_range_media_file(file_path, head_only=head_only)
+        except OSError as exc:
+            if not _is_disconnect_error(exc) and not headers_sent:
+                self.send_text(500, str(exc), head_only=head_only)
+        except Exception as exc:
+            if not headers_sent:
+                self.send_text(500, str(exc), head_only=head_only)
+
+    def _send_range_media_file(self, file_path, content_type=None, head_only=False):
+        headers_sent = False
+        try:
+            if not file_path or not os.path.isfile(file_path):
+                return self.send_text(404, 'Media file missing on disk', head_only=head_only)
             total_size = os.path.getsize(file_path)
             _, ext = os.path.splitext(file_path)
-            content_type = get_mime_type_for_ext(ext)
+            mime_type = content_type or get_mime_type_for_ext(ext)
             range_hdr = self.headers.get('Range')
 
             if range_hdr:
@@ -4674,7 +6601,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
                 self.send_response(206)
                 self.send_header('Accept-Ranges', 'bytes')
-                self.send_header('Content-Type', content_type)
+                self.send_header('Content-Type', mime_type)
                 self.send_header('Cache-Control', 'no-store')
                 self.send_header('Content-Range', 'bytes {}-{}/{}'.format(start, end, total_size))
                 self.send_header('Content-Length', str(chunk_size))
@@ -4695,7 +6622,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             else:
                 self.send_response(200)
                 self.send_header('Accept-Ranges', 'bytes')
-                self.send_header('Content-Type', content_type)
+                self.send_header('Content-Type', mime_type)
                 self.send_header('Cache-Control', 'no-store')
                 self.send_header('Content-Length', str(total_size))
                 self.end_headers()
@@ -5444,6 +7371,497 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 'skippedNativeCount': skipped_native_count,
                 'errors': errors,
                 'project': proj_snapshot,
+            })
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_master_upload(self, proj_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj or not os.path.isfile(paths_obj['jsonFile']):
+            self._drain_request_body()
+            return self.send_json(404 if paths_obj else 400, {'error': 'Project not found' if paths_obj else 'Invalid project id'})
+
+        uploaded_files = []
+
+        def cleanup_tmp():
+            for f in uploaded_files:
+                try:
+                    if f.get('path') and os.path.exists(f['path']):
+                        os.unlink(f['path'])
+                except Exception:
+                    pass
+
+        try:
+            content_type = self.headers.get('Content-Type', '')
+            content_length = int(self.headers.get('Content-Length', '0') or '0')
+            os.makedirs(MASTER_TMP_UPLOAD_DIR, exist_ok=True)
+
+            def file_factory(original_name):
+                leaf = os.path.basename(original_name or 'song')
+                safe = sanitize_filename_component(leaf).strip() or 'song'
+                dest = os.path.join(MASTER_TMP_UPLOAD_DIR, 'gcut_master_{}_{}'.format(secrets.token_hex(4), safe))
+                return dest, open(dest, 'wb')
+
+            uploaded_files = parse_multipart_stream(
+                self.rfile, content_type, content_length, file_factory, expected_field=('file', 'files')
+            )
+            if not uploaded_files:
+                return self.send_json(400, {'error': 'No audio or media file uploaded'})
+
+            f0 = uploaded_files[0]
+            orig_name = os.path.basename(f0.get('originalname') or f0['path'])
+            _, ext = os.path.splitext(orig_name)
+            ext_low = ext.lower()
+            if ext_low not in ALLOWED_MASTER_UPLOAD_EXTS:
+                cleanup_tmp()
+                return self.send_json(400, {'error': 'Unsupported song format: {}'.format(ext_low or orig_name)})
+
+            for extra in uploaded_files[1:]:
+                try:
+                    if extra.get('path') and os.path.exists(extra['path']):
+                        os.unlink(extra['path'])
+                except Exception:
+                    pass
+
+            upload_id = generate_id('mup', 6)
+            norm_fmt = ext_low.lstrip('.')
+            if norm_fmt not in ALLOWED_MASTER_FORMATS:
+                norm_fmt = 'm4a'
+            size_bytes = os.path.getsize(f0['path'])
+            with master_uploads_lock:
+                master_uploads[upload_id] = {
+                    'id': upload_id,
+                    'projectId': paths_obj['id'],
+                    'path': f0['path'],
+                    'filename': orig_name,
+                    'format': norm_fmt,
+                    'sizeBytes': size_bytes,
+                    'createdAt': iso_now(),
+                }
+            return self.send_json(200, {
+                'ok': True,
+                'uploadId': upload_id,
+                'filename': orig_name,
+                'format': norm_fmt,
+                'sizeBytes': size_bytes,
+            })
+        except Exception as exc:
+            cleanup_tmp()
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_master_start(self, proj_id):
+        if not ffmpeg_path:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'FFmpeg not found. Open Tools Setup to register static FFmpeg first.'})
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+
+        try:
+            body = self.read_json_body()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception as exc:
+            return self.send_json(400, {'error': str(exc)})
+
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+            ensure_project_dirs(paths_obj)
+
+            job_id = generate_id('mst', 6)
+            job_dir = os.path.join(paths_obj['cacheDir'], 'master_' + job_id)
+            os.makedirs(job_dir, exist_ok=True)
+
+            source_id = str(body.get('sourceId') or '').strip() or None
+            upload_id = str(body.get('uploadId') or '').strip() or None
+            input_path = None
+            input_name = None
+            input_media_type = 'audio'
+
+            if source_id:
+                src = next((s for s in (project.get('sources') or []) if isinstance(s, dict) and s.get('id') == source_id), None)
+                if not src:
+                    return self.send_json(404, {'error': 'Selected source was not found in project'})
+                if not src.get('hasAudio'):
+                    return self.send_json(400, {'error': 'Selected clip has no audio stream to master'})
+                if not src.get('path') or not os.path.isfile(str(src['path'])):
+                    return self.send_json(404, {'error': 'Source file is missing on disk'})
+                input_path = str(src['path'])
+                input_name = str(src.get('name') or os.path.basename(input_path))
+                input_media_type = str(src.get('mediaType') or 'audio')
+            elif upload_id:
+                with master_uploads_lock:
+                    up = master_uploads.get(upload_id)
+                if not up or up.get('projectId') != paths_obj['id']:
+                    return self.send_json(404, {'error': 'Uploaded song session not found or expired'})
+                if not os.path.isfile(up['path']):
+                    return self.send_json(404, {'error': 'Uploaded song file is no longer on disk'})
+                input_name = up['filename']
+                _, ext = os.path.splitext(input_name)
+                copied_in = os.path.join(job_dir, 'uploaded_input{}'.format(ext.lower() or '.audio'))
+                shutil.copy2(up['path'], copied_in)
+                input_path = copied_in
+                input_media_type = 'video' if ext.lower() in VIDEO_EXTENSIONS else 'audio'
+            else:
+                return self.send_json(400, {'error': 'Provide either sourceId or uploadId'})
+
+            hw = detect_host_hardware()
+            reg_tools = build_tool_registry_snapshot(run_live_verify=False).get('tools', {})
+            use_stems = bool(body.get('useStems'))
+            demucs_path = None
+            if use_stems:
+                d_entry = reg_tools.get('demucs') or {}
+                if not d_entry.get('verified') or not d_entry.get('path') or not os.path.exists(str(d_entry['path'])):
+                    return self.send_json(400, {
+                        'error': 'Stem Separation requires a verified Demucs CLI tool in Tools Setup.'
+                    })
+                if d_entry.get('isAppBundle') or str(d_entry['path']).lower().endswith('.app'):
+                    return self.send_json(400, {
+                        'error': 'Registered stem tool is a GUI .app bundle; register CLI demucs or demucs-mlx for in-app stems.'
+                    })
+                demucs_path = str(d_entry['path'])
+
+            use_matchering = bool(body.get('useMatchering'))
+            matchering_path = None
+            ref_path = None
+            if use_matchering:
+                m_entry = reg_tools.get('matchering') or {}
+                if not m_entry.get('verified') or not m_entry.get('path') or not os.path.exists(str(m_entry['path'])):
+                    return self.send_json(400, {
+                        'error': 'Matchering requires a verified Matchering CLI tool in Tools Setup.'
+                    })
+                matchering_path = str(m_entry['path'])
+                ref_sid = str(body.get('referenceSourceId') or '').strip()
+                if ref_sid:
+                    ref_src = next((s for s in (project.get('sources') or []) if isinstance(s, dict) and s.get('id') == ref_sid), None)
+                    if ref_src and ref_src.get('path') and os.path.isfile(str(ref_src['path'])):
+                        ref_path = str(ref_src['path'])
+                elif body.get('referencePath') and os.path.isfile(str(body.get('referencePath'))):
+                    ref_path = str(body.get('referencePath'))
+                if not ref_path:
+                    return self.send_json(400, {'error': 'Matchering requires selecting a valid reference track in the project'})
+
+            raw_fmt = str(body.get('targetFormat') or '').strip().lower()
+            if raw_fmt not in ALLOWED_MASTER_FORMATS:
+                _, orig_ext = os.path.splitext(input_name or '')
+                cand_fmt = orig_ext.lower().lstrip('.')
+                raw_fmt = cand_fmt if cand_fmt in ALLOWED_MASTER_FORMATS else 'm4a'
+
+            settings = normalize_master_settings(body.get('settings'), preset_name=body.get('preset'))
+            stem_gains = normalize_stem_gains(body.get('stemGains'))
+
+            proj_q = urllib.parse.quote(paths_obj['id'], safe='')
+            job_q = urllib.parse.quote(job_id, safe='')
+            job = {
+                'id': job_id,
+                'projectId': paths_obj['id'],
+                'status': 'running',
+                'stage': 'stage1_decode',
+                'stageLabel': 'Queued for mastering...',
+                'percent': 2,
+                'inputName': input_name,
+                'inputSourceId': source_id,
+                'inputMediaType': input_media_type,
+                'targetFormat': raw_fmt,
+                'settings': settings,
+                'useStems': use_stems,
+                'stemGains': stem_gains,
+                'useMatchering': use_matchering,
+                'demucsArgsUsed': None,
+                'hardware': hw,
+                'metrics': {'before': None, 'after': None},
+                'warnings': [],
+                'originalAudioUrl': '/api/projects/{}/master/{}/audio/original'.format(proj_q, job_q),
+                'masteredAudioUrl': None,
+                'originalPeaksUrl': None,
+                'masteredPeaksUrl': None,
+                'downloadUrl': None,
+                'error': None,
+                'startedAt': iso_now(),
+                'completedAt': None,
+            }
+            with master_jobs_lock:
+                master_jobs[job_id] = job
+                job_copy = copy.deepcopy(job)
+
+            plan = {
+                'pathsObj': paths_obj,
+                'jobDir': job_dir,
+                'inputPath': input_path,
+                'inputName': input_name,
+                'targetFormat': raw_fmt,
+                'settings': settings,
+                'useStems': use_stems,
+                'stemGains': stem_gains,
+                'demucsPath': demucs_path,
+                'useMatchering': use_matchering,
+                'matcheringPath': matchering_path,
+                'referencePath': ref_path,
+                'hardware': hw,
+            }
+            t = threading.Thread(target=_run_master_pipeline_worker, args=(job_id, plan), daemon=True)
+            t.start()
+            return self.send_json(202, {'job': job_copy})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _public_master_job_view(self, job):
+        out = copy.deepcopy(job)
+        for priv_key in ('stage4WavPath', 'origPreviewPath', 'mastPreviewPath'):
+            out.pop(priv_key, None)
+        return out
+
+    def _handle_master_get_job(self, proj_id, job_id, head_only=False):
+        with master_jobs_lock:
+            raw_job = master_jobs.get(job_id)
+            job = self._public_master_job_view(raw_job) if raw_job else None
+        if not job or job.get('projectId') != proj_id:
+            return self.send_json(404, {'error': 'Mastering job not found'}, head_only=head_only)
+        return self.send_json(200, {'job': job}, head_only=head_only)
+
+    def _handle_master_stream_audio(self, proj_id, job_id, variant, head_only=False):
+        with master_jobs_lock:
+            job = copy.deepcopy(master_jobs.get(job_id))
+        if not job or job.get('projectId') != proj_id:
+            return self.send_text(404, 'Mastering job not found', head_only=head_only)
+        var = str(variant or '').strip().lower()
+        if var == 'original':
+            target = job.get('origPreviewPath')
+        elif var == 'mastered':
+            target = job.get('mastPreviewPath')
+        else:
+            return self.send_text(400, 'Variant must be original or mastered', head_only=head_only)
+        if not target or not os.path.isfile(str(target)):
+            return self.send_text(404, 'Master preview audio not ready yet', head_only=head_only)
+        return self._send_range_media_file(str(target), content_type='audio/wav', head_only=head_only)
+
+    def _handle_master_download(self, proj_id, job_id, query=None, head_only=False):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            return self.send_text(400, 'Invalid project id', head_only=head_only)
+        with master_jobs_lock:
+            job = copy.deepcopy(master_jobs.get(job_id))
+        if not job or job.get('projectId') != paths_obj['id']:
+            return self.send_text(404, 'Mastering job not found', head_only=head_only)
+        if job.get('status') != 'completed' or not job.get('stage4WavPath') or not os.path.isfile(str(job['stage4WavPath'])):
+            return self.send_text(400, 'Mastered output is not ready yet', head_only=head_only)
+
+        req_fmt = ((query or {}).get('format') or [job.get('targetFormat') or 'm4a'])[0].strip().lower()
+        if req_fmt not in ALLOWED_MASTER_FORMATS:
+            req_fmt = 'm4a'
+        job_dir = os.path.dirname(str(job['stage4WavPath']))
+        out_path = os.path.join(job_dir, 'mastered_out.{}'.format(req_fmt))
+        try:
+            if not os.path.isfile(out_path):
+                _encode_mastered_audio_file(str(job['stage4WavPath']), out_path, req_fmt)
+        except Exception as exc:
+            return self.send_text(500, str(exc), head_only=head_only)
+
+        stem = sanitize_filename_component(os.path.splitext(job.get('inputName') or 'song')[0]).strip() or 'song'
+        dl_name = '{}_mastered.{}'.format(stem, req_fmt)
+        return self.send_file_response(
+            out_path,
+            content_type=get_mime_type_for_ext('.' + req_fmt),
+            download_name=dl_name,
+            no_store=True,
+            head_only=head_only,
+        )
+
+    def _handle_master_apply(self, proj_id, job_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+        try:
+            body = self.read_json_body()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception as exc:
+            return self.send_json(400, {'error': str(exc)})
+
+        with master_jobs_lock:
+            job = copy.deepcopy(master_jobs.get(job_id))
+        if not job or job.get('projectId') != paths_obj['id']:
+            return self.send_json(404, {'error': 'Mastering job not found'})
+        if job.get('status') != 'completed' or not job.get('stage4WavPath') or not os.path.isfile(str(job['stage4WavPath'])):
+            return self.send_json(400, {'error': 'Mastering job is not completed yet'})
+
+        mode = str(body.get('mode') or 'add_source').strip().lower()
+        if mode not in ('add_source', 'replace_timeline_audio', 'mux_video'):
+            return self.send_json(400, {'error': 'mode must be add_source, replace_timeline_audio, or mux_video'})
+
+        req_fmt = str(body.get('format') or job.get('targetFormat') or 'm4a').strip().lower()
+        if req_fmt not in ALLOWED_MASTER_FORMATS:
+            req_fmt = 'm4a'
+
+        try:
+            ensure_project_dirs(paths_obj)
+            stem = sanitize_filename_component(os.path.splitext(job.get('inputName') or 'song')[0]).strip() or 'song'
+            desired_aud_name = '{}_mastered.{}'.format(stem, req_fmt)
+            dest_aud_path = get_unique_dest_path(paths_obj['sourcesDir'], desired_aud_name)
+            _encode_mastered_audio_file(str(job['stage4WavPath']), dest_aud_path, req_fmt)
+            audio_source = inspect_and_cache_source(
+                paths_obj, paths_obj['id'], dest_aud_path, os.path.basename(dest_aud_path), 'copied'
+            )
+
+            mux_source = None
+            encoder_used = 'copy'
+            if mode == 'mux_video':
+                project_snap = read_project_json(paths_obj)
+                if not project_snap:
+                    return self.send_json(404, {'error': 'Project not found'})
+                v_sid = str(body.get('videoSourceId') or job.get('inputSourceId') or '').strip()
+                v_src = next((
+                    s for s in (project_snap.get('sources') or [])
+                    if isinstance(s, dict) and s.get('id') == v_sid and s.get('mediaType') == 'video'
+                ), None)
+                if not v_src or not v_src.get('path') or not os.path.isfile(str(v_src['path'])):
+                    return self.send_json(400, {'error': 'Mux Video requires a valid video source in the project'})
+                v_stem = sanitize_filename_component(os.path.splitext(v_src.get('name') or 'video')[0]).strip() or 'video'
+                dest_mp4_path = get_unique_dest_path(paths_obj['sourcesDir'], '{}_mastered.mp4'.format(v_stem))
+                reencode = bool(body.get('reencode'))
+                req_codec = 'h265' if str(body.get('codec') or '').lower() == 'h265' else 'h264'
+                hw_snap = get_hw_support_snapshot()
+
+                def build_reencode_args():
+                    if req_codec == 'h265' and hw_snap.get('hevc_videotoolbox'):
+                        return (['-c:v', 'hevc_videotoolbox', '-allow_sw', '1', '-q:v', '85', '-tag:v', 'hvc1'], 'hevc_videotoolbox')
+                    if req_codec == 'h264' and hw_snap.get('h264_videotoolbox'):
+                        return (['-c:v', 'h264_videotoolbox', '-allow_sw', '1', '-q:v', '85'], 'h264_videotoolbox')
+                    return (['-c:v', 'libx264', '-preset', 'medium', '-crf', '16'], 'libx264')
+
+                mux_done = False
+                if not reencode:
+                    copy_cmd = [
+                        ffmpeg_path, '-hide_banner', '-loglevel', 'error', '-y',
+                        '-i', str(v_src['path']), '-i', dest_aud_path,
+                        '-map', '0:v:0', '-map', '1:a:0',
+                        '-c:v', 'copy', '-c:a', 'aac', '-b:a', '256k',
+                        '-shortest', '-movflags', '+faststart', dest_mp4_path,
+                    ]
+                    cres = subprocess.run(copy_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600, check=False)
+                    if cres.returncode == 0 and os.path.isfile(dest_mp4_path) and os.path.getsize(dest_mp4_path) > 0:
+                        mux_done = True
+                        encoder_used = 'copy'
+                    elif os.path.exists(dest_mp4_path):
+                        try:
+                            os.unlink(dest_mp4_path)
+                        except Exception:
+                            pass
+
+                if not mux_done:
+                    v_args, encoder_used = build_reencode_args()
+                    re_cmd = [
+                        ffmpeg_path, '-hide_banner', '-loglevel', 'error', '-y',
+                        '-i', str(v_src['path']), '-i', dest_aud_path,
+                        '-map', '0:v:0', '-map', '1:a:0',
+                    ] + v_args + ['-c:a', 'aac', '-b:a', '256k', '-shortest', '-movflags', '+faststart', dest_mp4_path]
+                    _run_ffmpeg_master_cmd(re_cmd[1:])
+
+                mux_source = inspect_and_cache_source(
+                    paths_obj, paths_obj['id'], dest_mp4_path, os.path.basename(dest_mp4_path), 'copied'
+                )
+
+            with project_write_lock:
+                project = read_project_json(paths_obj)
+                if not project:
+                    return self.send_json(404, {'error': 'Project not found'})
+                normalize_project_data(project)
+                project.setdefault('sources', []).append(audio_source)
+                if mux_source:
+                    project['sources'].append(mux_source)
+
+                if mode == 'replace_timeline_audio':
+                    tracks = project.setdefault('tracks', {})
+                    target_clip_id = str(body.get('targetClipId') or '').strip()
+                    max_aud_frames = max(1, js_round((audio_source.get('durationSec') or 1.0) * FPS))
+                    replaced = False
+
+                    for tk in AUDIO_TRACK_KEYS:
+                        for c in (tracks.get(tk) or []):
+                            if isinstance(c, dict) and ((target_clip_id and c.get('id') == target_clip_id) or (not target_clip_id and job.get('inputSourceId') and c.get('sourceId') == job['inputSourceId'])):
+                                c['sourceId'] = audio_source['id']
+                                c['inFrame'] = min(max(0, js_round(c.get('inFrame', 0))), max_aud_frames - 1)
+                                c['outFrame'] = min(max(c['inFrame'] + 1, js_round(c.get('outFrame', max_aud_frames))), max_aud_frames)
+                                replaced = True
+
+                    if not replaced:
+                        v_targets = [
+                            c for c in (tracks.get('track1') or [])
+                            if isinstance(c, dict) and ((target_clip_id and c.get('id') == target_clip_id) or (not target_clip_id and job.get('inputSourceId') and c.get('sourceId') == job['inputSourceId']))
+                        ]
+                        t0 = tracks.setdefault('track0', [])
+                        for vc in v_targets:
+                            existing_a0 = next((c for c in t0 if isinstance(c, dict) and c.get('linkedVideoClipId') == vc.get('id')), None)
+                            if existing_a0:
+                                existing_a0['sourceId'] = audio_source['id']
+                                existing_a0['inFrame'] = min(max(0, js_round(existing_a0.get('inFrame', 0))), max_aud_frames - 1)
+                                existing_a0['outFrame'] = min(max(existing_a0['inFrame'] + 1, js_round(existing_a0.get('outFrame', max_aud_frames))), max_aud_frames)
+                            else:
+                                in_f = min(max(0, js_round(vc.get('inFrame', 0))), max_aud_frames - 1)
+                                out_f = min(max(in_f + 1, js_round(vc.get('outFrame', max_aud_frames))), max_aud_frames)
+                                t0.append({
+                                    'id': generate_id('clip', 6),
+                                    'sourceId': audio_source['id'],
+                                    'inFrame': in_f,
+                                    'outFrame': out_f,
+                                    'timelineStartFrame': max(0, js_round(vc.get('timelineStartFrame', 0))),
+                                    'linkedVideoClipId': vc.get('id'),
+                                    'volume': to_number(vc.get('volume'), 1.0),
+                                    'speed': to_number(vc.get('speed'), 1.0),
+                                    'reversed': bool(vc.get('reversed')),
+                                    'mirrored': bool(vc.get('mirrored')),
+                                    'fadeInSec': 0.0,
+                                    'fadeOutSec': 0.0,
+                                    'muted': False,
+                                })
+                            replaced = True
+
+                    if not replaced:
+                        # Place mastered song on first free manual audio track (A1-A3) at frame 0
+                        placed_track = None
+                        for tk in MANUAL_AUDIO_TRACK_KEYS:
+                            lane = tracks.setdefault(tk, [])
+                            overlaps = any(
+                                isinstance(c, dict) and js_round(c.get('timelineStartFrame', 0)) < max_aud_frames
+                                and (js_round(c.get('timelineStartFrame', 0)) + max(1, js_round((c.get('outFrame', 1) - c.get('inFrame', 0)) / max(0.05, to_number(c.get('speed'), 1.0))))) > 0
+                                for c in lane
+                            )
+                            if not overlaps:
+                                placed_track = tk
+                                break
+                        if not placed_track:
+                            placed_track = MANUAL_AUDIO_TRACK_KEYS[0]
+                        tracks[placed_track].append({
+                            'id': generate_id('clip', 6),
+                            'sourceId': audio_source['id'],
+                            'inFrame': 0,
+                            'outFrame': max_aud_frames,
+                            'timelineStartFrame': 0,
+                            'volume': 1.0,
+                            'speed': 1.0,
+                            'reversed': False,
+                            'mirrored': False,
+                            'fadeInSec': 0.0,
+                            'fadeOutSec': 0.0,
+                            'muted': False,
+                        })
+
+                project['updatedAt'] = iso_now()
+                normalize_project_data(project)
+                verify_project_sources(project, paths_obj)
+                write_project_json_atomic(paths_obj, project)
+
+            return self.send_json(200, {
+                'ok': True,
+                'mode': mode,
+                'source': mux_source or audio_source,
+                'audioSource': audio_source,
+                'encoderUsed': encoder_used,
+                'project': project,
             })
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
