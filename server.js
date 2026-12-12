@@ -1565,6 +1565,79 @@ function sanitizeTrack1LockGroups(track1) {
   }
 }
 
+function sanitizeAudioLockGroups(tracks) {
+  if (!tracks || typeof tracks !== 'object') return;
+  if (Array.isArray(tracks.track0)) {
+    for (const clip of tracks.track0) {
+      if (clip && typeof clip === 'object') delete clip.lockGroupId;
+    }
+  }
+
+  const byGroup = new Map();
+  for (const tk of MANUAL_AUDIO_TRACK_KEYS) {
+    const list = tracks[tk];
+    if (!Array.isArray(list)) continue;
+    for (const clip of list) {
+      if (!clip || typeof clip !== 'object') continue;
+      const rawGid = typeof clip.lockGroupId === 'string' ? clip.lockGroupId.trim() : '';
+      if (!rawGid) {
+        delete clip.lockGroupId;
+        continue;
+      }
+      clip.lockGroupId = rawGid;
+      if (!byGroup.has(rawGid)) byGroup.set(rawGid, []);
+      byGroup.get(rawGid).push({ trackKey: tk, clip });
+    }
+  }
+
+  let movedAny = false;
+  for (const [gid, entries] of byGroup.entries()) {
+    if (entries.length < 2) {
+      for (const entry of entries) {
+        delete entry.clip.lockGroupId;
+      }
+      continue;
+    }
+    let targetTrackKey = entries[0].trackKey;
+    for (const tk of MANUAL_AUDIO_TRACK_KEYS) {
+      if (entries.some((e) => e.trackKey === tk)) {
+        targetTrackKey = tk;
+        break;
+      }
+    }
+    const moveSet = new Set(entries.filter((e) => e.trackKey !== targetTrackKey).map((e) => e.clip));
+    if (moveSet.size > 0) {
+      movedAny = true;
+      if (!Array.isArray(tracks[targetTrackKey])) tracks[targetTrackKey] = [];
+      for (const tk of MANUAL_AUDIO_TRACK_KEYS) {
+        if (tk === targetTrackKey || !Array.isArray(tracks[tk])) continue;
+        tracks[tk] = tracks[tk].filter((c) => !moveSet.has(c));
+      }
+      const targetSet = new Set(tracks[targetTrackKey]);
+      for (const entry of entries) {
+        if (entry.trackKey !== targetTrackKey && !targetSet.has(entry.clip)) {
+          tracks[targetTrackKey].push(entry.clip);
+          targetSet.add(entry.clip);
+        }
+      }
+    }
+    for (const entry of entries) {
+      entry.clip.lockGroupId = gid;
+    }
+  }
+
+  if (movedAny) {
+    for (const tk of MANUAL_AUDIO_TRACK_KEYS) {
+      if (!Array.isArray(tracks[tk])) continue;
+      tracks[tk].sort(
+        (a, b) =>
+          (Number(a?.timelineStartFrame) || 0) - (Number(b?.timelineStartFrame) || 0) ||
+          String(a?.id || '').localeCompare(String(b?.id || ''))
+      );
+    }
+  }
+}
+
 function normalizeProjectData(project) {
   if (!project || typeof project !== 'object') return project;
   if (!project.tracks || typeof project.tracks !== 'object') {
@@ -1593,13 +1666,15 @@ function normalizeProjectData(project) {
   project.tracks.track0 = Array.isArray(project.tracks.track0)
     ? project.tracks.track0.map((c) => {
         const sp = Number(c && c.speed);
-        return {
+        const next = {
           ...c,
           speed: Number.isFinite(sp) && sp > 0 ? sp : 1,
           reversed: Boolean(c && c.reversed),
           mirrored: Boolean(c && c.mirrored),
           muted: Boolean(c && c.muted),
         };
+        delete next.lockGroupId;
+        return next;
       })
     : [];
   for (const tk of MANUAL_AUDIO_TRACK_KEYS) {
@@ -1614,10 +1689,14 @@ function normalizeProjectData(project) {
           if ('reversed' in next) next.reversed = Boolean(next.reversed);
           if ('mirrored' in next) next.mirrored = Boolean(next.mirrored);
           if ('muted' in next) next.muted = Boolean(next.muted);
+          const gid = typeof next.lockGroupId === 'string' ? next.lockGroupId.trim() : '';
+          if (gid) next.lockGroupId = gid;
+          else delete next.lockGroupId;
           return next;
         })
       : [];
   }
+  sanitizeAudioLockGroups(project.tracks);
   project.trackMuted = normalizeTrackMuted(project.trackMuted);
   project.mergedInto = normalizeMergedInto(project.mergedInto);
   project.isMergeTarget = project.mergedInto ? false : Boolean(project.isMergeTarget);
@@ -1947,7 +2026,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.5.13',
+    version: '1.5.14',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -1955,7 +2034,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.5.13').replace(/^v/i, '').trim() || '1.5.13';
+        const version = String(data.version || '1.5.14').replace(/^v/i, '').trim() || '1.5.14';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -3385,6 +3464,19 @@ app.post('/api/projects/:id/merge-into', (req, res) => {
         if (sourceIdMap.has(newClip.sourceId)) newClip.sourceId = sourceIdMap.get(newClip.sourceId);
         if (typeof newClip.linkedVideoClipId === 'string' && clipIdMap.has(newClip.linkedVideoClipId)) {
           newClip.linkedVideoClipId = clipIdMap.get(newClip.linkedVideoClipId);
+        }
+        if (tk === 'track0') {
+          delete newClip.lockGroupId;
+        } else {
+          const rawAgid = typeof newClip.lockGroupId === 'string' ? newClip.lockGroupId.trim() : '';
+          if (rawAgid) {
+            if (!lockGroupMap.has(rawAgid)) {
+              lockGroupMap.set(rawAgid, `grp_${crypto.randomBytes(5).toString('hex')}`);
+            }
+            newClip.lockGroupId = lockGroupMap.get(rawAgid);
+          } else {
+            delete newClip.lockGroupId;
+          }
         }
         const origStart = Math.max(0, Math.round(Number(newClip.timelineStartFrame) || 0));
         newClip.timelineStartFrame = origStart + offsetFrames;

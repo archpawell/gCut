@@ -1,11 +1,22 @@
 {
-  "version": "1.5.13",
+  "version": "1.5.14",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.14",
+      "type": "tiny",
+      "date": "2026-12-13",
+      "title": "Cross-Track Audio Multi-Select & Audio Lock Groups",
+      "changes": [
+        "Added Cmd/Ctrl+Click multi-select and Shift+Click range select across manual audio timelines (A1–A3), with an informative prompt if attempting to lock auto-linked A0 clips",
+        "Added Lock Audio Together via right-click menu: assigns a lock group and moves all locked audio elements onto a single audio timeline (topmost involved A1 > A2 > A3) while preserving exact start times and allowing overlaps",
+        "Added shared locked audio group behavior: bounding amber highlight span, atomic horizontal & cross-track drag without self-snapping, outer-edge trim handles and fades, group Volume & Mute controls, Duplicate Locked Group, Delete, Unlock Audio Group, atomic ripple/shift, Undo/Redo across relocated lanes, plus server.py/server.js normalization and merge remapping"
+      ]
+    },
     {
       "version": "1.5.13",
       "type": "tiny",

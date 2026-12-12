@@ -99,7 +99,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.5.13',
+        'version': '1.5.14',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -108,7 +108,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.5.13').lstrip('vV').strip() or '1.5.13'
+                ver = str(data.get('version') or '1.5.14').lstrip('vV').strip() or '1.5.14'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -1974,6 +1974,70 @@ def sanitize_track1_lock_groups(track1):
         i = j
 
 
+def sanitize_audio_lock_groups(tracks):
+    if not isinstance(tracks, dict):
+        return
+    t0 = tracks.get('track0')
+    if isinstance(t0, list):
+        for clip in t0:
+            if isinstance(clip, dict):
+                clip.pop('lockGroupId', None)
+
+    by_group = {}
+    for tk in MANUAL_AUDIO_TRACK_KEYS:
+        lst = tracks.get(tk)
+        if not isinstance(lst, list):
+            continue
+        for clip in lst:
+            if not isinstance(clip, dict):
+                continue
+            raw_gid = clip.get('lockGroupId')
+            gid = raw_gid.strip() if isinstance(raw_gid, str) else ''
+            if not gid:
+                clip.pop('lockGroupId', None)
+                continue
+            clip['lockGroupId'] = gid
+            by_group.setdefault(gid, []).append((tk, clip))
+
+    moved_any = False
+    for gid, entries in by_group.items():
+        if len(entries) < 2:
+            for _, clip in entries:
+                clip.pop('lockGroupId', None)
+            continue
+        involved_tracks = {tk for tk, _ in entries}
+        target_tk = entries[0][0]
+        for tk in MANUAL_AUDIO_TRACK_KEYS:
+            if tk in involved_tracks:
+                target_tk = tk
+                break
+        move_ids = {id(clip) for tk, clip in entries if tk != target_tk}
+        if move_ids:
+            moved_any = True
+            if not isinstance(tracks.get(target_tk), list):
+                tracks[target_tk] = []
+            for tk in MANUAL_AUDIO_TRACK_KEYS:
+                if tk == target_tk or not isinstance(tracks.get(tk), list):
+                    continue
+                tracks[tk] = [c for c in tracks[tk] if id(c) not in move_ids]
+            existing_ptrs = {id(c) for c in tracks[target_tk]}
+            for tk, clip in entries:
+                if tk != target_tk and id(clip) not in existing_ptrs:
+                    tracks[target_tk].append(clip)
+                    existing_ptrs.add(id(clip))
+        for _, clip in entries:
+            clip['lockGroupId'] = gid
+
+    if moved_any:
+        for tk in MANUAL_AUDIO_TRACK_KEYS:
+            lst = tracks.get(tk)
+            if isinstance(lst, list):
+                lst.sort(key=lambda c: (
+                    to_number(c.get('timelineStartFrame'), 0) if isinstance(c, dict) else 0,
+                    str(c.get('id') or '') if isinstance(c, dict) else '',
+                ))
+
+
 def normalize_project_data(project):
     if not isinstance(project, dict):
         return project
@@ -2016,6 +2080,7 @@ def normalize_project_data(project):
                 'mirrored': bool(clip.get('mirrored')),
                 'muted': bool(clip.get('muted')),
             })
+            clip.pop('lockGroupId', None)
             norm_t0.append(clip)
     tracks['track0'] = norm_t0
 
@@ -2034,8 +2099,14 @@ def normalize_project_data(project):
                     clip['mirrored'] = bool(clip.get('mirrored'))
                 if 'muted' in clip:
                     clip['muted'] = bool(clip.get('muted'))
+                gid = clip.get('lockGroupId')
+                if isinstance(gid, str) and gid.strip():
+                    clip['lockGroupId'] = gid.strip()
+                else:
+                    clip.pop('lockGroupId', None)
                 norm_tk.append(clip)
         tracks[tk] = norm_tk
+    sanitize_audio_lock_groups(tracks)
 
     project['trackMuted'] = normalize_track_muted(project.get('trackMuted'))
     project['mergedInto'] = normalize_merged_into(project.get('mergedInto'))
@@ -7053,6 +7124,17 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                         old_linked = new_clip.get('linkedVideoClipId')
                         if isinstance(old_linked, str) and old_linked in clip_id_map:
                             new_clip['linkedVideoClipId'] = clip_id_map[old_linked]
+                        if tk == 'track0':
+                            new_clip.pop('lockGroupId', None)
+                        else:
+                            old_agid = new_clip.get('lockGroupId')
+                            if isinstance(old_agid, str) and old_agid.strip():
+                                clean_agid = old_agid.strip()
+                                if clean_agid not in lock_group_map:
+                                    lock_group_map[clean_agid] = generate_id('grp', 5)
+                                new_clip['lockGroupId'] = lock_group_map[clean_agid]
+                            else:
+                                new_clip.pop('lockGroupId', None)
                         orig_start = max(0, js_round(to_number(new_clip.get('timelineStartFrame'), 0)))
                         new_clip['timelineStartFrame'] = orig_start + offset_frames
                         dst_tracks[tk].append(new_clip)
