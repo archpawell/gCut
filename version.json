@@ -1,11 +1,22 @@
 {
-  "version": "1.5.11",
+  "version": "1.5.12",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.12",
+      "type": "tiny",
+      "date": "2026-12-12",
+      "title": "Single-Line Color Panel, Verify Hover Tooltip & Persisted Sources Filters",
+      "changes": [
+        "Reflowed all 7 Color panel controls onto a single row per parameter (label, − button, slider, + button, numeric value) and widened the Color panel to 288px",
+        "Added an instant on-hover 'Verify source files' tooltip to the Sources Verify button",
+        "Persisted the Sources All/Used/Unused and ALL/VID/AUD filter selections in localStorage across page reloads and project switches"
+      ]
+    },
     {
       "version": "1.5.11",
       "type": "tiny",

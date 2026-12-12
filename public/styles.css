@@ -401,6 +401,38 @@ code {
   height: 28px;
 }
 
+.icon-btn[data-tooltip] {
+  position: relative;
+}
+
+.icon-btn[data-tooltip]::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  white-space: nowrap;
+  pointer-events: none;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  background: var(--text-primary);
+  color: var(--bg-surface);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.12s ease 0.1s, visibility 0.12s ease 0.1s;
+}
+
+.icon-btn[data-tooltip]:hover::after,
+.icon-btn[data-tooltip]:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+}
+
 /* Studio Main Layout */
 .studio-main {
   display: flex;
@@ -2935,17 +2967,17 @@ code {
 }
 
 .color-grading-panel {
-  width: 214px;
+  width: 288px;
   max-height: 290px;
   height: 100%;
-  padding: 7px 10px;
+  padding: 8px 10px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: 12px;
   display: flex;
   flex-direction: column;
   justify-content: flex-start;
-  gap: 4px;
+  gap: 5px;
   flex-shrink: 0;
   overflow-y: auto;
 }
@@ -2998,7 +3030,7 @@ body.is-fullscreen .color-grading-panel {
 .cg-sliders {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 5px;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -3008,8 +3040,22 @@ body.is-fullscreen .color-grading-panel {
 
 .cg-group {
   display: flex;
-  flex-direction: column;
-  gap: 1px;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+.cg-label {
+  width: 58px;
+  flex-shrink: 0;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .cg-label-row {
@@ -3024,33 +3070,29 @@ body.is-fullscreen .color-grading-panel {
 
 .cg-val-badge {
   font-family: "Google Sans Mono", ui-monospace, monospace;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--text-primary);
-  min-width: 34px;
+  width: 36px;
+  min-width: 36px;
+  flex-shrink: 0;
   text-align: right;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
-}
-
-.cg-slider-row {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  height: 15px;
 }
 
 .cg-sign-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 15px;
+  width: 18px;
+  height: 18px;
   padding: 0;
   border: none;
   border-radius: 4px;
   background: transparent;
   font-family: "Google Sans Mono", ui-monospace, monospace;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
   line-height: 1;
   color: var(--text-secondary);
@@ -3076,8 +3118,8 @@ body.is-fullscreen .color-grading-panel {
 
 .cg-slider {
   flex: 1;
-  min-width: 0;
-  height: 13px;
+  min-width: 80px;
+  height: 14px;
   margin: 0;
   accent-color: var(--accent-blue);
   cursor: pointer;

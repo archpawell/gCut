@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261212g" />
+  <link rel="stylesheet" href="/styles.css?v=20261212h" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -29,7 +29,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.11</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.12</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -120,7 +120,7 @@
             <span id="sourceCountPill" class="count-pill">0</span>
           </div>
           <div class="panel-actions">
-            <button id="verifySourcesBtn" class="icon-btn icon-btn-sm" title="Verify external linked files">
+            <button id="verifySourcesBtn" class="icon-btn icon-btn-sm" data-tooltip="Verify source files" aria-label="Verify source files">
               <span class="material-symbols-rounded">fact_check</span>
             </button>
             <button id="addFromDiskBtn" class="btn btn-tonal btn-sm" title="Browse macOS folders (~/Downloads)">
@@ -239,87 +239,59 @@
 
             <div class="cg-sliders">
               <div class="cg-group">
-                <div class="cg-label-row">
-                  <label for="cgExposureSlider">Exposure</label>
-                  <span id="cgExposureVal" class="cg-val-badge">0</span>
-                </div>
-                <div class="cg-slider-row">
-                  <button type="button" class="cg-sign-btn" data-cg-field="exposure" data-cg-step="-1" title="Decrease Exposure by 1" aria-label="Decrease Exposure by 1" disabled>−</button>
-                  <input id="cgExposureSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Exposure to 0" disabled />
-                  <button type="button" class="cg-sign-btn" data-cg-field="exposure" data-cg-step="1" title="Increase Exposure by 1" aria-label="Increase Exposure by 1" disabled>+</button>
-                </div>
+                <label class="cg-label" for="cgExposureSlider">Exposure</label>
+                <button type="button" class="cg-sign-btn" data-cg-field="exposure" data-cg-step="-1" title="Decrease Exposure by 1" aria-label="Decrease Exposure by 1" disabled>−</button>
+                <input id="cgExposureSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Exposure to 0" disabled />
+                <button type="button" class="cg-sign-btn" data-cg-field="exposure" data-cg-step="1" title="Increase Exposure by 1" aria-label="Increase Exposure by 1" disabled>+</button>
+                <span id="cgExposureVal" class="cg-val-badge">0</span>
               </div>
 
               <div class="cg-group">
-                <div class="cg-label-row">
-                  <label for="cgSaturationSlider">Saturation</label>
-                  <span id="cgSaturationVal" class="cg-val-badge">0</span>
-                </div>
-                <div class="cg-slider-row">
-                  <button type="button" class="cg-sign-btn" data-cg-field="saturation" data-cg-step="-1" title="Decrease Saturation by 1" aria-label="Decrease Saturation by 1" disabled>−</button>
-                  <input id="cgSaturationSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Saturation to 0" disabled />
-                  <button type="button" class="cg-sign-btn" data-cg-field="saturation" data-cg-step="1" title="Increase Saturation by 1" aria-label="Increase Saturation by 1" disabled>+</button>
-                </div>
+                <label class="cg-label" for="cgSaturationSlider">Saturation</label>
+                <button type="button" class="cg-sign-btn" data-cg-field="saturation" data-cg-step="-1" title="Decrease Saturation by 1" aria-label="Decrease Saturation by 1" disabled>−</button>
+                <input id="cgSaturationSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Saturation to 0" disabled />
+                <button type="button" class="cg-sign-btn" data-cg-field="saturation" data-cg-step="1" title="Increase Saturation by 1" aria-label="Increase Saturation by 1" disabled>+</button>
+                <span id="cgSaturationVal" class="cg-val-badge">0</span>
               </div>
 
               <div class="cg-group">
-                <div class="cg-label-row">
-                  <label for="cgContrastSlider">Contrast</label>
-                  <span id="cgContrastVal" class="cg-val-badge">0</span>
-                </div>
-                <div class="cg-slider-row">
-                  <button type="button" class="cg-sign-btn" data-cg-field="contrast" data-cg-step="-1" title="Decrease Contrast by 1" aria-label="Decrease Contrast by 1" disabled>−</button>
-                  <input id="cgContrastSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Contrast to 0" disabled />
-                  <button type="button" class="cg-sign-btn" data-cg-field="contrast" data-cg-step="1" title="Increase Contrast by 1" aria-label="Increase Contrast by 1" disabled>+</button>
-                </div>
+                <label class="cg-label" for="cgContrastSlider">Contrast</label>
+                <button type="button" class="cg-sign-btn" data-cg-field="contrast" data-cg-step="-1" title="Decrease Contrast by 1" aria-label="Decrease Contrast by 1" disabled>−</button>
+                <input id="cgContrastSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Contrast to 0" disabled />
+                <button type="button" class="cg-sign-btn" data-cg-field="contrast" data-cg-step="1" title="Increase Contrast by 1" aria-label="Increase Contrast by 1" disabled>+</button>
+                <span id="cgContrastVal" class="cg-val-badge">0</span>
               </div>
 
               <div class="cg-group">
-                <div class="cg-label-row">
-                  <label for="cgHueSlider">Hue</label>
-                  <span id="cgHueVal" class="cg-val-badge">0°</span>
-                </div>
-                <div class="cg-slider-row">
-                  <button type="button" class="cg-sign-btn" data-cg-field="hue" data-cg-step="-1" title="Decrease Hue by 1°" aria-label="Decrease Hue by 1 degree" disabled>−</button>
-                  <input id="cgHueSlider" class="cg-slider" type="range" min="-180" max="180" step="1" value="0" title="Double-click to reset Hue to 0°" disabled />
-                  <button type="button" class="cg-sign-btn" data-cg-field="hue" data-cg-step="1" title="Increase Hue by 1°" aria-label="Increase Hue by 1 degree" disabled>+</button>
-                </div>
+                <label class="cg-label" for="cgHueSlider">Hue</label>
+                <button type="button" class="cg-sign-btn" data-cg-field="hue" data-cg-step="-1" title="Decrease Hue by 1°" aria-label="Decrease Hue by 1 degree" disabled>−</button>
+                <input id="cgHueSlider" class="cg-slider" type="range" min="-180" max="180" step="1" value="0" title="Double-click to reset Hue to 0°" disabled />
+                <button type="button" class="cg-sign-btn" data-cg-field="hue" data-cg-step="1" title="Increase Hue by 1°" aria-label="Increase Hue by 1 degree" disabled>+</button>
+                <span id="cgHueVal" class="cg-val-badge">0°</span>
               </div>
 
               <div class="cg-group">
-                <div class="cg-label-row">
-                  <label for="cgRedSlider">Red</label>
-                  <span id="cgRedVal" class="cg-val-badge">0</span>
-                </div>
-                <div class="cg-slider-row">
-                  <button type="button" class="cg-sign-btn" data-cg-field="red" data-cg-step="-1" title="Decrease Red by 1" aria-label="Decrease Red by 1" disabled>−</button>
-                  <input id="cgRedSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Red to 0" disabled />
-                  <button type="button" class="cg-sign-btn" data-cg-field="red" data-cg-step="1" title="Increase Red by 1" aria-label="Increase Red by 1" disabled>+</button>
-                </div>
+                <label class="cg-label" for="cgRedSlider">Red</label>
+                <button type="button" class="cg-sign-btn" data-cg-field="red" data-cg-step="-1" title="Decrease Red by 1" aria-label="Decrease Red by 1" disabled>−</button>
+                <input id="cgRedSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Red to 0" disabled />
+                <button type="button" class="cg-sign-btn" data-cg-field="red" data-cg-step="1" title="Increase Red by 1" aria-label="Increase Red by 1" disabled>+</button>
+                <span id="cgRedVal" class="cg-val-badge">0</span>
               </div>
 
               <div class="cg-group">
-                <div class="cg-label-row">
-                  <label for="cgGreenSlider">Green</label>
-                  <span id="cgGreenVal" class="cg-val-badge">0</span>
-                </div>
-                <div class="cg-slider-row">
-                  <button type="button" class="cg-sign-btn" data-cg-field="green" data-cg-step="-1" title="Decrease Green by 1" aria-label="Decrease Green by 1" disabled>−</button>
-                  <input id="cgGreenSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Green to 0" disabled />
-                  <button type="button" class="cg-sign-btn" data-cg-field="green" data-cg-step="1" title="Increase Green by 1" aria-label="Increase Green by 1" disabled>+</button>
-                </div>
+                <label class="cg-label" for="cgGreenSlider">Green</label>
+                <button type="button" class="cg-sign-btn" data-cg-field="green" data-cg-step="-1" title="Decrease Green by 1" aria-label="Decrease Green by 1" disabled>−</button>
+                <input id="cgGreenSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Green to 0" disabled />
+                <button type="button" class="cg-sign-btn" data-cg-field="green" data-cg-step="1" title="Increase Green by 1" aria-label="Increase Green by 1" disabled>+</button>
+                <span id="cgGreenVal" class="cg-val-badge">0</span>
               </div>
 
               <div class="cg-group">
-                <div class="cg-label-row">
-                  <label for="cgBlueSlider">Blue</label>
-                  <span id="cgBlueVal" class="cg-val-badge">0</span>
-                </div>
-                <div class="cg-slider-row">
-                  <button type="button" class="cg-sign-btn" data-cg-field="blue" data-cg-step="-1" title="Decrease Blue by 1" aria-label="Decrease Blue by 1" disabled>−</button>
-                  <input id="cgBlueSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Blue to 0" disabled />
-                  <button type="button" class="cg-sign-btn" data-cg-field="blue" data-cg-step="1" title="Increase Blue by 1" aria-label="Increase Blue by 1" disabled>+</button>
-                </div>
+                <label class="cg-label" for="cgBlueSlider">Blue</label>
+                <button type="button" class="cg-sign-btn" data-cg-field="blue" data-cg-step="-1" title="Decrease Blue by 1" aria-label="Decrease Blue by 1" disabled>−</button>
+                <input id="cgBlueSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Blue to 0" disabled />
+                <button type="button" class="cg-sign-btn" data-cg-field="blue" data-cg-step="1" title="Increase Blue by 1" aria-label="Increase Blue by 1" disabled>+</button>
+                <span id="cgBlueVal" class="cg-val-badge">0</span>
               </div>
             </div>
           </aside>
@@ -1797,6 +1769,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261212g"></script>
+  <script src="/app.js?v=20261212h"></script>
 </body>
 </html>

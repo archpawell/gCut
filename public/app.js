@@ -73,9 +73,43 @@
   // -------------------------------------------------------------------------
   // State
   // -------------------------------------------------------------------------
+  const SOURCES_USAGE_FILTER_STORAGE_KEY = 'gcut_sources_usage_filter';
+  const SOURCES_TYPE_FILTER_STORAGE_KEY = 'gcut_sources_type_filter';
+  const VALID_SOURCES_USAGE_FILTERS = new Set(['all', 'used', 'unused']);
+  const VALID_SOURCES_TYPE_FILTERS = new Set(['all', 'video', 'audio']);
+
+  function loadSavedSourcesFilters() {
+    let usage = 'all';
+    let type = 'all';
+    try {
+      const rawUsage = localStorage.getItem(SOURCES_USAGE_FILTER_STORAGE_KEY);
+      const rawType = localStorage.getItem(SOURCES_TYPE_FILTER_STORAGE_KEY);
+      if (VALID_SOURCES_USAGE_FILTERS.has(rawUsage)) usage = rawUsage;
+      if (VALID_SOURCES_TYPE_FILTERS.has(rawType)) type = rawType;
+    } catch {
+      // Ignore storage access errors
+    }
+    return { usage, type };
+  }
+
+  function saveSourcesFilters(usage, type) {
+    try {
+      if (VALID_SOURCES_USAGE_FILTERS.has(usage)) {
+        localStorage.setItem(SOURCES_USAGE_FILTER_STORAGE_KEY, usage);
+      }
+      if (VALID_SOURCES_TYPE_FILTERS.has(type)) {
+        localStorage.setItem(SOURCES_TYPE_FILTER_STORAGE_KEY, type);
+      }
+    } catch {
+      // Ignore storage write errors
+    }
+  }
+
+  const initialSourcesFilters = loadSavedSourcesFilters();
+
   const state = {
     systemStatus: {
-      version: '1.5.11',
+      version: '1.5.12',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -88,7 +122,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.5.11',
+    appVersion: '1.5.12',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -116,8 +150,8 @@
     updateInfo: null,
     updateCheckTimer: null,
     sourcesFilterText: '',
-    sourcesUsageFilter: 'all',
-    sourcesTypeFilter: 'all',
+    sourcesUsageFilter: initialSourcesFilters.usage,
+    sourcesTypeFilter: initialSourcesFilters.type,
     pendingMergeSourceProject: null,
     project: null,
     projectsList: [],
@@ -2183,8 +2217,9 @@
     closeFxClipContextMenu();
     state.playheadFrame = 0;
     state.sourcesFilterText = '';
-    state.sourcesUsageFilter = 'all';
-    state.sourcesTypeFilter = 'all';
+    const savedSourcesFilters = loadSavedSourcesFilters();
+    state.sourcesUsageFilter = savedSourcesFilters.usage;
+    state.sourcesTypeFilter = savedSourcesFilters.type;
     if (el.sourcesSearchInput) el.sourcesSearchInput.value = '';
     if (el.sourcesSearchClearBtn) el.sourcesSearchClearBtn.classList.add('hidden');
     syncSourcesFilterButtons();
@@ -8909,7 +8944,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.5.11').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.5.12').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -12517,7 +12552,9 @@
       el.sourcesUsageFilterGroup.addEventListener('click', (e) => {
         const btn = e.target.closest('[data-usage-filter]');
         if (!btn) return;
-        state.sourcesUsageFilter = btn.dataset.usageFilter || 'all';
+        const nextUsage = btn.dataset.usageFilter || 'all';
+        state.sourcesUsageFilter = VALID_SOURCES_USAGE_FILTERS.has(nextUsage) ? nextUsage : 'all';
+        saveSourcesFilters(state.sourcesUsageFilter, state.sourcesTypeFilter);
         syncSourcesFilterButtons();
         renderSourcesList();
       });
@@ -12526,7 +12563,9 @@
       el.sourcesTypeFilterGroup.addEventListener('click', (e) => {
         const btn = e.target.closest('[data-type-filter]');
         if (!btn) return;
-        state.sourcesTypeFilter = btn.dataset.typeFilter || 'all';
+        const nextType = btn.dataset.typeFilter || 'all';
+        state.sourcesTypeFilter = VALID_SOURCES_TYPE_FILTERS.has(nextType) ? nextType : 'all';
+        saveSourcesFilters(state.sourcesUsageFilter, state.sourcesTypeFilter);
         syncSourcesFilterButtons();
         renderSourcesList();
       });
@@ -13033,6 +13072,7 @@
   // -------------------------------------------------------------------------
   async function init() {
     applyTheme(localStorage.getItem('montage_theme') || 'dark');
+    syncSourcesFilterButtons();
     prepareMagSnapIcon();
     drawVuMeter(true);
     wireEvents();
