@@ -1,11 +1,24 @@
 {
-  "version": "1.5.10",
+  "version": "1.5.11",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.11",
+      "type": "tiny",
+      "date": "2026-12-12",
+      "title": "UI Polish, Stepper Buttons & Ungrouped Multi-Delete",
+      "changes": [
+        "Renamed the export Download button label from 'Download MP4' to 'Download'",
+        "Removed the redundant Master button from the timeline inspector panel, leaving Master Audio in the top-right app toolbar next to Tools",
+        "Made the − and + signs on all 7 Color panel sliders clickable buttons that step each parameter by -1 or +1 (supporting locked groups, clamp guards, and Undo)",
+        "Allowed deleting multiple selected Video Track clips even when they are not locked into a group, matching locked-group deletion with connected audio confirmation and ripple handling",
+        "Matched the MagSnap button height (28px) to the top-right toolbar buttons with a compact 13px icon"
+      ]
+    },
     {
       "version": "1.5.10",
       "type": "tiny",

@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261212f" />
+  <link rel="stylesheet" href="/styles.css?v=20261212g" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -29,7 +29,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.10</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.11</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -60,8 +60,8 @@
         <span class="material-symbols-rounded">redo</span>
       </button>
       <div class="toolbar-divider"></div>
-      <button id="snapToggleBtn" class="btn btn-toggle btn-magsnap active" title="Magnetic Snapping (~8px)">
-        <img id="magSnapIcon" class="magsnap-icon" src="/magnet.png" alt="" width="15" height="15" />
+      <button id="snapToggleBtn" class="btn btn-toggle btn-sm btn-magsnap active" title="Magnetic Snapping (~8px)">
+        <img id="magSnapIcon" class="magsnap-icon" src="/magnet.png" alt="" width="13" height="13" />
         <span>MagSnap</span>
       </button>
     </div>
@@ -244,9 +244,9 @@
                   <span id="cgExposureVal" class="cg-val-badge">0</span>
                 </div>
                 <div class="cg-slider-row">
-                  <span class="cg-sign">−</span>
+                  <button type="button" class="cg-sign-btn" data-cg-field="exposure" data-cg-step="-1" title="Decrease Exposure by 1" aria-label="Decrease Exposure by 1" disabled>−</button>
                   <input id="cgExposureSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Exposure to 0" disabled />
-                  <span class="cg-sign">+</span>
+                  <button type="button" class="cg-sign-btn" data-cg-field="exposure" data-cg-step="1" title="Increase Exposure by 1" aria-label="Increase Exposure by 1" disabled>+</button>
                 </div>
               </div>
 
@@ -256,9 +256,9 @@
                   <span id="cgSaturationVal" class="cg-val-badge">0</span>
                 </div>
                 <div class="cg-slider-row">
-                  <span class="cg-sign">−</span>
+                  <button type="button" class="cg-sign-btn" data-cg-field="saturation" data-cg-step="-1" title="Decrease Saturation by 1" aria-label="Decrease Saturation by 1" disabled>−</button>
                   <input id="cgSaturationSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Saturation to 0" disabled />
-                  <span class="cg-sign">+</span>
+                  <button type="button" class="cg-sign-btn" data-cg-field="saturation" data-cg-step="1" title="Increase Saturation by 1" aria-label="Increase Saturation by 1" disabled>+</button>
                 </div>
               </div>
 
@@ -268,9 +268,9 @@
                   <span id="cgContrastVal" class="cg-val-badge">0</span>
                 </div>
                 <div class="cg-slider-row">
-                  <span class="cg-sign">−</span>
+                  <button type="button" class="cg-sign-btn" data-cg-field="contrast" data-cg-step="-1" title="Decrease Contrast by 1" aria-label="Decrease Contrast by 1" disabled>−</button>
                   <input id="cgContrastSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Contrast to 0" disabled />
-                  <span class="cg-sign">+</span>
+                  <button type="button" class="cg-sign-btn" data-cg-field="contrast" data-cg-step="1" title="Increase Contrast by 1" aria-label="Increase Contrast by 1" disabled>+</button>
                 </div>
               </div>
 
@@ -280,9 +280,9 @@
                   <span id="cgHueVal" class="cg-val-badge">0°</span>
                 </div>
                 <div class="cg-slider-row">
-                  <span class="cg-sign">−</span>
+                  <button type="button" class="cg-sign-btn" data-cg-field="hue" data-cg-step="-1" title="Decrease Hue by 1°" aria-label="Decrease Hue by 1 degree" disabled>−</button>
                   <input id="cgHueSlider" class="cg-slider" type="range" min="-180" max="180" step="1" value="0" title="Double-click to reset Hue to 0°" disabled />
-                  <span class="cg-sign">+</span>
+                  <button type="button" class="cg-sign-btn" data-cg-field="hue" data-cg-step="1" title="Increase Hue by 1°" aria-label="Increase Hue by 1 degree" disabled>+</button>
                 </div>
               </div>
 
@@ -292,9 +292,9 @@
                   <span id="cgRedVal" class="cg-val-badge">0</span>
                 </div>
                 <div class="cg-slider-row">
-                  <span class="cg-sign">−</span>
+                  <button type="button" class="cg-sign-btn" data-cg-field="red" data-cg-step="-1" title="Decrease Red by 1" aria-label="Decrease Red by 1" disabled>−</button>
                   <input id="cgRedSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Red to 0" disabled />
-                  <span class="cg-sign">+</span>
+                  <button type="button" class="cg-sign-btn" data-cg-field="red" data-cg-step="1" title="Increase Red by 1" aria-label="Increase Red by 1" disabled>+</button>
                 </div>
               </div>
 
@@ -304,9 +304,9 @@
                   <span id="cgGreenVal" class="cg-val-badge">0</span>
                 </div>
                 <div class="cg-slider-row">
-                  <span class="cg-sign">−</span>
+                  <button type="button" class="cg-sign-btn" data-cg-field="green" data-cg-step="-1" title="Decrease Green by 1" aria-label="Decrease Green by 1" disabled>−</button>
                   <input id="cgGreenSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Green to 0" disabled />
-                  <span class="cg-sign">+</span>
+                  <button type="button" class="cg-sign-btn" data-cg-field="green" data-cg-step="1" title="Increase Green by 1" aria-label="Increase Green by 1" disabled>+</button>
                 </div>
               </div>
 
@@ -316,9 +316,9 @@
                   <span id="cgBlueVal" class="cg-val-badge">0</span>
                 </div>
                 <div class="cg-slider-row">
-                  <span class="cg-sign">−</span>
+                  <button type="button" class="cg-sign-btn" data-cg-field="blue" data-cg-step="-1" title="Decrease Blue by 1" aria-label="Decrease Blue by 1" disabled>−</button>
                   <input id="cgBlueSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Blue to 0" disabled />
-                  <span class="cg-sign">+</span>
+                  <button type="button" class="cg-sign-btn" data-cg-field="blue" data-cg-step="1" title="Increase Blue by 1" aria-label="Increase Blue by 1" disabled>+</button>
                 </div>
               </div>
             </div>
@@ -475,10 +475,6 @@
                 <input id="fadeOutInput" type="number" min="0" max="60" step="0.1" value="0.0" class="input-num-sm" />
                 <span class="unit-label">s</span>
               </label>
-              <button id="inspectorMasterAudioBtn" type="button" class="btn btn-outlined btn-sm" title="Open Master Audio Studio for Selected Audio">
-                <span class="material-symbols-rounded">graphic_eq</span>
-                <span>Master</span>
-              </button>
             </div>
 
             <!-- Video Filter Segment Inspector (5px FX Strip) -->
@@ -818,7 +814,7 @@
           <div id="exportDoneActions" class="export-done-actions hidden">
             <a id="exportDownloadLink" href="#" class="btn btn-primary" download>
               <span class="material-symbols-rounded">download</span>
-              <span>Download MP4</span>
+              <span>Download</span>
             </a>
             <span id="exportSavedPathNote" class="export-saved-note"></span>
           </div>
@@ -1801,6 +1797,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261212f"></script>
+  <script src="/app.js?v=20261212g"></script>
 </body>
 </html>
