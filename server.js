@@ -1942,7 +1942,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.5.9',
+    version: '1.5.10',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -1950,7 +1950,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.5.9').replace(/^v/i, '').trim() || '1.5.9';
+        const version = String(data.version || '1.5.10').replace(/^v/i, '').trim() || '1.5.10';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -4628,6 +4628,24 @@ app.get('/api/projects/:id/cache/:filename', (req, res) => {
 // ---------------------------------------------------------------------------
 
 const exportJobs = new Map();
+const exportJobRuntime = new Map();
+
+function terminateExportChildGracefully(child) {
+  if (!child || child.exitCode !== null || child.killed) return;
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    return;
+  }
+  const timer = setTimeout(() => {
+    try {
+      if (child.exitCode === null) child.kill('SIGKILL');
+    } catch {
+      // ignore
+    }
+  }, 1500);
+  if (typeof timer.unref === 'function') timer.unref();
+}
 
 function buildAtempoChain(speed) {
   const filters = [];
@@ -5408,11 +5426,31 @@ app.post('/api/projects/:id/export', (req, res) => {
       startedAt: new Date().toISOString(),
     };
     exportJobs.set(jobId, job);
+    const rt = { cancelled: false, child: null };
+    exportJobRuntime.set(jobId, rt);
 
     res.status(202).json({ job });
 
+    const markCancelledAndCleanup = () => {
+      if (plan.filterScriptPath && fs.existsSync(plan.filterScriptPath)) {
+        try { fs.unlinkSync(plan.filterScriptPath); } catch {}
+      }
+      if (plan.outPath && fs.existsSync(plan.outPath)) {
+        try { fs.unlinkSync(plan.outPath); } catch {}
+      }
+      exportJobRuntime.delete(jobId);
+      job.status = 'cancelled';
+      job.stage = 'cancelled';
+      job.error = null;
+      job.cancelledAt = new Date().toISOString();
+    };
+
     (async () => {
       try {
+        if (rt.cancelled) {
+          markCancelledAndCleanup();
+          return;
+        }
         const rifeTasks = plan.rifeTasks || [];
         let ffmpegBasePct = 0;
         let ffmpegSpanPct = 100;
@@ -5421,24 +5459,43 @@ app.post('/api/projects/:id/export', (req, res) => {
           ffmpegSpanPct = 40;
           const totalTasks = rifeTasks.length;
           for (let tIdx = 0; tIdx < totalTasks; tIdx += 1) {
+            if (rt.cancelled) {
+              markCancelledAndCleanup();
+              return;
+            }
             const task = rifeTasks[tIdx];
             if (!(fs.existsSync(task.cachePath) && fs.statSync(task.cachePath).size > 0)) {
               await runSource48Generation(plan.pathsObj, plan.pathsObj.id, task.sourceId, 'rife', (subPct) => {
+                if (rt.cancelled || job.status !== 'running') return;
                 const overall = Math.min(59, Math.round(((tIdx + subPct / 100) / totalTasks) * 60));
                 job.stage = 'rife';
                 job.percent = Math.max(job.percent, overall);
               });
             }
+            if (rt.cancelled) {
+              markCancelledAndCleanup();
+              return;
+            }
             const doneOverall = Math.min(60, Math.round(((tIdx + 1) / totalTasks) * 60));
-            job.stage = 'rife';
-            job.percent = Math.max(job.percent, doneOverall);
+            if (job.status === 'running') {
+              job.stage = 'rife';
+              job.percent = Math.max(job.percent, doneOverall);
+            }
           }
         }
 
+        if (rt.cancelled) {
+          markCancelledAndCleanup();
+          return;
+        }
         job.stage = 'encoding';
         job.percent = Math.max(job.percent, ffmpegBasePct);
 
         const child = spawn(ffmpegPath, plan.ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+        rt.child = child;
+        if (rt.cancelled) {
+          terminateExportChildGracefully(child);
+        }
         let stderrTail = '';
 
         child.stderr.on('data', (chunk) => {
@@ -5447,7 +5504,7 @@ app.post('/api/projects/:id/export', (req, res) => {
           const lines = text.split(/\r?\n|\r/);
           for (const line of lines) {
             const t = parseFfmpegTimeToSeconds(line);
-            if (t !== null && plan.totalVideoSeconds > 0) {
+            if (t !== null && plan.totalVideoSeconds > 0 && !rt.cancelled && job.status === 'running') {
               const sub = Math.min(1, Math.max(0, t / plan.totalVideoSeconds));
               const pct = Math.min(99, Math.round(ffmpegBasePct + sub * ffmpegSpanPct));
               job.percent = Math.max(job.percent, pct);
@@ -5456,6 +5513,12 @@ app.post('/api/projects/:id/export', (req, res) => {
         });
 
         child.on('error', (err) => {
+          rt.child = null;
+          if (rt.cancelled) {
+            markCancelledAndCleanup();
+            return;
+          }
+          exportJobRuntime.delete(jobId);
           if (plan.filterScriptPath && fs.existsSync(plan.filterScriptPath)) {
             try { fs.unlinkSync(plan.filterScriptPath); } catch {}
           }
@@ -5465,6 +5528,12 @@ app.post('/api/projects/:id/export', (req, res) => {
         });
 
         child.on('close', (code) => {
+          rt.child = null;
+          if (rt.cancelled) {
+            markCancelledAndCleanup();
+            return;
+          }
+          exportJobRuntime.delete(jobId);
           if (plan.filterScriptPath && fs.existsSync(plan.filterScriptPath)) {
             try { fs.unlinkSync(plan.filterScriptPath); } catch {}
           }
@@ -5480,6 +5549,12 @@ app.post('/api/projects/:id/export', (req, res) => {
           }
         });
       } catch (err) {
+        rt.child = null;
+        if (rt.cancelled) {
+          markCancelledAndCleanup();
+          return;
+        }
+        exportJobRuntime.delete(jobId);
         if (plan.filterScriptPath && fs.existsSync(plan.filterScriptPath)) {
           try { fs.unlinkSync(plan.filterScriptPath); } catch {}
         }
@@ -5540,7 +5615,7 @@ app.delete('/api/projects/:id/exports/file/:filename', (req, res) => {
       return res.status(404).json({ error: 'Exported file not found' });
     }
     for (const j of exportJobs.values()) {
-      if (j.projectId === pathsObj.id && j.status === 'running' && j.filename === safeName) {
+      if (j.projectId === pathsObj.id && (j.status === 'running' || j.status === 'cancelling') && j.filename === safeName) {
         return res.status(409).json({ error: 'Cannot delete file while export is still running' });
       }
     }
@@ -5558,6 +5633,24 @@ app.get('/api/projects/:id/exports/file/:filename', (req, res) => {
   const filePath = path.join(pathsObj.exportsDir, safeName);
   if (!fs.existsSync(filePath)) return res.status(404).send('Exported file not found');
   res.download(filePath, safeName);
+});
+
+app.post('/api/projects/:id/exports/:jobId/cancel', (req, res) => {
+  const job = exportJobs.get(req.params.jobId);
+  if (!job || job.projectId !== req.params.id) {
+    return res.status(404).json({ error: 'Export job not found' });
+  }
+  if (job.status !== 'running' && job.status !== 'cancelling') {
+    return res.json({ ok: true, job });
+  }
+  const rt = exportJobRuntime.get(req.params.jobId);
+  if (rt) {
+    rt.cancelled = true;
+    if (rt.child) terminateExportChildGracefully(rt.child);
+  }
+  job.status = 'cancelling';
+  job.stage = 'cancelling';
+  return res.json({ ok: true, job });
 });
 
 app.get('/api/projects/:id/exports/:jobId', (req, res) => {

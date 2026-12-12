@@ -1,11 +1,22 @@
 {
-  "version": "1.5.9",
+  "version": "1.5.10",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.10",
+      "type": "tiny",
+      "date": "2026-12-12",
+      "title": "Cancel Active Video Export With Confirmation Pop-Up",
+      "changes": [
+        "Added a red Cancel button during active video rendering (both Quick Export and Custom Export) while keeping Close hidden until rendering finishes or stops",
+        "Added a Cancel Video Export? pop-up confirmation dialog asking before interrupting rendering, and wired the Close (×) button while rendering to trigger the same confirmation",
+        "Added POST /api/projects/:id/exports/:jobId/cancel in server.py and server.js to terminate running FFmpeg/RIFE export processes and automatically remove unfinished partial MP4 and filter script files"
+      ]
+    },
     {
       "version": "1.5.9",
       "type": "tiny",

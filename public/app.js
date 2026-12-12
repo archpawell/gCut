@@ -75,7 +75,7 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.5.9',
+      version: '1.5.10',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -88,7 +88,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.5.9',
+    appVersion: '1.5.10',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -181,6 +181,7 @@
     // Drag / trim interaction state
     dragSourceId: null,
     exportPollTimer: null,
+    activeExportJob: null, // { projectId, jobId, filename, cancelling }
     transitionPopover: null, // { fromClipId, toClipId }
     fullscreenActive: false,
     fullscreenHudTimer: null,
@@ -414,7 +415,13 @@
     exportDownloadLink: document.getElementById('exportDownloadLink'),
     exportSavedPathNote: document.getElementById('exportSavedPathNote'),
     cancelExportBtn: document.getElementById('cancelExportBtn'),
+    abortExportBtn: document.getElementById('abortExportBtn'),
     startExportBtn: document.getElementById('startExportBtn'),
+    cancelExportConfirmModal: document.getElementById('cancelExportConfirmModal'),
+    closeCancelExportConfirmBtn: document.getElementById('closeCancelExportConfirmBtn'),
+    cancelExportConfirmMessage: document.getElementById('cancelExportConfirmMessage'),
+    keepExportRunningBtn: document.getElementById('keepExportRunningBtn'),
+    confirmCancelExportBtn: document.getElementById('confirmCancelExportBtn'),
 
     transitionPopover: document.getElementById('transitionPopover'),
     closeTransitionPopoverBtn: document.getElementById('closeTransitionPopoverBtn'),
@@ -8854,7 +8861,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.5.9').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.5.10').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -10709,6 +10716,11 @@
       showToast('Add at least one clip to Track 1 before exporting.', 'warn');
       return;
     }
+    if (state.activeExportJob) {
+      syncExportModalRunningUI(true);
+      el.exportModal.classList.remove('hidden');
+      return;
+    }
 
     const prefs = loadCustomExportPrefs(state.project.id);
     if (el.exportModalTitle) el.exportModalTitle.textContent = 'Custom Export Settings';
@@ -10717,6 +10729,8 @@
     el.startExportBtn.disabled = false;
     el.exportProgressArea.classList.add('hidden');
     el.exportDoneActions.classList.add('hidden');
+    el.exportProgressBar?.classList.remove('cancelled');
+    syncExportModalRunningUI(false);
 
     if (el.exportResolutionSelect) el.exportResolutionSelect.value = prefs.resolution;
     if (el.exportCodecSelect) el.exportCodecSelect.value = prefs.codec;
@@ -10741,68 +10755,200 @@
     el.exportModal.classList.remove('hidden');
   }
 
+  function syncExportModalRunningUI(isRunning) {
+    const running = Boolean(isRunning);
+    if (el.abortExportBtn) {
+      el.abortExportBtn.classList.toggle('hidden', !running);
+      el.abortExportBtn.disabled = !running || Boolean(state.activeExportJob?.cancelling);
+    }
+    if (el.cancelExportBtn) {
+      el.cancelExportBtn.classList.toggle('hidden', running);
+    }
+    if (el.startExportBtn) {
+      el.startExportBtn.disabled = running;
+    }
+  }
+
+  function closeCancelExportConfirmModal() {
+    if (el.cancelExportConfirmModal) {
+      el.cancelExportConfirmModal.classList.add('hidden');
+    }
+  }
+
+  function openCancelExportConfirmModal() {
+    if (!state.activeExportJob || state.activeExportJob.cancelling) return;
+    if (!el.cancelExportConfirmModal) return;
+    const fname = state.activeExportJob.filename;
+    if (el.cancelExportConfirmMessage) {
+      el.cancelExportConfirmMessage.innerHTML = fname
+        ? `Are you sure you want to stop rendering <strong>${escapeHtml(fname)}</strong>? Any unfinished video file will be deleted.`
+        : 'Are you sure you want to stop rendering? Any unfinished video file will be deleted.';
+    }
+    if (el.confirmCancelExportBtn) el.confirmCancelExportBtn.disabled = false;
+    el.cancelExportConfirmModal.classList.remove('hidden');
+  }
+
+  function finishExportUIAsCancelled() {
+    if (state.exportPollTimer) {
+      clearInterval(state.exportPollTimer);
+      state.exportPollTimer = null;
+    }
+    state.activeExportJob = null;
+    closeCancelExportConfirmModal();
+    if (el.exportStatusText) el.exportStatusText.textContent = 'Export cancelled.';
+    el.exportProgressBar?.classList.add('cancelled');
+    syncExportModalRunningUI(false);
+    showToast('Video export cancelled.', 'info');
+  }
+
+  async function confirmCancelActiveExport() {
+    closeCancelExportConfirmModal();
+    const active = state.activeExportJob;
+    if (!active || active.cancelling) return;
+    active.cancelling = true;
+    syncExportModalRunningUI(true);
+    if (el.exportStatusText) el.exportStatusText.textContent = 'Cancelling export...';
+
+    if (!active.jobId) {
+      // Export is still flushing/saving before POST /export resolves
+      return;
+    }
+
+    try {
+      const res = await apiJson(
+        `/api/projects/${encodeURIComponent(active.projectId)}/exports/${encodeURIComponent(active.jobId)}/cancel`,
+        { method: 'POST' }
+      );
+      if (res?.job?.status === 'cancelled' && state.activeExportJob === active) {
+        finishExportUIAsCancelled();
+      }
+    } catch (err) {
+      if (state.activeExportJob === active) {
+        finishExportUIAsCancelled();
+      }
+      if (err && err.message && !String(err.message).toLowerCase().includes('not found')) {
+        showToast(err.message, 'error');
+      }
+    }
+  }
+
   async function runExportJob(exportPayload) {
     if (!state.project) return;
-    el.startExportBtn.disabled = true;
+    const activeProjectId = state.project.id;
+    state.activeExportJob = {
+      projectId: activeProjectId,
+      jobId: null,
+      filename: exportPayload.filename || '',
+      cancelling: false,
+    };
     el.exportProgressArea.classList.remove('hidden');
     el.exportDoneActions.classList.add('hidden');
+    el.exportProgressBar?.classList.remove('cancelled');
     el.exportStatusText.textContent = 'Saving latest edits and starting FFmpeg...';
     el.exportPercentText.textContent = '0%';
     el.exportProgressBar.style.width = '0%';
+    syncExportModalRunningUI(true);
 
     try {
       await flushProjectSaveNow();
-      const { job } = await apiJson(`/api/projects/${state.project.id}/export`, {
+      if (!state.activeExportJob || state.activeExportJob.cancelling) {
+        finishExportUIAsCancelled();
+        return;
+      }
+
+      const { job } = await apiJson(`/api/projects/${activeProjectId}/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(exportPayload),
       });
 
+      if (state.activeExportJob) {
+        state.activeExportJob.jobId = job.id;
+        state.activeExportJob.filename = job.filename || state.activeExportJob.filename;
+      }
+
+      if (state.activeExportJob?.cancelling) {
+        try {
+          const cancelRes = await apiJson(
+            `/api/projects/${encodeURIComponent(activeProjectId)}/exports/${encodeURIComponent(job.id)}/cancel`,
+            { method: 'POST' }
+          );
+          if (cancelRes?.job?.status === 'cancelled') {
+            finishExportUIAsCancelled();
+            return;
+          }
+        } catch {
+          finishExportUIAsCancelled();
+          return;
+        }
+      }
+
       const fpsLabel = job.targetFps === 48 ? '48 fps ' : '';
       el.exportStatusText.textContent =
-        job.stage === 'rife'
-          ? `RIFE AI interpolating clips (${job.percent || 0}%)...`
-          : `Rendering ${fpsLabel}(${job.encoderUsed})...`;
+        state.activeExportJob?.cancelling || job.status === 'cancelling'
+          ? 'Cancelling export...'
+          : job.stage === 'rife'
+            ? `RIFE AI interpolating clips (${job.percent || 0}%)...`
+            : `Rendering ${fpsLabel}(${job.encoderUsed})...`;
 
       if (state.exportPollTimer) clearInterval(state.exportPollTimer);
       state.exportPollTimer = setInterval(async () => {
         try {
-          const data = await apiJson(`/api/projects/${state.project.id}/exports/${job.id}`);
+          const data = await apiJson(`/api/projects/${activeProjectId}/exports/${job.id}`);
           const j = data.job;
           el.exportPercentText.textContent = `${j.percent}%`;
           el.exportProgressBar.style.width = `${j.percent}%`;
 
           if (j.status === 'running') {
-            el.exportStatusText.textContent =
-              j.stage === 'rife'
+            el.exportStatusText.textContent = state.activeExportJob?.cancelling
+              ? 'Cancelling export...'
+              : j.stage === 'rife'
                 ? `RIFE AI interpolating clips (${j.percent}%)...`
                 : `Rendering ${j.targetFps === 48 ? '48 fps ' : ''}(${j.encoderUsed})...`;
+          } else if (j.status === 'cancelling') {
+            if (state.activeExportJob) state.activeExportJob.cancelling = true;
+            syncExportModalRunningUI(true);
+            el.exportStatusText.textContent = 'Cancelling export...';
+          } else if (j.status === 'cancelled') {
+            finishExportUIAsCancelled();
           } else if (j.status === 'completed') {
             clearInterval(state.exportPollTimer);
             state.exportPollTimer = null;
+            state.activeExportJob = null;
+            closeCancelExportConfirmModal();
             el.exportStatusText.textContent = 'Export complete!';
-            el.exportDownloadLink.href = `/api/projects/${state.project.id}/exports/file/${encodeURIComponent(j.filename)}`;
+            el.exportDownloadLink.href = `/api/projects/${activeProjectId}/exports/file/${encodeURIComponent(j.filename)}`;
             el.exportSavedPathNote.textContent = `Saved in project exports/${j.filename}`;
             el.exportDoneActions.classList.remove('hidden');
-            el.startExportBtn.disabled = false;
+            syncExportModalRunningUI(false);
             showToast(`Exported ${j.filename}`, 'success');
           } else if (j.status === 'failed') {
             clearInterval(state.exportPollTimer);
             state.exportPollTimer = null;
+            state.activeExportJob = null;
+            closeCancelExportConfirmModal();
             el.exportStatusText.textContent = `Export failed: ${j.error || 'Unknown error'}`;
-            el.startExportBtn.disabled = false;
+            syncExportModalRunningUI(false);
             showToast('FFmpeg export failed', 'error');
           }
         } catch (err) {
           clearInterval(state.exportPollTimer);
           state.exportPollTimer = null;
+          state.activeExportJob = null;
+          closeCancelExportConfirmModal();
           el.exportStatusText.textContent = `Error: ${err.message}`;
-          el.startExportBtn.disabled = false;
+          syncExportModalRunningUI(false);
         }
       }, 450);
     } catch (err) {
+      if (state.activeExportJob?.cancelling) {
+        finishExportUIAsCancelled();
+        return;
+      }
+      state.activeExportJob = null;
+      closeCancelExportConfirmModal();
       el.exportStatusText.textContent = `Export error: ${err.message}`;
-      el.startExportBtn.disabled = false;
+      syncExportModalRunningUI(false);
       showToast(err.message, 'error');
     }
   }
@@ -10811,6 +10957,11 @@
     if (!state.project) return;
     if ((state.project.tracks?.track1 || []).length === 0) {
       showToast('Add at least one clip to Track 1 before exporting.', 'warn');
+      return;
+    }
+    if (state.activeExportJob) {
+      syncExportModalRunningUI(true);
+      el.exportModal.classList.remove('hidden');
       return;
     }
     const targetFps = getProjectTargetFps();
@@ -12043,8 +12194,39 @@
         if (e.target === el.exportHistoryModal) closeExportHistoryModal();
       });
     }
-    el.closeExportModalBtn.onclick = () => el.exportModal.classList.add('hidden');
-    el.cancelExportBtn.onclick = () => el.exportModal.classList.add('hidden');
+    el.closeExportModalBtn.onclick = () => {
+      if (state.activeExportJob) {
+        openCancelExportConfirmModal();
+        return;
+      }
+      closeCancelExportConfirmModal();
+      el.exportModal.classList.add('hidden');
+    };
+    el.cancelExportBtn.onclick = () => {
+      if (state.activeExportJob) {
+        openCancelExportConfirmModal();
+        return;
+      }
+      closeCancelExportConfirmModal();
+      el.exportModal.classList.add('hidden');
+    };
+    if (el.abortExportBtn) {
+      el.abortExportBtn.onclick = openCancelExportConfirmModal;
+    }
+    if (el.closeCancelExportConfirmBtn) {
+      el.closeCancelExportConfirmBtn.onclick = closeCancelExportConfirmModal;
+    }
+    if (el.keepExportRunningBtn) {
+      el.keepExportRunningBtn.onclick = closeCancelExportConfirmModal;
+    }
+    if (el.confirmCancelExportBtn) {
+      el.confirmCancelExportBtn.onclick = confirmCancelActiveExport;
+    }
+    if (el.cancelExportConfirmModal) {
+      el.cancelExportConfirmModal.addEventListener('mousedown', (e) => {
+        if (e.target === el.cancelExportConfirmModal) closeCancelExportConfirmModal();
+      });
+    }
     if (el.exportFilenameInput) {
       el.exportFilenameInput.oninput = () => {
         state.exportFilenameTouched = true;
@@ -12672,6 +12854,10 @@
         closeFxMenuPopover();
         closeVideoClipContextMenu();
         closeFxClipContextMenu();
+        return;
+      }
+      if (e.key === 'Escape' && el.cancelExportConfirmModal && !el.cancelExportConfirmModal.classList.contains('hidden')) {
+        closeCancelExportConfirmModal();
         return;
       }
       if (e.key === 'Escape' && el.masterAudioModal && !el.masterAudioModal.classList.contains('hidden')) {

@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261212e" />
+  <link rel="stylesheet" href="/styles.css?v=20261212f" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -29,7 +29,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.9</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.10</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -826,9 +826,40 @@
       </div>
       <div class="modal-footer">
         <button id="cancelExportBtn" class="btn btn-outlined">Close</button>
+        <button id="abortExportBtn" type="button" class="btn btn-danger hidden">
+          <span class="material-symbols-rounded">cancel</span>
+          <span>Cancel</span>
+        </button>
         <button id="startExportBtn" class="btn btn-primary">
           <span class="material-symbols-rounded">rocket_launch</span>
           <span>Start Export</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 3b: Confirm Cancel Video Export -->
+  <div id="cancelExportConfirmModal" class="modal-backdrop modal-backdrop-top hidden" role="dialog" aria-modal="true" aria-labelledby="cancelExportConfirmTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div class="modal-title-row">
+          <span class="material-symbols-rounded" style="color:var(--accent-amber)">warning</span>
+          <h3 id="cancelExportConfirmTitle">Cancel Video Export?</h3>
+        </div>
+        <button id="closeCancelExportConfirmBtn" type="button" class="icon-btn icon-btn-sm" title="Keep Rendering">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p id="cancelExportConfirmMessage" class="drop-action-summary">
+          Are you sure you want to stop rendering? Any unfinished video file will be deleted.
+        </p>
+      </div>
+      <div class="modal-footer">
+        <button id="keepExportRunningBtn" type="button" class="btn btn-outlined">Continue Rendering</button>
+        <button id="confirmCancelExportBtn" type="button" class="btn btn-danger">
+          <span class="material-symbols-rounded">cancel</span>
+          <span>Yes, Cancel Export</span>
         </button>
       </div>
     </div>
@@ -1770,6 +1801,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261212e"></script>
+  <script src="/app.js?v=20261212f"></script>
 </body>
 </html>

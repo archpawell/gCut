@@ -95,7 +95,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.5.9',
+        'version': '1.5.10',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -104,7 +104,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.5.9').lstrip('vV').strip() or '1.5.9'
+                ver = str(data.get('version') or '1.5.10').lstrip('vV').strip() or '1.5.10'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -2722,6 +2722,86 @@ def convert_png_to_1080p(input_path, out_dir, original_name):
 
 export_jobs_lock = threading.Lock()
 export_jobs = {}
+export_job_runtime = {}
+
+
+class _ExportCancelledError(Exception):
+    pass
+
+
+def _terminate_process_gracefully(proc):
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+        proc.terminate()
+    except Exception:
+        return
+
+    def _force_kill():
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except Exception:
+            pass
+
+    t = threading.Timer(1.5, _force_kill)
+    t.daemon = True
+    t.start()
+
+
+def _unregister_export_job_proc(job_id, proc=None):
+    if not job_id:
+        return
+    with export_jobs_lock:
+        rt = export_job_runtime.get(job_id)
+        if rt is not None and (proc is None or rt.get('proc') is proc):
+            rt['proc'] = None
+
+
+def _register_and_check_cancel_proc(job_id, proc, cancel_event):
+    if job_id:
+        with export_jobs_lock:
+            rt = export_job_runtime.get(job_id)
+            if rt is not None:
+                rt['proc'] = proc
+    if cancel_event is not None and cancel_event.is_set():
+        _terminate_process_gracefully(proc)
+        raise _ExportCancelledError('Export cancelled by user')
+
+
+def _run_cancellable_capture(args, timeout_sec=600, cancel_event=None, job_id=None):
+    if cancel_event is not None and cancel_event.is_set():
+        raise _ExportCancelledError('Export cancelled by user')
+    proc = subprocess.Popen(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    _register_and_check_cancel_proc(job_id, proc, cancel_event)
+    try:
+        stdout_b, stderr_b = proc.communicate(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        _terminate_process_gracefully(proc)
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        _unregister_export_job_proc(job_id, proc)
+        raise
+    _unregister_export_job_proc(job_id, proc)
+    if cancel_event is not None and cancel_event.is_set():
+        raise _ExportCancelledError('Export cancelled by user')
+    return _CapturedProcResult(proc.returncode, stdout_b, stderr_b)
+
+
+class _CapturedProcResult:
+    def __init__(self, returncode, stdout, stderr):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
 
 
 def build_atempo_chain(speed):
@@ -3479,7 +3559,14 @@ def build_export_pipeline(project, paths_obj, options):
 
 def _run_export_worker(job_id, plan):
     stderr_tail = ''
+    cancel_event = None
+    with export_jobs_lock:
+        rt = export_job_runtime.get(job_id)
+        if rt is not None:
+            cancel_event = rt.get('cancelEvent')
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _ExportCancelledError('Export cancelled by user')
         rife_tasks = plan.get('rifeTasks') or []
         ffmpeg_base_pct = 0
         ffmpeg_span_pct = 100.0
@@ -3488,13 +3575,15 @@ def _run_export_worker(job_id, plan):
             ffmpeg_span_pct = 40.0
             total_tasks = len(rife_tasks)
             for t_idx, task in enumerate(rife_tasks):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _ExportCancelledError('Export cancelled by user')
                 cache_path = task['cachePath']
                 if not (os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0):
                     def on_rife_pct(sub_pct, idx=t_idx):
                         overall = min(59, js_round(((idx + (sub_pct / 100.0)) / float(total_tasks)) * 60.0))
                         with export_jobs_lock:
                             job = export_jobs.get(job_id)
-                            if job is not None:
+                            if job is not None and job.get('status') == 'running':
                                 job['stage'] = 'rife'
                                 job['percent'] = max(job['percent'], overall)
 
@@ -3504,13 +3593,20 @@ def _run_export_worker(job_id, plan):
                         task['sourceId'],
                         'rife',
                         progress_cb=on_rife_pct,
+                        cancel_event=cancel_event,
+                        job_id=job_id,
                     )
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _ExportCancelledError('Export cancelled by user')
                 done_overall = min(60, js_round(((t_idx + 1) / float(total_tasks)) * 60.0))
                 with export_jobs_lock:
                     job = export_jobs.get(job_id)
-                    if job is not None:
+                    if job is not None and job.get('status') == 'running':
                         job['stage'] = 'rife'
                         job['percent'] = max(job['percent'], done_overall)
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise _ExportCancelledError('Export cancelled by user')
 
         with export_jobs_lock:
             job = export_jobs.get(job_id)
@@ -3524,6 +3620,7 @@ def _run_export_worker(job_id, plan):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
+        _register_and_check_cancel_proc(job_id, proc, cancel_event)
         carry = ''
         while True:
             chunk = proc.stderr.read(4096)
@@ -3541,7 +3638,7 @@ def _run_export_worker(job_id, plan):
                     pct = min(99, js_round(ffmpeg_base_pct + sub * ffmpeg_span_pct))
                     with export_jobs_lock:
                         job = export_jobs.get(job_id)
-                        if job is not None:
+                        if job is not None and job.get('status') == 'running':
                             job['percent'] = max(job['percent'], pct)
         if carry:
             t = parse_ffmpeg_time_to_seconds(carry)
@@ -3550,10 +3647,14 @@ def _run_export_worker(job_id, plan):
                 pct = min(99, js_round(ffmpeg_base_pct + sub * ffmpeg_span_pct))
                 with export_jobs_lock:
                     job = export_jobs.get(job_id)
-                    if job is not None:
+                    if job is not None and job.get('status') == 'running':
                         job['percent'] = max(job['percent'], pct)
 
         code = proc.wait()
+        _unregister_export_job_proc(job_id, proc)
+        if cancel_event is not None and cancel_event.is_set():
+            raise _ExportCancelledError('Export cancelled by user')
+
         with export_jobs_lock:
             job = export_jobs.get(job_id)
             if job is not None:
@@ -3567,13 +3668,42 @@ def _run_export_worker(job_id, plan):
                     job['stage'] = 'failed'
                     tail_lines = re.split(r'\r?\n', stderr_tail.strip())
                     job['error'] = '\n'.join(tail_lines[-6:]).strip() or 'FFmpeg exited with code {}'.format(code)
-    except Exception as exc:
+    except _ExportCancelledError:
+        out_p = plan.get('outPath')
+        if out_p and os.path.exists(out_p):
+            try:
+                os.unlink(out_p)
+            except Exception:
+                pass
         with export_jobs_lock:
             job = export_jobs.get(job_id)
             if job is not None:
-                job['status'] = 'failed'
-                job['stage'] = 'failed'
-                job['error'] = str(exc)
+                job['status'] = 'cancelled'
+                job['stage'] = 'cancelled'
+                job['error'] = None
+                job['cancelledAt'] = iso_now()
+    except Exception as exc:
+        if cancel_event is not None and cancel_event.is_set():
+            out_p = plan.get('outPath')
+            if out_p and os.path.exists(out_p):
+                try:
+                    os.unlink(out_p)
+                except Exception:
+                    pass
+            with export_jobs_lock:
+                job = export_jobs.get(job_id)
+                if job is not None:
+                    job['status'] = 'cancelled'
+                    job['stage'] = 'cancelled'
+                    job['error'] = None
+                    job['cancelledAt'] = iso_now()
+        else:
+            with export_jobs_lock:
+                job = export_jobs.get(job_id)
+                if job is not None:
+                    job['status'] = 'failed'
+                    job['stage'] = 'failed'
+                    job['error'] = str(exc)
     finally:
         fsp = plan.get('filterScriptPath')
         if fsp and os.path.exists(fsp):
@@ -3581,6 +3711,8 @@ def _run_export_worker(job_id, plan):
                 os.unlink(fsp)
             except Exception:
                 pass
+        with export_jobs_lock:
+            export_job_runtime.pop(job_id, None)
 
 
 def _run_extract_audio_worker(job_id, paths_obj, source_path, target_name, target_path):
@@ -3777,11 +3909,13 @@ def _interpolate_video_ffmpeg(src_path, tmp_out_path, info, progress_cb=None):
         raise RuntimeError(stderr_tail.strip() or 'FFmpeg 48fps interpolation exited with code {}'.format(code))
 
 
-def _interpolate_video_rife(src_path, tmp_out_path, info, progress_cb=None):
+def _interpolate_video_rife(src_path, tmp_out_path, info, progress_cb=None, cancel_event=None, job_id=None):
     if not ffmpeg_path:
         raise RuntimeError('FFmpeg not found. Install via: brew install ffmpeg')
     if not (rife_path and rife_model_dir):
         raise RuntimeError('RIFE AI interpolation is unavailable (rife-ncnn-vulkan or model directory not found)')
+    if cancel_event is not None and cancel_event.is_set():
+        raise _ExportCancelledError('Export cancelled by user')
 
     chunk_frames = _get_rife_chunk_frames()
     work_dir = tempfile.mkdtemp(prefix='gcut_rife_')
@@ -3795,13 +3929,8 @@ def _interpolate_video_rife(src_path, tmp_out_path, info, progress_cb=None):
             '-pix_fmt', 'yuv420p', '-video_track_timescale', '24000',
             norm24_path,
         ]
-        norm_res = subprocess.run(
-            norm_args,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            timeout=1800,
-            check=False,
+        norm_res = _run_cancellable_capture(
+            norm_args, timeout_sec=1800, cancel_event=cancel_event, job_id=job_id
         )
         norm_stderr = norm_res.stderr.decode('utf-8', errors='replace')
         if norm_res.returncode != 0 or not os.path.isfile(norm24_path):
@@ -3823,6 +3952,8 @@ def _interpolate_video_rife(src_path, tmp_out_path, info, progress_cb=None):
         chunk_idx = 0
         a_frame = 0
         while a_frame < total_24:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _ExportCancelledError('Export cancelled by user')
             b_frame = min(total_24, a_frame + chunk_frames)
             chunk_len = b_frame - a_frame
             extract_count = chunk_len + 1 if b_frame < total_24 else chunk_len
@@ -3842,9 +3973,8 @@ def _interpolate_video_rife(src_path, tmp_out_path, info, progress_cb=None):
                 '-frames:v', str(extract_count),
                 os.path.join(in_dir, '%08d.png'),
             ]
-            ext_res = subprocess.run(
-                ext_args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                timeout=300, check=False,
+            ext_res = _run_cancellable_capture(
+                ext_args, timeout_sec=300, cancel_event=cancel_event, job_id=job_id
             )
             if ext_res.returncode != 0:
                 raise RuntimeError(ext_res.stderr.decode('utf-8', errors='replace').strip() or 'Failed extracting RIFE frames')
@@ -3867,9 +3997,8 @@ def _interpolate_video_rife(src_path, tmp_out_path, info, progress_cb=None):
                     '-f', '%08d.png',
                     '-j', '2:2:2',
                 ]
-                rife_res = subprocess.run(
-                    rife_args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    timeout=1800, check=False,
+                rife_res = _run_cancellable_capture(
+                    rife_args, timeout_sec=1800, cancel_event=cancel_event, job_id=job_id
                 )
                 if rife_res.returncode != 0:
                     err_txt = (
@@ -3908,9 +4037,8 @@ def _interpolate_video_rife(src_path, tmp_out_path, info, progress_cb=None):
                 '-video_track_timescale', '48000',
                 chunk_mp4,
             ]
-            enc_res = subprocess.run(
-                enc_args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                timeout=600, check=False,
+            enc_res = _run_cancellable_capture(
+                enc_args, timeout_sec=600, cancel_event=cancel_event, job_id=job_id
             )
             if enc_res.returncode != 0 or not os.path.isfile(chunk_mp4):
                 raise RuntimeError(enc_res.stderr.decode('utf-8', errors='replace').strip() or 'Failed encoding RIFE chunk')
@@ -3923,6 +4051,9 @@ def _interpolate_video_rife(src_path, tmp_out_path, info, progress_cb=None):
 
             chunk_idx += 1
             a_frame = b_frame
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise _ExportCancelledError('Export cancelled by user')
 
         concat_txt = os.path.join(work_dir, 'chunks.txt')
         with open(concat_txt, 'w', encoding='utf-8', newline='\n') as f:
@@ -3945,9 +4076,8 @@ def _interpolate_video_rife(src_path, tmp_out_path, info, progress_cb=None):
             concat_args.extend(['-map', '0:v:0', '-c:v', 'copy', '-an'])
         concat_args.extend(['-movflags', '+faststart', tmp_out_path])
 
-        concat_res = subprocess.run(
-            concat_args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            timeout=600, check=False,
+        concat_res = _run_cancellable_capture(
+            concat_args, timeout_sec=600, cancel_event=cancel_event, job_id=job_id
         )
         if concat_res.returncode != 0 or not os.path.isfile(tmp_out_path) or os.path.getsize(tmp_out_path) == 0:
             raise RuntimeError(concat_res.stderr.decode('utf-8', errors='replace').strip() or 'Failed muxing RIFE 48fps video')
@@ -3957,8 +4087,10 @@ def _interpolate_video_rife(src_path, tmp_out_path, info, progress_cb=None):
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def _run_source_48_generation(paths_obj, proj_id, source_id, engine, progress_cb=None):
+def _run_source_48_generation(paths_obj, proj_id, source_id, engine, progress_cb=None, cancel_event=None, job_id=None):
     eng = normalize_interpolation_engine(engine)
+    if cancel_event is not None and cancel_event.is_set():
+        raise _ExportCancelledError('Export cancelled by user')
     with project_write_lock:
         project = read_project_json(paths_obj)
         if not project:
@@ -3990,9 +4122,13 @@ def _run_source_48_generation(paths_obj, proj_id, source_id, engine, progress_cb
         try:
             info = _probe_video_interp_info(src_path)
             if eng == 'rife':
-                _interpolate_video_rife(src_path, tmp_out, info, progress_cb=progress_cb)
+                _interpolate_video_rife(
+                    src_path, tmp_out, info, progress_cb=progress_cb, cancel_event=cancel_event, job_id=job_id
+                )
             else:
                 _interpolate_video_ffmpeg(src_path, tmp_out, info, progress_cb=progress_cb)
+            if cancel_event is not None and cancel_event.is_set():
+                raise _ExportCancelledError('Export cancelled by user')
             os.replace(tmp_out, cache_path)
         finally:
             if os.path.exists(tmp_out):
@@ -4760,6 +4896,7 @@ RE_PROJECT_CACHE = re.compile(r'^/api/projects/([^/]+)/cache/([^/]+)$')
 RE_PROJECT_EXPORT = re.compile(r'^/api/projects/([^/]+)/export$')
 RE_PROJECT_EXPORTS_LIST = re.compile(r'^/api/projects/([^/]+)/exports$')
 RE_PROJECT_EXPORT_FILE = re.compile(r'^/api/projects/([^/]+)/exports/file/([^/]+)$')
+RE_PROJECT_EXPORT_CANCEL = re.compile(r'^/api/projects/([^/]+)/exports/([^/]+)/cancel$')
 RE_PROJECT_EXPORT_JOB = re.compile(r'^/api/projects/([^/]+)/exports/([^/]+)$')
 RE_PNG_DOWNLOAD = re.compile(r'^/api/tools/png1080/download/([^/]+)$')
 
@@ -5148,6 +5285,13 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         m = RE_PROJECT_INTERPOLATE_IN_USE.match(req_path)
         if m:
             return self._handle_interpolate_in_use(urllib.parse.unquote(m.group(1)))
+
+        m = RE_PROJECT_EXPORT_CANCEL.match(req_path)
+        if m:
+            return self._handle_cancel_export(
+                urllib.parse.unquote(m.group(1)),
+                urllib.parse.unquote(m.group(2)),
+            )
 
         m = RE_PROJECT_EXPORT.match(req_path)
         if m:
@@ -6824,6 +6968,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             }
             with export_jobs_lock:
                 export_jobs[job_id] = job
+                export_job_runtime[job_id] = {'cancelEvent': threading.Event(), 'proc': None}
                 job_copy = copy.deepcopy(job)
 
             t = threading.Thread(target=_run_export_worker, args=(job_id, plan), daemon=True)
@@ -6831,6 +6976,28 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             return self.send_json(202, {'job': job_copy})
         except Exception as exc:
             return self.send_json(400, {'error': str(exc)})
+
+    def _handle_cancel_export(self, proj_id, job_id):
+        self._drain_request_body()
+        proc_to_stop = None
+        with export_jobs_lock:
+            job = export_jobs.get(job_id)
+            if not job or job.get('projectId') != proj_id:
+                return self.send_json(404, {'error': 'Export job not found'})
+            if job.get('status') not in ('running', 'cancelling'):
+                return self.send_json(200, {'ok': True, 'job': copy.deepcopy(job)})
+            rt = export_job_runtime.get(job_id)
+            if rt is not None:
+                cancel_ev = rt.get('cancelEvent')
+                if cancel_ev is not None:
+                    cancel_ev.set()
+                proc_to_stop = rt.get('proc')
+            job['status'] = 'cancelling'
+            job['stage'] = 'cancelling'
+            job_copy = copy.deepcopy(job)
+        if proc_to_stop is not None:
+            _terminate_process_gracefully(proc_to_stop)
+        return self.send_json(200, {'ok': True, 'job': job_copy})
 
     def _handle_download_export(self, proj_id, filename, head_only=False):
         paths_obj = get_project_paths(proj_id)
@@ -6913,7 +7080,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             with export_jobs_lock:
                 is_running = any(
                     j.get('projectId') == paths_obj['id']
-                    and j.get('status') == 'running'
+                    and j.get('status') in ('running', 'cancelling')
                     and j.get('filename') == safe_name
                     for j in export_jobs.values()
                 )

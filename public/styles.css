@@ -1915,6 +1915,10 @@ code {
   padding: 20px;
 }
 
+.modal-backdrop-top {
+  z-index: 120;
+}
+
 .modal-card {
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
@@ -2433,6 +2437,10 @@ code {
   height: 100%;
   background: var(--accent-blue);
   transition: width 0.2s ease;
+}
+
+.progress-fill.cancelled {
+  background: var(--accent-amber);
 }
 
 .export-done-actions {
