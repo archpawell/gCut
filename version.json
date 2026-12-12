@@ -1,11 +1,23 @@
 {
-  "version": "1.5.7",
+  "version": "1.5.8",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.8",
+      "type": "tiny",
+      "date": "2026-12-12",
+      "title": "Right-Click Video Duplication & Multi-Clip Lock Groups",
+      "changes": [
+        "Added right-click Duplicate Video on Video Track clips, placing an exact copy immediately to the right with identical trim, speed, reverse, mirror, color grading, linked A0 audio, and overlapping FX filters while shifting downstream audio and FX",
+        "Added multi-select on the Video Track (Shift+Click range selection and Cmd/Ctrl+Click toggle) with right-click Lock Selected Clips for adjacent video pieces and Unlock Group",
+        "Locked groups operate as a single unified video across Speed, true compound Reverse (reverses clip order, clip reverse state, and internal transition direction), Mirror, Color Grading, atomic drag/reorder, outer edge trim, A0 audio mute toggle, and group deletion",
+        "Added right-click Duplicate Locked Group to create an independent locked copy (with internal transitions, linked A0 audio, and overlapping FX filters) immediately to its right on the timeline"
+      ]
+    },
     {
       "version": "1.5.7",
       "type": "tiny",

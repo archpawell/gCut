@@ -75,7 +75,7 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.5.7',
+      version: '1.5.8',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -88,7 +88,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.5.7',
+    appVersion: '1.5.8',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -126,6 +126,7 @@
     isDirty: false,
 
     selectedClip: null, // { trackKey, clipId }
+    selectedTrack1ClipIds: [],
     selectedFilterId: null,
     playheadFrame: 0,
     isPlaying: false,
@@ -515,6 +516,13 @@
     fxCtxHeader: document.getElementById('fxCtxHeader'),
     fxCtxDeleteBtn: document.getElementById('fxCtxDeleteBtn'),
     videoClipContextMenu: document.getElementById('videoClipContextMenu'),
+    videoCtxHeader: document.getElementById('videoCtxHeader'),
+    ctxDuplicateVideoBtn: document.getElementById('ctxDuplicateVideoBtn'),
+    ctxDuplicateVideoLabel: document.getElementById('ctxDuplicateVideoLabel'),
+    ctxLockGroupBtn: document.getElementById('ctxLockGroupBtn'),
+    ctxLockGroupLabel: document.getElementById('ctxLockGroupLabel'),
+    ctxUnlockGroupBtn: document.getElementById('ctxUnlockGroupBtn'),
+    ctxUnlockGroupLabel: document.getElementById('ctxUnlockGroupLabel'),
     ctxAddLinkA0Btn: document.getElementById('ctxAddLinkA0Btn'),
     ctxToggleA0MuteBtn: document.getElementById('ctxToggleA0MuteBtn'),
     ctxToggleA0MuteLabel: document.getElementById('ctxToggleA0MuteLabel'),
@@ -723,6 +731,10 @@
     return `clip_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   }
 
+  function makeLockGroupId() {
+    return `grp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  }
+
   function getSourceById(sourceId) {
     if (!state.project) return null;
     return (state.project.sources || []).find((s) => s.id === sourceId) || null;
@@ -761,24 +773,68 @@
     );
   }
 
+  function sanitizeTrack1LockGroups(track1) {
+    if (!Array.isArray(track1) || track1.length === 0) return;
+    const seenGroups = new Set();
+    let i = 0;
+    while (i < track1.length) {
+      const clip = track1[i];
+      if (!clip || typeof clip !== 'object') {
+        i += 1;
+        continue;
+      }
+      const rawGid = typeof clip.lockGroupId === 'string' ? clip.lockGroupId.trim() : '';
+      if (!rawGid) {
+        if ('lockGroupId' in clip) delete clip.lockGroupId;
+        i += 1;
+        continue;
+      }
+      let j = i + 1;
+      while (j < track1.length) {
+        const nextClip = track1[j];
+        const nextGid = nextClip && typeof nextClip.lockGroupId === 'string' ? nextClip.lockGroupId.trim() : '';
+        if (nextGid !== rawGid) break;
+        j += 1;
+      }
+      if (j - i < 2 || seenGroups.has(rawGid)) {
+        for (let k = i; k < j; k += 1) {
+          delete track1[k].lockGroupId;
+        }
+      } else {
+        seenGroups.add(rawGid);
+        for (let k = i; k < j; k += 1) {
+          track1[k].lockGroupId = rawGid;
+        }
+      }
+      i = j;
+    }
+  }
+
   function normalizeProjectModel(project) {
     if (!project || typeof project !== 'object') return project;
     if (!project.tracks || typeof project.tracks !== 'object') {
       project.tracks = { track1: [], track0: [], track2: [], track3: [], track4: [] };
     }
     project.tracks.track1 = Array.isArray(project.tracks.track1)
-      ? project.tracks.track1.map((c) => ({
-          ...c,
-          mirrored: Boolean(c.mirrored),
-          exposure: clampColorGrade(c.exposure),
-          saturation: clampColorGrade(c.saturation),
-          contrast: clampColorGrade(c.contrast),
-          hue: clampHueGrade(c.hue),
-          red: clampColorGrade(c.red),
-          green: clampColorGrade(c.green),
-          blue: clampColorGrade(c.blue),
-        }))
+      ? project.tracks.track1.map((c) => {
+          const next = {
+            ...c,
+            mirrored: Boolean(c.mirrored),
+            exposure: clampColorGrade(c.exposure),
+            saturation: clampColorGrade(c.saturation),
+            contrast: clampColorGrade(c.contrast),
+            hue: clampHueGrade(c.hue),
+            red: clampColorGrade(c.red),
+            green: clampColorGrade(c.green),
+            blue: clampColorGrade(c.blue),
+          };
+          const gid = typeof c?.lockGroupId === 'string' ? c.lockGroupId.trim() : '';
+          if (gid) next.lockGroupId = gid;
+          else delete next.lockGroupId;
+          return next;
+        })
       : [];
+    sanitizeTrack1LockGroups(project.tracks.track1);
     project.tracks.track0 = Array.isArray(project.tracks.track0)
       ? project.tracks.track0.map((c) => {
           const sp = Number(c && c.speed);
@@ -1602,6 +1658,24 @@
     state.project.snapEnabled = snap.snapEnabled;
     state.project.rippleSyncAudio = snap.rippleSyncAudio;
     normalizeProjectModel(state.project);
+    if (state.selectedClip) {
+      const tk = state.selectedClip.trackKey;
+      const exists = (state.project.tracks?.[tk] || []).some((c) => c.id === state.selectedClip.clipId);
+      if (!exists) state.selectedClip = null;
+    }
+    const validT1Ids = new Set((state.project.tracks?.track1 || []).map((c) => c.id));
+    state.selectedTrack1ClipIds = (state.selectedTrack1ClipIds || []).filter((id) => validT1Ids.has(id));
+    if (state.selectedClip?.trackKey === 'track1') {
+      const cObj = (state.project.tracks.track1 || []).find((c) => c.id === state.selectedClip.clipId);
+      const grp = cObj ? getTrack1ClipLockGroup(cObj) : [];
+      if (grp.length >= 2) {
+        state.selectedTrack1ClipIds = grp.map((c) => c.id);
+      } else if (state.selectedTrack1ClipIds.length === 0 && cObj) {
+        state.selectedTrack1ClipIds = [cObj.id];
+      }
+    } else if (state.selectedClip) {
+      state.selectedTrack1ClipIds = [];
+    }
     closeTransitionPopover();
     closeFxMenuPopover();
     closeFxClipContextMenu();
@@ -2096,6 +2170,7 @@
     const { project } = await apiJson(`/api/projects/${projectId}`);
     state.project = normalizeProjectModel(project);
     state.selectedClip = null;
+    state.selectedTrack1ClipIds = [];
     state.selectedFilterId = null;
     closeTransitionPopover();
     closeFxMenuPopover();
@@ -3672,6 +3747,7 @@
           break;
         }
       }
+      insertIndex = getTrack1BoundarySafeInsertIndex(insertIndex);
       const insertAtFrame = insertIndex < t1.length
         ? (t1[insertIndex].timelineStartFrame || 0)
         : getTotalTrack1Frames();
@@ -3683,7 +3759,9 @@
       state.project.tracks[trackKey].push(newClip);
     }
 
+    state.selectedFilterId = null;
     state.selectedClip = { trackKey, clipId: newClip.id };
+    state.selectedTrack1ClipIds = trackKey === 'track1' ? [newClip.id] : [];
     renderTimelineAndInspector();
     syncAudioPool();
     syncPreviewAtCurrentFrame();
@@ -3856,13 +3934,20 @@
     pushUndoState();
 
     const beforeJunctions = snapshotValidJunctions();
-    const targetClip = t1[targetIdx];
-    const insertIdx = position === 'before' ? targetIdx : targetIdx + 1;
+    const rawTarget = t1[targetIdx];
+    const targetGroup = getTrack1ClipLockGroup(rawTarget);
+    const anchorIdx = targetGroup.length >= 2
+      ? (position === 'before'
+          ? t1.findIndex((c) => c.id === targetGroup[0].id)
+          : t1.findIndex((c) => c.id === targetGroup[targetGroup.length - 1].id))
+      : targetIdx;
+    const targetClip = t1[anchorIdx];
+    const insertIdx = position === 'before' ? anchorIdx : anchorIdx + 1;
     const insertAtFrame =
       position === 'before'
         ? (targetClip.timelineStartFrame || 0)
-        : targetIdx < t1.length - 1
-          ? (t1[targetIdx + 1].timelineStartFrame || 0)
+        : anchorIdx < t1.length - 1
+          ? (t1[anchorIdx + 1].timelineStartFrame || 0)
           : (targetClip.timelineStartFrame || 0) + getClipDurationFrames(targetClip, 'track1');
 
     const newClip = makeFreshTrack1Clip(newSrc, insertAtFrame);
@@ -3870,7 +3955,9 @@
     pruneInvalidTransitionsAndRestoreAudio(beforeJunctions);
     shiftAudioFromSegmentStart(insertAtFrame, getClipDurationFrames(newClip, 'track1'));
 
+    state.selectedFilterId = null;
     state.selectedClip = { trackKey: 'track1', clipId: newClip.id };
+    state.selectedTrack1ClipIds = [newClip.id];
     renderTimelineAndInspector();
     syncAudioPool();
     syncPreviewAtCurrentFrame();
@@ -3892,6 +3979,11 @@
     if (targetIdx === -1 || !newSrc || newSrc.missing || newSrc.mediaType !== 'video') return;
 
     const oldClip = t1[targetIdx];
+    if (getTrack1ClipLockGroup(oldClip).length >= 2) {
+      closeDropActionModal();
+      showToast('Unlock the group first to replace an individual clip.', 'warn');
+      return;
+    }
     const prevClip = targetIdx > 0 ? t1[targetIdx - 1] : null;
     const nextClip = targetIdx < t1.length - 1 ? t1[targetIdx + 1] : null;
     const oldStart = oldClip.timelineStartFrame || 0;
@@ -4010,7 +4102,9 @@
       applyAudioCutRipple(newRightBoundary, oldRightBoundary);
     }
 
+    state.selectedFilterId = null;
     state.selectedClip = { trackKey: 'track1', clipId: newClip.id };
+    state.selectedTrack1ClipIds = [newClip.id];
     renderTimelineAndInspector();
     syncAudioPool();
     syncPreviewAtCurrentFrame();
@@ -4034,6 +4128,342 @@
     const clip = list.find((c) => c.id === state.selectedClip.clipId);
     if (!clip) return null;
     return { trackKey: state.selectedClip.trackKey, clip, source: getSourceById(clip.sourceId) };
+  }
+
+  function getLockGroupClips(lockGroupId) {
+    if (!state.project || typeof lockGroupId !== 'string' || !lockGroupId.trim()) return [];
+    const gid = lockGroupId.trim();
+    const t1 = state.project.tracks?.track1 || [];
+    const clips = t1.filter((c) => c && c.lockGroupId === gid);
+    return clips.length >= 2 ? clips : [];
+  }
+
+  function getTrack1ClipLockGroup(clip) {
+    if (!clip || typeof clip.lockGroupId !== 'string' || !clip.lockGroupId.trim()) return [];
+    return getLockGroupClips(clip.lockGroupId);
+  }
+
+  function getActiveTrack1TargetClips(clipOrNull = null) {
+    let baseClip = clipOrNull;
+    if (!baseClip) {
+      const sel = getSelectedClipObj();
+      if (!sel || sel.trackKey !== 'track1') return [];
+      baseClip = sel.clip;
+    }
+    if (!baseClip) return [];
+    const grp = getTrack1ClipLockGroup(baseClip);
+    return grp.length >= 2 ? grp : [baseClip];
+  }
+
+  function getSelectedTrack1ClipIds() {
+    if (!state.project) return [];
+    const t1 = state.project.tracks?.track1 || [];
+    const validSet = new Set(t1.map((c) => c.id));
+    const raw = Array.isArray(state.selectedTrack1ClipIds)
+      ? state.selectedTrack1ClipIds.filter((id) => validSet.has(id))
+      : [];
+    if (raw.length > 0) {
+      const rawSet = new Set(raw);
+      return t1.filter((c) => rawSet.has(c.id)).map((c) => c.id);
+    }
+    if (state.selectedClip?.trackKey === 'track1' && validSet.has(state.selectedClip.clipId)) {
+      const clip = t1.find((c) => c.id === state.selectedClip.clipId);
+      const grp = getTrack1ClipLockGroup(clip);
+      return grp.length >= 2 ? grp.map((c) => c.id) : clip ? [clip.id] : [];
+    }
+    return [];
+  }
+
+  function getContiguousSelectionInfo(clipIds = null) {
+    const t1 = state.project?.tracks?.track1 || [];
+    const idSet = new Set(Array.isArray(clipIds) ? clipIds : getSelectedTrack1ClipIds());
+    const indices = [];
+    const clips = [];
+    for (let i = 0; i < t1.length; i += 1) {
+      if (idSet.has(t1[i].id)) {
+        indices.push(i);
+        clips.push(t1[i]);
+      }
+    }
+    const isContiguous =
+      indices.length >= 2 && indices.every((v, idx) => idx === 0 || v === indices[idx - 1] + 1);
+    const firstGid = clips[0]?.lockGroupId || null;
+    const allSameGroup = Boolean(firstGid) && clips.length >= 2 && clips.every((c) => c.lockGroupId === firstGid);
+    const fullGroup = allSameGroup ? getLockGroupClips(firstGid) : [];
+    const singleLockGroupId = allSameGroup && fullGroup.length === clips.length ? firstGid : null;
+    return {
+      clips,
+      indices,
+      startIdx: indices.length > 0 ? indices[0] : -1,
+      endIdx: indices.length > 0 ? indices[indices.length - 1] : -1,
+      isContiguous,
+      singleLockGroupId,
+    };
+  }
+
+  function syncTrack1SelectionClasses() {
+    const t1SelIds = new Set(getSelectedTrack1ClipIds());
+    const activeClip = state.selectedClip;
+    const isMultiUnlocked =
+      t1SelIds.size >= 2 && !getContiguousSelectionInfo(Array.from(t1SelIds)).singleLockGroupId;
+    Array.from(document.querySelectorAll('.tl-clip')).forEach((node) => {
+      node.classList.remove('selected', 'multi-selected');
+      const cid = node.dataset?.clipId;
+      if (!cid) return;
+      const isAudioLane =
+        node.classList.contains('a0') ||
+        node.classList.contains('a1') ||
+        node.classList.contains('a2') ||
+        node.classList.contains('a3');
+      if (isAudioLane) {
+        if (activeClip && activeClip.trackKey !== 'track1' && activeClip.clipId === cid) {
+          node.classList.add('selected');
+        }
+        return;
+      }
+      if (t1SelIds.has(cid)) {
+        node.classList.add('selected');
+        if (isMultiUnlocked) node.classList.add('multi-selected');
+      }
+    });
+  }
+
+  function selectTrack1ClipOrGroup(clip) {
+    state.selectedFilterId = null;
+    Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
+    if (!clip) {
+      state.selectedClip = null;
+      state.selectedTrack1ClipIds = [];
+      return;
+    }
+    const grp = getTrack1ClipLockGroup(clip);
+    if (grp.length >= 2) {
+      state.selectedClip = { trackKey: 'track1', clipId: grp[0].id };
+      state.selectedTrack1ClipIds = grp.map((c) => c.id);
+    } else {
+      state.selectedClip = { trackKey: 'track1', clipId: clip.id };
+      state.selectedTrack1ClipIds = [clip.id];
+    }
+  }
+
+  function getTrack1BoundarySafeInsertIndex(rawInsertIndex) {
+    const t1 = state.project?.tracks?.track1 || [];
+    if (rawInsertIndex <= 0 || rawInsertIndex >= t1.length) return rawInsertIndex;
+    const prev = t1[rawInsertIndex - 1];
+    const next = t1[rawInsertIndex];
+    if (prev?.lockGroupId && prev.lockGroupId === next?.lockGroupId) {
+      const gid = prev.lockGroupId;
+      let firstIdx = rawInsertIndex - 1;
+      while (firstIdx > 0 && t1[firstIdx - 1]?.lockGroupId === gid) firstIdx -= 1;
+      let lastIdx = rawInsertIndex;
+      while (lastIdx < t1.length - 1 && t1[lastIdx + 1]?.lockGroupId === gid) lastIdx += 1;
+      return rawInsertIndex - firstIdx <= lastIdx + 1 - rawInsertIndex ? firstIdx : lastIdx + 1;
+    }
+    return rawInsertIndex;
+  }
+
+  function lockSelectedTrack1Clips() {
+    if (!state.project) return false;
+    const info = getContiguousSelectionInfo(getSelectedTrack1ClipIds());
+    if (info.clips.length < 2 || !info.isContiguous) {
+      showToast('Select 2 or more adjacent video clips to lock them together.', 'warn');
+      return false;
+    }
+    if (info.singleLockGroupId) {
+      return false;
+    }
+    closeTransitionPopover();
+    closeVideoClipContextMenu();
+    pushUndoState();
+    const gid = makeLockGroupId();
+    for (const c of info.clips) {
+      c.lockGroupId = gid;
+    }
+    state.selectedFilterId = null;
+    state.selectedClip = { trackKey: 'track1', clipId: info.clips[0].id };
+    state.selectedTrack1ClipIds = info.clips.map((c) => c.id);
+    renderTimelineAndInspector();
+    scheduleAutoSave();
+    showToast(`Locked ${info.clips.length} video clips into one group.`, 'success');
+    return true;
+  }
+
+  function unlockTrack1Group(lockGroupId, focusClipId = null) {
+    if (!state.project) return false;
+    const grp = getLockGroupClips(lockGroupId);
+    if (grp.length === 0) return false;
+    closeTransitionPopover();
+    closeVideoClipContextMenu();
+    pushUndoState();
+    for (const c of grp) {
+      delete c.lockGroupId;
+    }
+    const targetId = focusClipId && grp.some((c) => c.id === focusClipId) ? focusClipId : grp[0].id;
+    state.selectedFilterId = null;
+    state.selectedClip = { trackKey: 'track1', clipId: targetId };
+    state.selectedTrack1ClipIds = [targetId];
+    renderTimelineAndInspector();
+    scheduleAutoSave();
+    showToast('Unlocked video group.', 'info');
+    return true;
+  }
+
+  function duplicateTrack1Clips(sourceClips, { asNewLockGroup = false } = {}) {
+    if (!state.project || !Array.isArray(sourceClips) || sourceClips.length === 0) return [];
+    const t1 = state.project.tracks?.track1 || [];
+    const srcIds = new Set(sourceClips.map((c) => c.id));
+    const indices = [];
+    for (let i = 0; i < t1.length; i += 1) {
+      if (srcIds.has(t1[i].id)) indices.push(i);
+    }
+    if (indices.length === 0) return [];
+    const isContig = indices.every((v, idx) => idx === 0 || v === indices[idx - 1] + 1);
+    if (!isContig) {
+      showToast('Select adjacent clips to duplicate together.', 'warn');
+      return [];
+    }
+    const startIdx = indices[0];
+    const endIdx = indices[indices.length - 1];
+    const orderedOrig = t1.slice(startIdx, endIdx + 1);
+
+    const spanStart = orderedOrig[0].timelineStartFrame || 0;
+    const lastOrig = orderedOrig[orderedOrig.length - 1];
+    const spanEnd = (lastOrig.timelineStartFrame || 0) + getClipDurationFrames(lastOrig, 'track1');
+    const origNextClip = endIdx < t1.length - 1 ? t1[endIdx + 1] : null;
+    const downstreamOldStart = origNextClip ? (origNextClip.timelineStartFrame || 0) : spanEnd;
+    const beforeJunctions = snapshotValidJunctions();
+
+    closeTransitionPopover();
+    closeVideoClipContextMenu();
+    pushUndoState();
+
+    const newGroupId = asNewLockGroup && orderedOrig.length >= 2 ? makeLockGroupId() : null;
+    const oldToNewId = new Map();
+    const clonedClips = orderedOrig.map((orig) => {
+      const clone = {
+        ...orig,
+        id: makeClipId(),
+      };
+      if (newGroupId) {
+        clone.lockGroupId = newGroupId;
+      } else {
+        delete clone.lockGroupId;
+      }
+      oldToNewId.set(orig.id, clone.id);
+      return clone;
+    });
+
+    t1.splice(endIdx + 1, 0, ...clonedClips);
+
+    // Clone internal transitions inside the duplicated slice
+    const existingTrans = Array.isArray(state.project.transitions) ? state.project.transitions.slice() : [];
+    for (const t of existingTrans) {
+      if (oldToNewId.has(t.fromClipId) && oldToNewId.has(t.toClipId)) {
+        state.project.transitions.push({
+          ...t,
+          fromClipId: oldToNewId.get(t.fromClipId),
+          toClipId: oldToNewId.get(t.toClipId),
+        });
+      }
+    }
+
+    // Clone linked A0 audio clips for every duplicated video clip
+    if (!Array.isArray(state.project.tracks.track0)) state.project.tracks.track0 = [];
+    for (const orig of orderedOrig) {
+      const origA0 = getLinkedA0Clip(orig.id);
+      if (origA0) {
+        state.project.tracks.track0.push({
+          ...origA0,
+          id: makeClipId(),
+          linkedVideoClipId: oldToNewId.get(orig.id),
+        });
+      }
+    }
+
+    // Remove the broken seam transition (if any) & recompute exact frame coordinates
+    pruneInvalidTransitionsAndRestoreAudio(beforeJunctions);
+
+    const cloneSpanStart = clonedClips[0].timelineStartFrame || 0;
+    const lastClone = clonedClips[clonedClips.length - 1];
+    const cloneSpanEnd = (lastClone.timelineStartFrame || 0) + getClipDurationFrames(lastClone, 'track1');
+    const insertedDuration = Math.max(0, cloneSpanEnd - cloneSpanStart);
+    const downstreamShift = cloneSpanEnd - downstreamOldStart;
+
+    if (insertedDuration !== 0) {
+      shiftAudioFromSegmentStart(cloneSpanStart, insertedDuration);
+    }
+
+    // Clone overlapping FX filters onto the duplicate span and shift downstream FX filters
+    const origFilters = Array.isArray(state.project.filters) ? state.project.filters : [];
+    const nextFilters = [];
+    for (const f of origFilters) {
+      if (!f) continue;
+      const fStart = Math.max(0, Math.round(f.startFrame || 0));
+      const fDur = Math.max(1, Math.round(f.durationFrames || 1));
+      const fEnd = fStart + fDur;
+      const op = clampFilterOpacity(f.opacity);
+
+      if (fEnd <= spanStart) {
+        nextFilters.push(f);
+      } else if (fStart >= spanEnd) {
+        nextFilters.push({
+          ...f,
+          startFrame: Math.max(0, Math.round(fStart + downstreamShift)),
+        });
+      } else {
+        const ovStart = Math.max(spanStart, fStart);
+        const ovEnd = Math.min(spanEnd, fEnd);
+        const ovDur = Math.max(1, ovEnd - ovStart);
+        if (fEnd <= spanEnd) {
+          nextFilters.push(f);
+          nextFilters.push({
+            id: makeFilterId(),
+            type: f.type,
+            startFrame: Math.max(0, Math.round(cloneSpanStart + (ovStart - spanStart))),
+            durationFrames: ovDur,
+            opacity: op,
+          });
+        } else {
+          nextFilters.push({
+            ...f,
+            durationFrames: Math.max(1, spanEnd - fStart),
+          });
+          nextFilters.push({
+            id: makeFilterId(),
+            type: f.type,
+            startFrame: Math.max(0, Math.round(cloneSpanStart + (ovStart - spanStart))),
+            durationFrames: ovDur,
+            opacity: op,
+          });
+          nextFilters.push({
+            id: makeFilterId(),
+            type: f.type,
+            startFrame: Math.max(cloneSpanEnd, Math.round(spanEnd + downstreamShift)),
+            durationFrames: Math.max(1, fEnd - spanEnd),
+            opacity: op,
+          });
+        }
+      }
+    }
+    nextFilters.sort((a, b) => a.startFrame - b.startFrame || a.durationFrames - b.durationFrames);
+    state.project.filters = nextFilters;
+
+    state.selectedFilterId = null;
+    state.selectedClip = { trackKey: 'track1', clipId: clonedClips[0].id };
+    state.selectedTrack1ClipIds = clonedClips.map((c) => c.id);
+    renderTimelineAndInspector();
+    syncAudioPool();
+    syncPreviewAtCurrentFrame();
+    scheduleAutoSave();
+
+    if (newGroupId) {
+      showToast(`Duplicated locked group (${clonedClips.length} clips).`, 'success');
+    } else if (clonedClips.length > 1) {
+      showToast(`Duplicated ${clonedClips.length} video clips.`, 'success');
+    } else {
+      showToast('Duplicated video clip.', 'success');
+    }
+    return clonedClips;
   }
 
   function getTrack1ClipSpans() {
@@ -4122,23 +4552,38 @@
     }
   }
 
-  function openDeleteVideoAudioModal(videoClip, attached) {
+  function openDeleteVideoAudioModal(videoClipOrClips, attached) {
     if (!el.deleteVideoAudioModal) return;
-    const vidSrc = getSourceById(videoClip.sourceId);
-    const linkedItem = attached.find((a) => a.isLinkedA0);
+    const targetClips = Array.isArray(videoClipOrClips) ? videoClipOrClips.filter(Boolean) : [videoClipOrClips].filter(Boolean);
+    if (targetClips.length === 0) return;
+    const primaryClip = targetClips[0];
+    const vidSrc = getSourceById(primaryClip.sourceId);
+    const linkedItems = attached.filter((a) => a.isLinkedA0);
     let freeKeepTrack = null;
     let keepBlocked = false;
-    if (linkedItem) {
-      const a0Start = linkedItem.clip.timelineStartFrame || 0;
-      const a0End = a0Start + getClipDurationFrames(linkedItem.clip, 'track0');
-      freeKeepTrack = findFreeManualAudioTrackForRange(a0Start, a0End);
+    if (linkedItems.length > 0) {
+      let minStart = Infinity;
+      let maxEnd = 0;
+      for (const li of linkedItems) {
+        const s = li.clip.timelineStartFrame || 0;
+        const e = s + getClipDurationFrames(li.clip, 'track0');
+        if (s < minStart) minStart = s;
+        if (e > maxEnd) maxEnd = e;
+      }
+      freeKeepTrack = findFreeManualAudioTrackForRange(minStart, maxEnd);
       keepBlocked = !freeKeepTrack;
     }
 
     if (el.deleteVideoAudioMessage) {
-      el.deleteVideoAudioMessage.innerHTML =
-        `Video clip <strong>${escapeHtml(vidSrc ? vidSrc.name : 'Video Clip')}</strong> has ${attached.length} connected audio clip(s). ` +
-        `Delete connected audio or keep it?`;
+      if (targetClips.length > 1) {
+        el.deleteVideoAudioMessage.innerHTML =
+          `Locked group (<strong>${targetClips.length} video clips</strong>) has ${attached.length} connected audio clip(s). ` +
+          `Delete connected audio or keep it?`;
+      } else {
+        el.deleteVideoAudioMessage.innerHTML =
+          `Video clip <strong>${escapeHtml(vidSrc ? vidSrc.name : 'Video Clip')}</strong> has ${attached.length} connected audio clip(s). ` +
+          `Delete connected audio or keep it?`;
+      }
     }
     if (el.deleteVideoAudioList) {
       el.deleteVideoAudioList.innerHTML = '';
@@ -4175,30 +4620,67 @@
       el.deleteVideoOnlyBtn.disabled = keepBlocked;
       el.deleteVideoOnlyBtn.textContent = keepBlocked
         ? 'Keep Audio (No Free Line)'
-        : linkedItem
+        : linkedItems.length > 0
           ? `Keep Audio (Move A0 → ${getTrackShortBadge(freeKeepTrack)})`
           : 'Delete Video Only (Keep Audio)';
     }
 
-    state.pendingVideoDelete = { clipId: videoClip.id, attached, freeKeepTrack, keepBlocked };
+    state.pendingVideoDelete = {
+      clipId: primaryClip.id,
+      clipIds: targetClips.map((c) => c.id),
+      attached,
+      freeKeepTrack,
+      keepBlocked,
+    };
     el.deleteVideoAudioModal.classList.remove('hidden');
   }
 
-  function executeTrack1ClipDeletion(clipId, { removeAttachedAudio = false } = {}) {
+  function executeTrack1ClipDeletion(clipIdOrIds, { removeAttachedAudio = false } = {}) {
     if (!state.project) return;
-    const list = state.project.tracks.track1 || [];
-    const idx = list.findIndex((c) => c.id === clipId);
-    if (idx === -1) return;
+    const rawIds = Array.isArray(clipIdOrIds) ? clipIdOrIds : [clipIdOrIds];
+    const idSet = new Set(rawIds.filter(Boolean));
+    if (idSet.size === 0) return;
 
-    const targetClip = list[idx];
-    const linkedA0 = getLinkedA0Clip(clipId);
-    const attached = removeAttachedAudio ? getAudioClipsAttachedToVideoClip(clipId) : [];
+    const list = state.project.tracks.track1 || [];
+    const indices = [];
+    const targetClips = [];
+    for (let i = 0; i < list.length; i += 1) {
+      if (idSet.has(list[i].id)) {
+        indices.push(i);
+        targetClips.push(list[i]);
+      }
+    }
+    if (indices.length === 0) return;
+
+    const firstIdx = indices[0];
+    const lastIdx = indices[indices.length - 1];
+    const linkedA0Clips = targetClips.map((c) => getLinkedA0Clip(c.id)).filter(Boolean);
+
+    const attached = [];
+    if (removeAttachedAudio) {
+      const seenAttached = new Set();
+      for (const tc of targetClips) {
+        for (const item of getAudioClipsAttachedToVideoClip(tc.id)) {
+          const key = `${item.trackKey}:${item.clip.id}`;
+          if (!seenAttached.has(key)) {
+            seenAttached.add(key);
+            attached.push(item);
+          }
+        }
+      }
+    }
 
     let freeKeepTrack = null;
-    if (!removeAttachedAudio && linkedA0) {
-      const a0Start = linkedA0.timelineStartFrame || 0;
-      const a0End = a0Start + getClipDurationFrames(linkedA0, 'track0');
-      freeKeepTrack = findFreeManualAudioTrackForRange(a0Start, a0End);
+    if (!removeAttachedAudio && linkedA0Clips.length > 0) {
+      let minStart = Infinity;
+      let maxEnd = 0;
+      for (const a0 of linkedA0Clips) {
+        const s = a0.timelineStartFrame || 0;
+        const e = s + getClipDurationFrames(a0, 'track0');
+        if (s < minStart) minStart = s;
+        if (e > maxEnd) maxEnd = e;
+      }
+      freeKeepTrack = findFreeManualAudioTrackForRange(minStart, maxEnd);
       if (!freeKeepTrack) {
         showToast('No free audio line (A1–A3) available to keep connected A0 audio.', 'warn');
         return;
@@ -4210,14 +4692,16 @@
     closeVideoClipContextMenu();
     pushUndoState();
 
+    const lastTarget = list[lastIdx];
     const oldRightBoundary =
-      idx < list.length - 1
-        ? (list[idx + 1].timelineStartFrame || 0)
-        : (targetClip.timelineStartFrame || 0) + getClipDurationFrames(targetClip, 'track1');
+      lastIdx < list.length - 1
+        ? (list[lastIdx + 1].timelineStartFrame || 0)
+        : (lastTarget.timelineStartFrame || 0) + getClipDurationFrames(lastTarget, 'track1');
 
-    list.splice(idx, 1);
+    const remaining = list.filter((c) => !idSet.has(c.id));
+    list.splice(0, list.length, ...remaining);
     state.project.transitions = (state.project.transitions || []).filter(
-      (t) => t.fromClipId !== targetClip.id && t.toClipId !== targetClip.id
+      (t) => !idSet.has(t.fromClipId) && !idSet.has(t.toClipId)
     );
 
     const preserveMovedIds = new Set();
@@ -4226,31 +4710,42 @@
       for (const tk of AUDIO_TRACK_KEYS) {
         state.project.tracks[tk] = (state.project.tracks[tk] || []).filter((c) => !removeIds.has(c.id));
       }
-    } else if (!removeAttachedAudio && linkedA0 && freeKeepTrack) {
-      state.project.tracks.track0 = (state.project.tracks.track0 || []).filter((c) => c.id !== linkedA0.id);
-      delete linkedA0.linkedVideoClipId;
+    } else if (!removeAttachedAudio && linkedA0Clips.length > 0 && freeKeepTrack) {
+      const linkedIdSet = new Set(linkedA0Clips.map((c) => c.id));
+      state.project.tracks.track0 = (state.project.tracks.track0 || []).filter((c) => !linkedIdSet.has(c.id));
       if (!Array.isArray(state.project.tracks[freeKeepTrack])) {
         state.project.tracks[freeKeepTrack] = [];
       }
-      state.project.tracks[freeKeepTrack].push(linkedA0);
-      preserveMovedIds.add(linkedA0.id);
+      for (const linkedA0 of linkedA0Clips) {
+        delete linkedA0.linkedVideoClipId;
+        state.project.tracks[freeKeepTrack].push(linkedA0);
+        preserveMovedIds.add(linkedA0.id);
+      }
     }
 
     repackTrack1();
     const newRightBoundary =
-      idx < list.length ? (list[idx].timelineStartFrame || 0) : getTotalTrack1Frames();
+      firstIdx < list.length ? (list[firstIdx].timelineStartFrame || 0) : getTotalTrack1Frames();
     if (oldRightBoundary > newRightBoundary) {
       applyAudioCutRipple(newRightBoundary, oldRightBoundary, preserveMovedIds);
     }
 
     state.selectedClip = null;
+    state.selectedTrack1ClipIds = [];
     renderTimelineAndInspector();
     syncAudioPool();
     syncPreviewAtCurrentFrame();
     scheduleAutoSave();
 
-    if (!removeAttachedAudio && linkedA0 && freeKeepTrack) {
-      showToast(`Deleted video clip and moved A0 audio to ${getTrackShortBadge(freeKeepTrack)}.`, 'info');
+    if (!removeAttachedAudio && linkedA0Clips.length > 0 && freeKeepTrack) {
+      showToast(
+        targetClips.length > 1
+          ? `Deleted locked group (${targetClips.length} clips) and moved A0 audio to ${getTrackShortBadge(freeKeepTrack)}.`
+          : `Deleted video clip and moved A0 audio to ${getTrackShortBadge(freeKeepTrack)}.`,
+        'info'
+      );
+    } else if (targetClips.length > 1) {
+      showToast(`Deleted locked group (${targetClips.length} clips).`, 'info');
     }
   }
 
@@ -4266,12 +4761,28 @@
       return;
     }
     if (sel.trackKey === 'track1') {
-      const attached = getAudioClipsAttachedToVideoClip(sel.clip.id);
-      if (attached.length > 0) {
-        openDeleteVideoAudioModal(sel.clip, attached);
+      const targetClips = getActiveTrack1TargetClips(sel.clip);
+      const t1Ids = getSelectedTrack1ClipIds();
+      if (getTrack1ClipLockGroup(sel.clip).length === 0 && t1Ids.length >= 2) {
+        showToast('Unlock/single-select or lock clips together first before deleting.', 'warn');
         return;
       }
-      executeTrack1ClipDeletion(sel.clip.id, { removeAttachedAudio: false });
+      const attached = [];
+      const seenAttached = new Set();
+      for (const tc of targetClips) {
+        for (const item of getAudioClipsAttachedToVideoClip(tc.id)) {
+          const key = `${item.trackKey}:${item.clip.id}`;
+          if (!seenAttached.has(key)) {
+            seenAttached.add(key);
+            attached.push(item);
+          }
+        }
+      }
+      if (attached.length > 0) {
+        openDeleteVideoAudioModal(targetClips, attached);
+        return;
+      }
+      executeTrack1ClipDeletion(targetClips.map((c) => c.id), { removeAttachedAudio: false });
       return;
     }
 
@@ -4283,6 +4794,7 @@
       list.splice(idx, 1);
     }
     state.selectedClip = null;
+    state.selectedTrack1ClipIds = [];
     renderTimelineAndInspector();
     syncAudioPool();
     syncPreviewAtCurrentFrame();
@@ -4396,6 +4908,11 @@
     const target = resolvePlayheadCutTarget('split');
     if (!target) return;
 
+    if (target.trackKey === 'track1' && getTrack1ClipLockGroup(target.clip).length >= 2) {
+      showToast('Unlock the group first to split inside it.', 'warn');
+      return;
+    }
+
     const segs = computeSplitSegments(target, frame);
     if (!segs) {
       showToast('Clip segment is too short to split at this frame.', 'warn');
@@ -4450,7 +4967,9 @@
       }
     }
 
+    state.selectedFilterId = null;
     state.selectedClip = { trackKey: target.trackKey, clipId: segs.rightSeg.id };
+    state.selectedTrack1ClipIds = target.trackKey === 'track1' ? [segs.rightSeg.id] : [];
     renderTimelineAndInspector();
     syncAudioPool();
     syncPreviewAtCurrentFrame();
@@ -4461,6 +4980,12 @@
     const frame = state.playheadFrame;
     const target = resolvePlayheadCutTarget('trimLeft');
     if (!target) return;
+
+    const lockGroup = target.trackKey === 'track1' ? getTrack1ClipLockGroup(target.clip) : [];
+    if (lockGroup.length >= 2 && lockGroup[0].id !== target.clip.id) {
+      showToast('Trim Left on a locked group only applies to its first clip.', 'warn');
+      return;
+    }
 
     const segs = computeSplitSegments(target, frame);
     if (!segs) return;
@@ -4500,7 +5025,12 @@
       rightSeg.timelineStartFrame = frame;
     }
 
+    state.selectedFilterId = null;
     state.selectedClip = { trackKey, clipId: rightSeg.id };
+    state.selectedTrack1ClipIds =
+      trackKey === 'track1'
+        ? getActiveTrack1TargetClips(rightSeg).map((c) => c.id)
+        : [];
     renderTimelineAndInspector();
     syncAudioPool();
     syncPreviewAtCurrentFrame();
@@ -4511,6 +5041,12 @@
     const frame = state.playheadFrame;
     const target = resolvePlayheadCutTarget('trimRight');
     if (!target) return;
+
+    const lockGroup = target.trackKey === 'track1' ? getTrack1ClipLockGroup(target.clip) : [];
+    if (lockGroup.length >= 2 && lockGroup[lockGroup.length - 1].id !== target.clip.id) {
+      showToast('Trim Right on a locked group only applies to its last clip.', 'warn');
+      return;
+    }
 
     const segs = computeSplitSegments(target, frame);
     if (!segs) return;
@@ -4549,7 +5085,12 @@
       leftSeg.timelineStartFrame = start;
     }
 
+    state.selectedFilterId = null;
     state.selectedClip = { trackKey, clipId: leftSeg.id };
+    state.selectedTrack1ClipIds =
+      trackKey === 'track1'
+        ? getActiveTrack1TargetClips(leftSeg).map((c) => c.id)
+        : [];
     renderTimelineAndInspector();
     syncAudioPool();
     syncPreviewAtCurrentFrame();
@@ -4903,7 +5444,14 @@
       if (!lane.el) continue;
       lane.el.innerHTML = `<div class="lane-drop-hint">${lane.hint}</div>`;
       const clips = state.project.tracks[lane.key] || [];
-      for (const clip of clips) {
+      const track1SelSet = lane.key === 'track1' ? new Set(getSelectedTrack1ClipIds()) : null;
+      const track1MultiUnlocked =
+        lane.key === 'track1' &&
+        track1SelSet &&
+        track1SelSet.size >= 2 &&
+        !getContiguousSelectionInfo(Array.from(track1SelSet)).singleLockGroupId;
+      for (let i = 0; i < clips.length; i += 1) {
+        const clip = clips[i];
         const src = getSourceById(clip.sourceId);
         const durFrames = getClipDurationFrames(clip, lane.key);
         const rawStart = clip.timelineStartFrame || 0;
@@ -4913,9 +5461,27 @@
         const leftPx = visStart * state.pxPerFrame;
 
         const linkedA0 = lane.key === 'track1' && hasLinkedA0Clip(clip.id);
+        const lockGroup = lane.key === 'track1' ? getTrack1ClipLockGroup(clip) : [];
+        const isLocked = lockGroup.length >= 2;
+        const gid = isLocked ? clip.lockGroupId : null;
+        const prevSame = isLocked && i > 0 && clips[i - 1]?.lockGroupId === gid;
+        const nextSame = isLocked && i < clips.length - 1 && clips[i + 1]?.lockGroupId === gid;
+        const isFirstInGroup = isLocked && !prevSame;
+        const isLastInGroup = isLocked && !nextSame;
+        const isMidInGroup = isLocked && prevSame && nextSame;
+
+        const isSelected =
+          lane.key === 'track1'
+            ? Boolean(track1SelSet && track1SelSet.has(clip.id))
+            : state.selectedClip?.trackKey === lane.key && state.selectedClip?.clipId === clip.id;
+
         const clipEl = document.createElement('div');
         clipEl.className = `tl-clip ${lane.cls}${linkedA0 ? ' has-linked-a0' : ''}${clip.muted ? ' clip-muted' : ''}${
-          state.selectedClip?.trackKey === lane.key && state.selectedClip?.clipId === clip.id ? ' selected' : ''
+          isSelected ? ' selected' : ''
+        }${isSelected && track1MultiUnlocked ? ' multi-selected' : ''}${
+          isLocked ? ' locked-member' : ''
+        }${isFirstInGroup ? ' locked-first' : ''}${isMidInGroup ? ' locked-mid' : ''}${
+          isLastInGroup ? ' locked-last' : ''
         }`;
         clipEl.dataset.clipId = clip.id;
         clipEl.style.left = `${leftPx}px`;
@@ -4971,6 +5537,13 @@
         const pills = document.createElement('div');
         pills.className = 'tl-clip-pills';
         if (lane.key === 'track1') {
+          if (isFirstInGroup) {
+            const lk = document.createElement('span');
+            lk.className = 'tl-badge lock-badge';
+            lk.title = `Locked Group (${lockGroup.length} clips)`;
+            lk.innerHTML = `<span class="material-symbols-rounded">lock</span>${lockGroup.length}`;
+            pills.appendChild(lk);
+          }
           if (Math.abs((clip.speed || 1) - 1) > 0.001) {
             const sp = document.createElement('span');
             sp.className = 'tl-badge';
@@ -5041,6 +5614,18 @@
         let rightTrim = null;
         if (lane.key === 'track0') {
           clipEl.append(header, footer);
+        } else if (lane.key === 'track1' && isLocked) {
+          clipEl.append(header, footer);
+          if (isFirstInGroup) {
+            leftTrim = document.createElement('div');
+            leftTrim.className = 'trim-handle left';
+            clipEl.appendChild(leftTrim);
+          }
+          if (isLastInGroup) {
+            rightTrim = document.createElement('div');
+            rightTrim.className = 'trim-handle right';
+            clipEl.appendChild(rightTrim);
+          }
         } else {
           leftTrim = document.createElement('div');
           leftTrim.className = 'trim-handle left';
@@ -5049,16 +5634,90 @@
           clipEl.append(header, footer, leftTrim, rightTrim);
         }
 
-        // Select & Move Clip
+        // Select, Multi-Select & Move Clip
         clipEl.addEventListener('mousedown', (e) => {
           if (e.target === leftTrim || e.target === rightTrim) return;
           e.stopPropagation();
+
+          if (lane.key === 'track1') {
+            const curIds = getSelectedTrack1ClipIds();
+            if (e.button === 2) {
+              state.selectedFilterId = null;
+              Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
+              if (!curIds.includes(clip.id)) {
+                selectTrack1ClipOrGroup(clip);
+                syncTrack1SelectionClasses();
+                renderInspector();
+              }
+              return;
+            }
+            if (e.button === 0 && e.shiftKey) {
+              const t1 = state.project.tracks.track1 || [];
+              const anchorId =
+                state.selectedClip?.trackKey === 'track1' && t1.some((c) => c.id === state.selectedClip.clipId)
+                  ? state.selectedClip.clipId
+                  : curIds[0] || clip.id;
+              const anchorIdx = t1.findIndex((c) => c.id === anchorId);
+              const clickIdx = t1.findIndex((c) => c.id === clip.id);
+              if (anchorIdx !== -1 && clickIdx !== -1) {
+                let lo = Math.min(anchorIdx, clickIdx);
+                let hi = Math.max(anchorIdx, clickIdx);
+                if (t1[lo]?.lockGroupId) {
+                  const loGid = t1[lo].lockGroupId;
+                  while (lo > 0 && t1[lo - 1]?.lockGroupId === loGid) lo -= 1;
+                }
+                if (t1[hi]?.lockGroupId) {
+                  const hiGid = t1[hi].lockGroupId;
+                  while (hi < t1.length - 1 && t1[hi + 1]?.lockGroupId === hiGid) hi += 1;
+                }
+                state.selectedFilterId = null;
+                Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
+                state.selectedClip = { trackKey: 'track1', clipId: anchorId };
+                state.selectedTrack1ClipIds = t1.slice(lo, hi + 1).map((c) => c.id);
+                syncTrack1SelectionClasses();
+                renderInspector();
+              }
+              return;
+            }
+            if (e.button === 0 && (e.metaKey || e.ctrlKey)) {
+              const t1 = state.project.tracks.track1 || [];
+              const toggledClips = getActiveTrack1TargetClips(clip);
+              const toggleSet = new Set(toggledClips.map((c) => c.id));
+              const nextSet = new Set(curIds);
+              const allPresent = toggledClips.every((c) => nextSet.has(c.id));
+              if (allPresent && nextSet.size > toggledClips.length) {
+                for (const id of toggleSet) nextSet.delete(id);
+              } else {
+                for (const id of toggleSet) nextSet.add(id);
+              }
+              const ordered = t1.filter((c) => nextSet.has(c.id)).map((c) => c.id);
+              state.selectedFilterId = null;
+              Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
+              state.selectedTrack1ClipIds = ordered;
+              const fallbackAnchor =
+                state.selectedClip?.trackKey === 'track1' && nextSet.has(state.selectedClip.clipId)
+                  ? state.selectedClip.clipId
+                  : ordered[0] || clip.id;
+              state.selectedClip = { trackKey: 'track1', clipId: fallbackAnchor };
+              syncTrack1SelectionClasses();
+              renderInspector();
+              return;
+            }
+            if (e.button === 0) {
+              selectTrack1ClipOrGroup(clip);
+              syncTrack1SelectionClasses();
+              renderInspector();
+              startClipDrag(e, 'track1', clip, clipEl);
+            }
+            return;
+          }
+
           state.selectedFilterId = null;
           Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
           state.selectedClip = { trackKey: lane.key, clipId: clip.id };
+          state.selectedTrack1ClipIds = [];
+          syncTrack1SelectionClasses();
           renderInspector();
-          Array.from(document.querySelectorAll('.tl-clip.selected')).forEach((n) => n.classList.remove('selected'));
-          clipEl.classList.add('selected');
           if (e.button === 0 && lane.key !== 'track0') {
             startClipDrag(e, lane.key, clip, clipEl);
           }
@@ -5070,32 +5729,50 @@
             e.stopPropagation();
             state.selectedFilterId = null;
             Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
-            state.selectedClip = { trackKey: 'track1', clipId: clip.id };
+            const curIds = getSelectedTrack1ClipIds();
+            if (!curIds.includes(clip.id) || curIds.length <= 1) {
+              selectTrack1ClipOrGroup(clip);
+            }
+            syncTrack1SelectionClasses();
             renderInspector();
-            Array.from(document.querySelectorAll('.tl-clip.selected')).forEach((n) => n.classList.remove('selected'));
-            clipEl.classList.add('selected');
             openVideoClipContextMenu(e, clip);
           });
         }
 
-        // Trim Left / Right Edge (1-frame precision; disabled on auto A0)
-        if (leftTrim && rightTrim) {
+        // Trim Left / Right Edge (1-frame precision; disabled on auto A0 and interior locked edges)
+        if (leftTrim) {
           leftTrim.addEventListener('mousedown', (e) => {
             if (e.button !== 0) return;
             e.stopPropagation();
-            state.selectedFilterId = null;
-            Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
-            state.selectedClip = { trackKey: lane.key, clipId: clip.id };
+            if (lane.key === 'track1') {
+              selectTrack1ClipOrGroup(clip);
+              state.selectedClip = { trackKey: 'track1', clipId: clip.id };
+            } else {
+              state.selectedFilterId = null;
+              Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
+              state.selectedClip = { trackKey: lane.key, clipId: clip.id };
+              state.selectedTrack1ClipIds = [];
+            }
+            syncTrack1SelectionClasses();
             renderInspector();
             startClipTrim(e, lane.key, clip, 'left');
           });
+        }
 
+        if (rightTrim) {
           rightTrim.addEventListener('mousedown', (e) => {
             if (e.button !== 0) return;
             e.stopPropagation();
-            state.selectedFilterId = null;
-            Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
-            state.selectedClip = { trackKey: lane.key, clipId: clip.id };
+            if (lane.key === 'track1') {
+              selectTrack1ClipOrGroup(clip);
+              state.selectedClip = { trackKey: 'track1', clipId: clip.id };
+            } else {
+              state.selectedFilterId = null;
+              Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
+              state.selectedClip = { trackKey: lane.key, clipId: clip.id };
+              state.selectedTrack1ClipIds = [];
+            }
+            syncTrack1SelectionClasses();
             renderInspector();
             startClipTrim(e, lane.key, clip, 'right');
           });
@@ -5156,11 +5833,27 @@
             btn.classList.add('open');
           }
 
+          const isInternalLocked = Boolean(
+            clipA.lockGroupId && clipA.lockGroupId === clipB.lockGroupId
+          );
+          if (isInternalLocked) {
+            if (jSpec) {
+              btn.classList.add('locked-internal');
+              titleText = `${titleText} (Locked — unlock group to edit)`;
+            } else {
+              btn.classList.add('locked-internal-empty');
+            }
+          }
+
           btn.title = titleText;
           btn.innerHTML = `<span class="material-symbols-rounded">${iconName}</span>`;
           btn.addEventListener('mousedown', (e) => e.stopPropagation());
           btn.addEventListener('click', (e) => {
             e.stopPropagation();
+            if (isInternalLocked) {
+              showToast('Unlock the group first to edit internal transitions.', 'warn');
+              return;
+            }
             openTransitionPopover(clipA, clipB, btn);
           });
           lane.el.appendChild(btn);
@@ -5466,19 +6159,40 @@
         const rect = el.track1Lane.getBoundingClientRect();
         const relX = moveEvent.clientX - rect.left;
         const t1 = state.project.tracks.track1;
-        const currIdx = t1.findIndex((c) => c.id === clip.id);
-        let newIdx = t1.length - 1;
-        for (let i = 0; i < t1.length; i += 1) {
-          const other = t1[i];
-          const midX = ((other.timelineStartFrame || 0) + getClipDurationFrames(other, 'track1') / 2) * state.pxPerFrame;
-          if (relX < midX) {
-            newIdx = i;
+        const dragBlock = getActiveTrack1TargetClips(clip);
+        const dragIds = new Set(dragBlock.map((c) => c.id));
+        const currFirstIdx = t1.findIndex((c) => dragIds.has(c.id));
+        if (currFirstIdx === -1) return;
+
+        // Partition remaining clips into atomic units (individual clip or whole locked group)
+        const remaining = t1.filter((c) => !dragIds.has(c.id));
+        const units = [];
+        let u = 0;
+        while (u < remaining.length) {
+          const c = remaining[u];
+          const gid = c.lockGroupId || null;
+          let end = u + 1;
+          if (gid) {
+            while (end < remaining.length && remaining[end]?.lockGroupId === gid) end += 1;
+          }
+          const first = remaining[u];
+          const last = remaining[end - 1];
+          const uStart = first.timelineStartFrame || 0;
+          const uEnd = (last.timelineStartFrame || 0) + getClipDurationFrames(last, 'track1');
+          units.push({ insertIdx: u, midX: ((uStart + uEnd) / 2) * state.pxPerFrame });
+          u = end;
+        }
+
+        let targetInsertIdx = remaining.length;
+        for (const unit of units) {
+          if (relX < unit.midX) {
+            targetInsertIdx = unit.insertIdx;
             break;
           }
         }
-        if (currIdx !== -1 && newIdx !== currIdx) {
-          const [moved] = t1.splice(currIdx, 1);
-          t1.splice(newIdx, 0, moved);
+        if (targetInsertIdx !== currFirstIdx) {
+          const movedBlock = t1.splice(currFirstIdx, dragBlock.length);
+          t1.splice(targetInsertIdx, 0, ...movedBlock);
           repackTrack1();
           syncDraggedVideoLinkedAudio();
           renderAllTimelineClips();
@@ -5530,6 +6244,13 @@
 
   function startClipTrim(downEvent, trackKey, clip, side) {
     if (trackKey === 'track0') return;
+    if (trackKey === 'track1') {
+      const grp = getTrack1ClipLockGroup(clip);
+      if (grp.length >= 2) {
+        if (side === 'left' && grp[0].id !== clip.id) return;
+        if (side === 'right' && grp[grp.length - 1].id !== clip.id) return;
+      }
+    }
     const src = getSourceById(clip.sourceId);
     const maxSourceFrames = Math.max(2, src?.totalFrames || clip.outFrame);
     const speed = Number(clip.speed) > 0 ? Number(clip.speed) : 1;
@@ -5756,6 +6477,7 @@
     state.project.filters.push(flt);
     state.project.filters.sort((a, b) => a.startFrame - b.startFrame || a.durationFrames - b.durationFrames);
     state.selectedClip = null;
+    state.selectedTrack1ClipIds = [];
     state.selectedFilterId = flt.id;
     renderTimelineAndInspector();
     syncPreviewAtCurrentFrame();
@@ -5934,8 +6656,9 @@
         if (e.target === leftHandle || e.target === rightHandle) return;
         e.stopPropagation();
         state.selectedClip = null;
+        state.selectedTrack1ClipIds = [];
         state.selectedFilterId = flt.id;
-        Array.from(document.querySelectorAll('.tl-clip.selected')).forEach((n) => n.classList.remove('selected'));
+        syncTrack1SelectionClasses();
         Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
         fltEl.classList.add('selected');
         renderInspector();
@@ -5946,8 +6669,9 @@
         e.preventDefault();
         e.stopPropagation();
         state.selectedClip = null;
+        state.selectedTrack1ClipIds = [];
         state.selectedFilterId = flt.id;
-        Array.from(document.querySelectorAll('.tl-clip.selected')).forEach((n) => n.classList.remove('selected'));
+        syncTrack1SelectionClasses();
         Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
         fltEl.classList.add('selected');
         renderInspector();
@@ -5958,7 +6682,9 @@
         if (e.button !== 0) return;
         e.stopPropagation();
         state.selectedClip = null;
+        state.selectedTrack1ClipIds = [];
         state.selectedFilterId = flt.id;
+        syncTrack1SelectionClasses();
         renderFilterLaneClips();
         renderInspector();
         startFilterTrim(e, flt, 'left');
@@ -5967,7 +6693,9 @@
         if (e.button !== 0) return;
         e.stopPropagation();
         state.selectedClip = null;
+        state.selectedTrack1ClipIds = [];
         state.selectedFilterId = flt.id;
+        syncTrack1SelectionClasses();
         renderFilterLaneClips();
         renderInspector();
         startFilterTrim(e, flt, 'right');
@@ -6023,62 +6751,99 @@
     }
 
     const { trackKey, clip, source } = sel;
+    const lockGroupClips = trackKey === 'track1' ? getTrack1ClipLockGroup(clip) : [];
+    const isLockGroup = lockGroupClips.length >= 2;
+    const t1SelIds = trackKey === 'track1' ? getSelectedTrack1ClipIds() : [];
+    const selInfo = trackKey === 'track1' && !isLockGroup && t1SelIds.length >= 2 ? getContiguousSelectionInfo(t1SelIds) : null;
+    const isMultiUnlocked = Boolean(selInfo && selInfo.clips.length >= 2);
+
     el.clipInspector?.classList.remove('hidden');
     el.inspectorEmpty.classList.add('hidden');
     el.inspectorIdent?.classList.remove('hidden');
-    el.inspectorControls.classList.remove('hidden');
-    el.inspectorActions?.classList.remove('hidden');
+    el.inspectorControls.classList.toggle('hidden', isMultiUnlocked);
+    el.inspectorActions?.classList.toggle('hidden', isMultiUnlocked);
 
     el.inspectorTrackBadge.className = `track-pill ${
-      trackKey === 'track0'
-        ? 'a0'
-        : trackKey === 'track2'
-          ? 'a1'
-          : trackKey === 'track3'
-            ? 'a2'
-            : trackKey === 'track4'
-              ? 'a3'
-              : ''
+      isLockGroup
+        ? 'lock'
+        : trackKey === 'track0'
+          ? 'a0'
+          : trackKey === 'track2'
+            ? 'a1'
+            : trackKey === 'track3'
+              ? 'a2'
+              : trackKey === 'track4'
+                ? 'a3'
+                : ''
     }`;
-    el.inspectorTrackBadge.textContent = getTrackShortBadge(trackKey);
-    el.inspectorClipName.textContent = source ? source.name : 'Clip';
+    el.inspectorTrackBadge.textContent = isLockGroup ? 'V1 🔒' : getTrackShortBadge(trackKey);
+    el.inspectorClipName.textContent = isLockGroup
+      ? `Locked Group (${lockGroupClips.length} clips)`
+      : isMultiUnlocked
+        ? `${selInfo.clips.length} Clips Selected`
+        : source
+          ? source.name
+          : 'Clip';
 
-    const durFrames = getClipDurationFrames(clip, trackKey);
-    el.inspectorClipRange.textContent = `${clip.inFrame}f → ${clip.outFrame}f (${formatDurationShort(durFrames / FPS)})`;
+    if (isLockGroup) {
+      const gStart = lockGroupClips[0].timelineStartFrame || 0;
+      const gLast = lockGroupClips[lockGroupClips.length - 1];
+      const gEnd = (gLast.timelineStartFrame || 0) + getClipDurationFrames(gLast, 'track1');
+      const gDur = Math.max(1, gEnd - gStart);
+      el.inspectorClipRange.textContent = `${gStart}f → ${gEnd}f (${formatDurationShort(gDur / FPS)})`;
+    } else if (isMultiUnlocked) {
+      el.inspectorClipRange.textContent = selInfo.isContiguous
+        ? 'Right-click → Lock Selected Clips'
+        : 'Select adjacent clips to Lock';
+    } else {
+      const durFrames = getClipDurationFrames(clip, trackKey);
+      el.inspectorClipRange.textContent = `${clip.inFrame}f → ${clip.outFrame}f (${formatDurationShort(durFrames / FPS)})`;
+    }
 
-    if (trackKey === 'track1') {
+    if (trackKey === 'track1' && !isMultiUnlocked) {
+      const targetClips = isLockGroup ? lockGroupClips : [clip];
       el.videoInspectorGroup.classList.remove('hidden');
       const sp = Number(clip.speed) || 1;
-      const span = Math.max(1, (clip.outFrame || 0) - (clip.inFrame || 0));
-      const { minAllowedFrames } = getClipTransitionInfo(clip.id);
-      const maxValidSpeed = span / minAllowedFrames;
+      const allSameSpeed = targetClips.every((tc) => Math.abs((Number(tc.speed) || 1) - sp) < 0.001);
+      let maxValidSpeed = 4.0;
+      for (const tc of targetClips) {
+        const tcSpan = Math.max(1, (tc.outFrame || 0) - (tc.inFrame || 0));
+        const { minAllowedFrames: tcMin } = getClipTransitionInfo(tc.id);
+        maxValidSpeed = Math.min(maxValidSpeed, tcSpan / tcMin);
+      }
 
       Array.from(el.speedPresetSelect.options).forEach((o) => {
         if (o.value === 'custom') {
           o.disabled = false;
         } else {
           const optSpeed = Number(o.value);
-          o.disabled = Math.max(1, Math.floor(span / optSpeed)) < minAllowedFrames;
+          o.disabled = targetClips.some((tc) => {
+            const tcSpan = Math.max(1, (tc.outFrame || 0) - (tc.inFrame || 0));
+            const { minAllowedFrames: tcMin } = getClipTransitionInfo(tc.id);
+            return Math.max(1, Math.floor(tcSpan / optSpeed)) < tcMin;
+          });
         }
       });
 
       const steppedMax = Math.max(0.25, Math.min(4.0, Math.floor((maxValidSpeed + 1e-6) * 20) / 20));
       el.speedFineInput.max = steppedMax.toFixed(2);
       el.speedFineInput.value = sp.toFixed(2);
-      const presetOpt = Array.from(el.speedPresetSelect.options).find((o) => Number(o.value) === sp);
+      const presetOpt = allSameSpeed
+        ? Array.from(el.speedPresetSelect.options).find((o) => Number(o.value) === sp)
+        : null;
       el.speedPresetSelect.value = presetOpt ? presetOpt.value : 'custom';
-      el.reverseToggleBtn.classList.toggle('active', Boolean(clip.reversed));
-      el.mirrorToggleBtn.classList.toggle('active', Boolean(clip.mirrored));
+      el.reverseToggleBtn.classList.toggle('active', targetClips.every((tc) => Boolean(tc.reversed)));
+      el.mirrorToggleBtn.classList.toggle('active', targetClips.every((tc) => Boolean(tc.mirrored)));
 
-      // Hide audio controls when silent or when audio is managed on linked A0
-      if (source && source.hasAudio && !hasLinkedA0Clip(clip.id)) {
+      // Hide audio controls when in a locked group, silent, or managed on linked A0
+      if (!isLockGroup && source && source.hasAudio && !hasLinkedA0Clip(clip.id)) {
         el.audioInspectorGroup.classList.remove('hidden');
       } else {
         el.audioInspectorGroup.classList.add('hidden');
       }
     } else {
       el.videoInspectorGroup.classList.add('hidden');
-      el.audioInspectorGroup.classList.remove('hidden');
+      el.audioInspectorGroup.classList.toggle('hidden', trackKey === 'track1');
     }
 
     const isAudioTrack = AUDIO_TRACK_KEYS.includes(trackKey);
@@ -6090,9 +6855,15 @@
       if (el.clipMuteLabel) el.clipMuteLabel.textContent = isClipMuted ? 'Muted' : 'Mute';
     }
     if (el.deleteClipBtn) {
-      el.deleteClipBtn.disabled = trackKey === 'track0';
+      el.deleteClipBtn.disabled = trackKey === 'track0' || isMultiUnlocked;
       el.deleteClipBtn.title =
-        trackKey === 'track0' ? 'Delete the linked Video clip to remove A0 audio' : 'Delete Selected Clip';
+        trackKey === 'track0'
+          ? 'Delete the linked Video clip to remove A0 audio'
+          : isLockGroup
+            ? 'Delete Locked Group (Delete / Backspace)'
+            : isMultiUnlocked
+              ? 'Right-click to Lock Selected Clips before bulk editing'
+              : 'Delete Selected Clip';
     }
 
     const volPct = Math.round((clip.volume !== undefined ? clip.volume : 1) * 100);
@@ -6169,12 +6940,28 @@
   function getColorGradeTargetClip() {
     const sel = getSelectedClipObj();
     if (sel && sel.trackKey === 'track1') {
-      return { clip: sel.clip, source: sel.source, mode: 'selected' };
+      const clips = getActiveTrack1TargetClips(sel.clip);
+      const groupClips = getTrack1ClipLockGroup(sel.clip);
+      return {
+        clip: sel.clip,
+        clips: clips.length > 0 ? clips : [sel.clip],
+        source: sel.source,
+        lockGroupId: groupClips.length >= 2 ? sel.clip.lockGroupId : null,
+        mode: 'selected',
+      };
     }
     const timelineSec = (state.playheadFrame + 0.01) / FPS;
     const { active } = getTrack1ClipAtTime(timelineSec);
     if (active && active.clip) {
-      return { clip: active.clip, source: getSourceById(active.clip.sourceId), mode: 'playhead' };
+      const clips = getActiveTrack1TargetClips(active.clip);
+      const groupClips = getTrack1ClipLockGroup(active.clip);
+      return {
+        clip: active.clip,
+        clips: clips.length > 0 ? clips : [active.clip],
+        source: getSourceById(active.clip.sourceId),
+        lockGroupId: groupClips.length >= 2 ? active.clip.lockGroupId : null,
+        mode: 'playhead',
+      };
     }
     return null;
   }
@@ -6212,8 +6999,8 @@
       return;
     }
 
-    const { clip, source } = target;
-    state.lastRenderedColorClipId = clip.id;
+    const { clip, clips = [clip], source, lockGroupId } = target;
+    state.lastRenderedColorClipId = lockGroupId || clip.id;
     const exp = clampColorGrade(clip.exposure);
     const sat = clampColorGrade(clip.saturation);
     const con = clampColorGrade(clip.contrast);
@@ -6223,7 +7010,11 @@
     const blue = clampColorGrade(clip.blue);
 
     if (el.cgClipTargetLabel) {
-      el.cgClipTargetLabel.textContent = source ? source.name : 'Track 1 Clip';
+      el.cgClipTargetLabel.textContent = lockGroupId
+        ? `Locked Group (${clips.length} clips)`
+        : source
+          ? source.name
+          : 'Track 1 Clip';
       el.cgClipTargetLabel.title = el.cgClipTargetLabel.textContent;
     }
 
@@ -6246,7 +7037,7 @@
     if (el.cgGreenVal) el.cgGreenVal.textContent = formatSignedGrade(green);
     if (el.cgBlueVal) el.cgBlueVal.textContent = formatSignedGrade(blue);
     if (el.cgResetAllBtn) {
-      el.cgResetAllBtn.disabled = isClipColorDefault(clip);
+      el.cgResetAllBtn.disabled = clips.every((c) => isClipColorDefault(c));
     }
   }
 
@@ -6351,24 +7142,80 @@
   }
 
   function openVideoClipContextMenu(e, clip) {
-    if (!el.videoClipContextMenu) return;
+    if (!el.videoClipContextMenu || !clip) return;
     closeA0MenuPopover();
     closeFxClipContextMenu();
     state.videoContextClipId = clip.id;
     const src = getSourceById(clip.sourceId);
+    const groupClips = getTrack1ClipLockGroup(clip);
+    const isLockedGroup = groupClips.length >= 2;
+    const selInfo = getContiguousSelectionInfo(getSelectedTrack1ClipIds());
+    const isMulti = selInfo.clips.length >= 2;
+
+    if (el.videoCtxHeader) {
+      if (isLockedGroup && (!isMulti || selInfo.singleLockGroupId === clip.lockGroupId)) {
+        el.videoCtxHeader.textContent = `Locked Group (${groupClips.length} clips)`;
+      } else if (isMulti) {
+        el.videoCtxHeader.textContent = `${selInfo.clips.length} Clips Selected`;
+      } else {
+        el.videoCtxHeader.textContent = src ? src.name : 'Video Clip';
+      }
+    }
+
+    if (el.ctxDuplicateVideoBtn) {
+      el.ctxDuplicateVideoBtn.disabled = false;
+      if (el.ctxDuplicateVideoLabel) {
+        if (isLockedGroup && (!isMulti || selInfo.singleLockGroupId === clip.lockGroupId)) {
+          el.ctxDuplicateVideoLabel.textContent = `Duplicate Locked Group (${groupClips.length} clips)`;
+        } else if (isMulti && selInfo.isContiguous && selInfo.clips.some((c) => c.id === clip.id)) {
+          el.ctxDuplicateVideoLabel.textContent = `Duplicate Selected (${selInfo.clips.length} clips)`;
+        } else {
+          el.ctxDuplicateVideoLabel.textContent = 'Duplicate Video';
+        }
+      }
+    }
+
+    if (el.ctxLockGroupBtn) {
+      const showLock = isMulti && !selInfo.singleLockGroupId;
+      el.ctxLockGroupBtn.classList.toggle('hidden', !showLock);
+      el.ctxLockGroupBtn.disabled = !selInfo.isContiguous;
+      if (el.ctxLockGroupLabel) {
+        el.ctxLockGroupLabel.textContent = selInfo.isContiguous
+          ? `Lock Selected (${selInfo.clips.length} clips)`
+          : 'Lock Group (Select Adjacent Clips)';
+      }
+    }
+
+    if (el.ctxUnlockGroupBtn) {
+      el.ctxUnlockGroupBtn.classList.toggle('hidden', !isLockedGroup);
+      if (el.ctxUnlockGroupLabel && isLockedGroup) {
+        el.ctxUnlockGroupLabel.textContent = `Unlock Group (${groupClips.length} clips)`;
+      }
+    }
+
     const linkedA0 = getLinkedA0Clip(clip.id);
+    const groupA0s = isLockedGroup
+      ? groupClips.map((c) => getLinkedA0Clip(c.id)).filter(Boolean)
+      : linkedA0
+        ? [linkedA0]
+        : [];
     if (el.ctxAddLinkA0Btn) {
       el.ctxAddLinkA0Btn.disabled = !src || src.missing || !src.hasAudio;
       const lbl = el.ctxAddLinkA0Btn.querySelector('span:not(.material-symbols-rounded)');
       if (lbl) lbl.textContent = linkedA0 ? 'Re-link A0 Audio' : 'Add & Link A0 Audio';
     }
-    if (el.ctxToggleA0MuteBtn) el.ctxToggleA0MuteBtn.classList.toggle('hidden', !linkedA0);
+    if (el.ctxToggleA0MuteBtn) el.ctxToggleA0MuteBtn.classList.toggle('hidden', groupA0s.length === 0);
     if (el.ctxToggleA0MuteLabel) {
-      el.ctxToggleA0MuteLabel.textContent = linkedA0?.muted ? 'Unmute Linked A0 Audio' : 'Mute Linked A0 Audio';
+      const allMuted = groupA0s.length > 0 && groupA0s.every((a) => Boolean(a.muted));
+      if (isLockedGroup) {
+        el.ctxToggleA0MuteLabel.textContent = allMuted ? 'Unmute Group A0 Audio' : 'Mute Group A0 Audio';
+      } else {
+        el.ctxToggleA0MuteLabel.textContent = allMuted ? 'Unmute Linked A0 Audio' : 'Mute Linked A0 Audio';
+      }
     }
     el.videoClipContextMenu.classList.remove('hidden');
-    const menuW = el.videoClipContextMenu.offsetWidth;
-    const menuH = el.videoClipContextMenu.offsetHeight;
+    const menuW = el.videoClipContextMenu.offsetWidth || 230;
+    const menuH = el.videoClipContextMenu.offsetHeight || 140;
     el.videoClipContextMenu.style.left = `${Math.max(8, Math.min(window.innerWidth - menuW - 8, e.clientX))}px`;
     el.videoClipContextMenu.style.top = `${Math.max(8, Math.min(window.innerHeight - menuH - 8, e.clientY))}px`;
   }
@@ -8007,7 +8854,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.5.7').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.5.8').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -10684,13 +11531,15 @@
     if (el.deleteVideoOnlyBtn) {
       el.deleteVideoOnlyBtn.onclick = () => {
         if (!state.pendingVideoDelete) return;
-        executeTrack1ClipDeletion(state.pendingVideoDelete.clipId, { removeAttachedAudio: false });
+        const targetIds = state.pendingVideoDelete.clipIds || state.pendingVideoDelete.clipId;
+        executeTrack1ClipDeletion(targetIds, { removeAttachedAudio: false });
       };
     }
     if (el.deleteVideoWithAudioBtn) {
       el.deleteVideoWithAudioBtn.onclick = () => {
         if (!state.pendingVideoDelete) return;
-        executeTrack1ClipDeletion(state.pendingVideoDelete.clipId, { removeAttachedAudio: true });
+        const targetIds = state.pendingVideoDelete.clipIds || state.pendingVideoDelete.clipId;
+        executeTrack1ClipDeletion(targetIds, { removeAttachedAudio: true });
       };
     }
 
@@ -10753,30 +11602,39 @@
     const applySpeedChange = (newSpeed) => {
       const sel = getSelectedClipObj();
       if (!sel || sel.trackKey !== 'track1') return;
+      const targetClips = getActiveTrack1TargetClips(sel.clip);
       const clamped = Math.max(0.25, Math.min(4.0, Number(newSpeed) || 1));
-      const span = Math.max(1, (sel.clip.outFrame || 0) - (sel.clip.inFrame || 0));
-      const candidateDur = Math.max(1, Math.floor(span / clamped));
-      const { minAllowedFrames } = getClipTransitionInfo(sel.clip.id);
-      if (candidateDur < minAllowedFrames) {
-        showToast(
-          `Speed ${clamped.toFixed(2)}x blocked: attached transition requires at least ${minAllowedFrames} frames.`,
-          'warn'
-        );
-        renderInspector();
-        return;
+
+      for (const tc of targetClips) {
+        const span = Math.max(1, (tc.outFrame || 0) - (tc.inFrame || 0));
+        const candidateDur = Math.max(1, Math.floor(span / clamped));
+        const { minAllowedFrames } = getClipTransitionInfo(tc.id);
+        if (candidateDur < minAllowedFrames) {
+          showToast(
+            `Speed ${clamped.toFixed(2)}x blocked: attached transition requires at least ${minAllowedFrames} frames.`,
+            'warn'
+          );
+          renderInspector();
+          return;
+        }
       }
 
       closeTransitionPopover();
       pushUndoState();
-      const segStart = sel.clip.timelineStartFrame || 0;
-      const oldDur = getClipDurationFrames(sel.clip, 'track1');
-      sel.clip.speed = Number(clamped.toFixed(3));
+      const totalBefore = getTotalTrack1Frames();
+      const lastTarget = targetClips[targetClips.length - 1];
+      const segEndBefore =
+        (lastTarget.timelineStartFrame || 0) + getClipDurationFrames(lastTarget, 'track1');
+
+      for (const tc of targetClips) {
+        tc.speed = Number(clamped.toFixed(3));
+      }
       repackTrack1();
-      const newDur = getClipDurationFrames(sel.clip, 'track1');
-      if (newDur < oldDur) {
-        applyAudioCutRipple(segStart + newDur, segStart + oldDur);
-      } else if (newDur > oldDur) {
-        shiftAudioFromSegmentStart(segStart + oldDur, newDur - oldDur);
+      const netDelta = getTotalTrack1Frames() - totalBefore;
+      if (netDelta < 0) {
+        applyAudioCutRipple(segEndBefore + netDelta, segEndBefore);
+      } else if (netDelta > 0) {
+        shiftAudioFromSegmentStart(segEndBefore, netDelta);
       }
       syncAudioPool();
       renderTimelineAndInspector();
@@ -10791,12 +11649,95 @@
     };
     el.speedFineInput.onchange = () => applySpeedChange(Number(el.speedFineInput.value));
 
+    const flipDirectionalTransitionType = (type) => {
+      if (type === 'slide_left') return 'slide_right';
+      if (type === 'slide_right') return 'slide_left';
+      if (type === 'slide_up') return 'slide_down';
+      if (type === 'slide_down') return 'slide_up';
+      return type;
+    };
+
     el.reverseToggleBtn.onclick = () => {
       const sel = getSelectedClipObj();
       if (!sel || sel.trackKey !== 'track1') return;
+      const targetClips = getActiveTrack1TargetClips(sel.clip);
+      closeTransitionPopover();
       pushUndoState();
-      sel.clip.reversed = !sel.clip.reversed;
-      syncLinkedA0ClipsToTrack1();
+
+      if (targetClips.length <= 1) {
+        sel.clip.reversed = !sel.clip.reversed;
+        syncLinkedA0ClipsToTrack1();
+      } else {
+        const t1 = state.project.tracks.track1;
+        const startIdx = t1.findIndex((c) => c.id === targetClips[0].id);
+        if (startIdx !== -1) {
+          const totalBefore = getTotalTrack1Frames();
+          const k = targetClips.length;
+          const oldFirstId = targetClips[0].id;
+          const oldLastId = targetClips[k - 1].id;
+          const segEndBefore =
+            (targetClips[k - 1].timelineStartFrame || 0) +
+            getClipDurationFrames(targetClips[k - 1], 'track1');
+          const groupIdSet = new Set(targetClips.map((c) => c.id));
+
+          const reversedSlice = targetClips.slice().reverse();
+          for (const c of reversedSlice) {
+            c.reversed = !Boolean(c.reversed);
+          }
+          t1.splice(startIdx, k, ...reversedSlice);
+
+          const newFirstId = reversedSlice[0].id;
+          const newLastId = reversedSlice[k - 1].id;
+          for (const t of state.project.transitions || []) {
+            const fromIn = groupIdSet.has(t.fromClipId);
+            const toIn = groupIdSet.has(t.toClipId);
+            if (fromIn && toIn) {
+              const prevFrom = t.fromClipId;
+              t.fromClipId = t.toClipId;
+              t.toClipId = prevFrom;
+              t.type = flipDirectionalTransitionType(t.type);
+            } else if (!fromIn && t.toClipId === oldFirstId) {
+              t.toClipId = newFirstId;
+            } else if (fromIn && t.fromClipId === oldLastId && !toIn) {
+              t.fromClipId = newLastId;
+            }
+          }
+
+          // Validate & clamp transitions against the reversed adjacent order
+          const validPairs = new Set();
+          for (let i = 0; i < t1.length - 1; i += 1) {
+            validPairs.add(`${t1[i].id}::${t1[i + 1].id}`);
+          }
+          state.project.transitions = (state.project.transitions || []).filter((t) => {
+            if (!validPairs.has(`${t.fromClipId}::${t.toClipId}`)) return false;
+            if (!groupIdSet.has(t.fromClipId) && !groupIdSet.has(t.toClipId)) return true;
+            const a = t1.find((c) => c.id === t.fromClipId);
+            const b = t1.find((c) => c.id === t.toClipId);
+            if (!a || !b) return false;
+            const durA = getClipDurationFrames(a, 'track1');
+            const durB = getClipDurationFrames(b, 'track1');
+            const maxR = getMaxRampFrames(a, b, t.type);
+            if (!canUseTransitionType(t.type, durA, durB, maxR)) return false;
+            if (t.type === 'transform') t.rampFrames = 1;
+            else {
+              const minR = getMinTransitionRampFrames(t.type);
+              t.rampFrames = Math.max(minR, Math.min(maxR, Math.round(Number(t.rampFrames) || minR)));
+            }
+            return true;
+          });
+
+          repackTrack1();
+          const netDelta = getTotalTrack1Frames() - totalBefore;
+          if (netDelta < 0) {
+            applyAudioCutRipple(segEndBefore + netDelta, segEndBefore);
+          } else if (netDelta > 0) {
+            shiftAudioFromSegmentStart(segEndBefore, netDelta);
+          }
+          state.selectedClip = { trackKey: 'track1', clipId: reversedSlice[0].id };
+          state.selectedTrack1ClipIds = reversedSlice.map((c) => c.id);
+        }
+      }
+
       syncAudioPool();
       renderTimelineAndInspector();
       syncPreviewAtCurrentFrame();
@@ -10806,8 +11747,12 @@
     el.mirrorToggleBtn.onclick = () => {
       const sel = getSelectedClipObj();
       if (!sel || sel.trackKey !== 'track1') return;
+      const targetClips = getActiveTrack1TargetClips(sel.clip);
+      const nextMirrored = !targetClips.every((tc) => Boolean(tc.mirrored));
       pushUndoState();
-      sel.clip.mirrored = !sel.clip.mirrored;
+      for (const tc of targetClips) {
+        tc.mirrored = nextMirrored;
+      }
       syncLinkedA0ClipsToTrack1();
       syncAudioPool();
       renderTimelineAndInspector();
@@ -10989,6 +11934,39 @@
         await recreateAndRelinkAllA0Audio();
       };
     }
+    if (el.ctxDuplicateVideoBtn) {
+      el.ctxDuplicateVideoBtn.onclick = () => {
+        const clipId = state.videoContextClipId;
+        closeVideoClipContextMenu();
+        const clip = (state.project?.tracks?.track1 || []).find((c) => c.id === clipId);
+        if (!clip) return;
+        const groupClips = getTrack1ClipLockGroup(clip);
+        const selInfo = getContiguousSelectionInfo(getSelectedTrack1ClipIds());
+        if (groupClips.length >= 2 && (selInfo.clips.length <= groupClips.length || selInfo.singleLockGroupId === clip.lockGroupId)) {
+          duplicateTrack1Clips(groupClips, { asNewLockGroup: true });
+        } else if (selInfo.isContiguous && selInfo.clips.length >= 2 && selInfo.clips.some((c) => c.id === clipId)) {
+          duplicateTrack1Clips(selInfo.clips, { asNewLockGroup: false });
+        } else {
+          duplicateTrack1Clips([clip], { asNewLockGroup: false });
+        }
+      };
+    }
+    if (el.ctxLockGroupBtn) {
+      el.ctxLockGroupBtn.onclick = () => {
+        closeVideoClipContextMenu();
+        lockSelectedTrack1Clips();
+      };
+    }
+    if (el.ctxUnlockGroupBtn) {
+      el.ctxUnlockGroupBtn.onclick = () => {
+        const clipId = state.videoContextClipId;
+        closeVideoClipContextMenu();
+        const clip = (state.project?.tracks?.track1 || []).find((c) => c.id === clipId);
+        if (clip && clip.lockGroupId) {
+          unlockTrack1Group(clip.lockGroupId, clip.id);
+        }
+      };
+    }
     if (el.ctxAddLinkA0Btn) {
       el.ctxAddLinkA0Btn.onclick = async () => {
         const clipId = state.videoContextClipId;
@@ -11002,11 +11980,17 @@
       el.ctxToggleA0MuteBtn.onclick = () => {
         const clipId = state.videoContextClipId;
         closeVideoClipContextMenu();
-        const linked = clipId ? getLinkedA0Clip(clipId) : null;
-        if (!linked) return;
+        const clip = (state.project?.tracks?.track1 || []).find((c) => c.id === clipId);
+        if (!clip) return;
+        const targetClips = getActiveTrack1TargetClips(clip);
+        const linkedList = targetClips.map((c) => getLinkedA0Clip(c.id)).filter(Boolean);
+        if (linkedList.length === 0) return;
+        const nextMuted = !linkedList.every((a) => Boolean(a.muted));
         pushUndoState();
-        linked.muted = !linked.muted;
-        if (linked.muted) silenceClipAudio(linked.id);
+        for (const linked of linkedList) {
+          linked.muted = nextMuted;
+          if (linked.muted) silenceClipAudio(linked.id);
+        }
         renderTimelineAndInspector();
         scheduleAutoSave();
       };
@@ -11116,11 +12100,12 @@
       const beginBaseline = () => {
         const target = getColorGradeTargetClip();
         if (!target || !target.clip || state.cgPreDragSnapshot) return;
+        const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
         state.cgPreDragSnapshot = {
           field,
           clipId: target.clip.id,
           snapshot: captureSnapshot(),
-          startVal: clamp(target.clip[field]),
+          startVals: new Map(targetClips.map((c) => [c.id, clamp(c[field])])),
         };
       };
       const commitChange = () => {
@@ -11129,8 +12114,9 @@
         const baseline = state.cgPreDragSnapshot;
         state.cgPreDragSnapshot = null;
         if (target && target.clip && target.clip.id === baseline.clipId) {
-          const finalVal = clamp(target.clip[field]);
-          if (finalVal !== baseline.startVal) {
+          const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
+          const changed = targetClips.some((c) => clamp(c[field]) !== baseline.startVals.get(c.id));
+          if (changed) {
             const hist = getProjectHistory();
             hist.undo.push(baseline.snapshot);
             if (hist.undo.length > 80) hist.undo.shift();
@@ -11150,12 +12136,15 @@
         const target = getColorGradeTargetClip();
         if (!target || !target.clip) return;
         if (!state.cgPreDragSnapshot) beginBaseline();
+        const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
         const nextVal = clamp(slider.value);
-        target.clip[field] = nextVal;
         if (badge) badge.textContent = fmt(nextVal);
-        applyLiveColorFilterToActiveSlots(target.clip);
+        for (const c of targetClips) {
+          c[field] = nextVal;
+          applyLiveColorFilterToActiveSlots(c);
+        }
         if (el.cgResetAllBtn) {
-          el.cgResetAllBtn.disabled = isClipColorDefault(target.clip);
+          el.cgResetAllBtn.disabled = targetClips.every((c) => isClipColorDefault(c));
         }
       });
       slider.addEventListener('change', commitChange);
@@ -11164,12 +12153,17 @@
       slider.addEventListener('dblclick', () => {
         const target = getColorGradeTargetClip();
         if (!target || !target.clip) return;
+        const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
         state.cgPreDragSnapshot = null;
-        if (clamp(target.clip[field]) === 0) return;
+        if (targetClips.every((c) => clamp(c[field]) === 0)) return;
         pushUndoState();
-        target.clip[field] = 0;
+        for (const c of targetClips) {
+          c[field] = 0;
+        }
         renderColorGradingPanel();
-        applyLiveColorFilterToActiveSlots(target.clip);
+        for (const c of targetClips) {
+          applyLiveColorFilterToActiveSlots(c);
+        }
         syncPreviewAtCurrentFrame();
         scheduleAutoSave();
       });
@@ -11178,21 +12172,25 @@
       el.cgResetAllBtn.onclick = () => {
         const target = getColorGradeTargetClip();
         if (!target || !target.clip) return;
-        const { clip } = target;
-        if (isClipColorDefault(clip)) {
+        const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
+        if (targetClips.every((c) => isClipColorDefault(c))) {
           return;
         }
         state.cgPreDragSnapshot = null;
         pushUndoState();
-        clip.exposure = 0;
-        clip.saturation = 0;
-        clip.contrast = 0;
-        clip.hue = 0;
-        clip.red = 0;
-        clip.green = 0;
-        clip.blue = 0;
+        for (const c of targetClips) {
+          c.exposure = 0;
+          c.saturation = 0;
+          c.contrast = 0;
+          c.hue = 0;
+          c.red = 0;
+          c.green = 0;
+          c.blue = 0;
+        }
         renderColorGradingPanel();
-        applyLiveColorFilterToActiveSlots(clip);
+        for (const c of targetClips) {
+          applyLiveColorFilterToActiveSlots(c);
+        }
         syncPreviewAtCurrentFrame();
         scheduleAutoSave();
       };

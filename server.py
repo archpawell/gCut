@@ -95,7 +95,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.5.7',
+        'version': '1.5.8',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -104,7 +104,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.5.7').lstrip('vV').strip() or '1.5.7'
+                ver = str(data.get('version') or '1.5.8').lstrip('vV').strip() or '1.5.8'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -1875,6 +1875,42 @@ def compute_audio_max_end_frame(tracks):
     return max_end
 
 
+def sanitize_track1_lock_groups(track1):
+    if not isinstance(track1, list) or not track1:
+        return
+    seen_groups = set()
+    i = 0
+    n = len(track1)
+    while i < n:
+        clip = track1[i]
+        if not isinstance(clip, dict):
+            i += 1
+            continue
+        raw_gid = clip.get('lockGroupId')
+        gid = raw_gid.strip() if isinstance(raw_gid, str) else ''
+        if not gid:
+            clip.pop('lockGroupId', None)
+            i += 1
+            continue
+        j = i + 1
+        while j < n:
+            nxt = track1[j]
+            nxt_raw = nxt.get('lockGroupId') if isinstance(nxt, dict) else None
+            nxt_gid = nxt_raw.strip() if isinstance(nxt_raw, str) else ''
+            if nxt_gid != gid:
+                break
+            j += 1
+        if (j - i) < 2 or gid in seen_groups:
+            for k in range(i, j):
+                if isinstance(track1[k], dict):
+                    track1[k].pop('lockGroupId', None)
+        else:
+            seen_groups.add(gid)
+            for k in range(i, j):
+                track1[k]['lockGroupId'] = gid
+        i = j
+
+
 def normalize_project_data(project):
     if not isinstance(project, dict):
         return project
@@ -1896,7 +1932,13 @@ def normalize_project_data(project):
                 'green': clamp_color_grade(clip.get('green')),
                 'blue': clamp_color_grade(clip.get('blue')),
             })
+            gid = clip.get('lockGroupId')
+            if isinstance(gid, str) and gid.strip():
+                clip['lockGroupId'] = gid.strip()
+            else:
+                clip.pop('lockGroupId', None)
             norm_t1.append(clip)
+    sanitize_track1_lock_groups(norm_t1)
     tracks['track1'] = norm_t1
 
     raw_t0 = tracks.get('track0')
@@ -6034,6 +6076,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     dst_proj['sources'].append(new_src)
 
                 clip_id_map = {}
+                lock_group_map = {}
                 added_clips_count = 0
 
                 for clip in (src_tracks.get('track1') or []):
@@ -6048,6 +6091,14 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     old_sid = new_clip.get('sourceId')
                     if old_sid in source_id_map:
                         new_clip['sourceId'] = source_id_map[old_sid]
+                    old_gid = new_clip.get('lockGroupId')
+                    if isinstance(old_gid, str) and old_gid.strip():
+                        clean_gid = old_gid.strip()
+                        if clean_gid not in lock_group_map:
+                            lock_group_map[clean_gid] = generate_id('grp', 5)
+                        new_clip['lockGroupId'] = lock_group_map[clean_gid]
+                    else:
+                        new_clip.pop('lockGroupId', None)
                     dst_tracks['track1'].append(new_clip)
                     added_clips_count += 1
 

@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261212c" />
+  <link rel="stylesheet" href="/styles.css?v=20261212d" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -29,7 +29,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.7</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.8</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -1228,7 +1228,21 @@
   </div>
 
   <!-- Video Clip Right-Click Context Menu -->
-  <div id="videoClipContextMenu" class="clip-context-menu hidden" role="menu" aria-label="Video Clip Audio Options">
+  <div id="videoClipContextMenu" class="clip-context-menu hidden" role="menu" aria-label="Video Clip Options">
+    <div id="videoCtxHeader" class="fx-menu-header">Video Clip</div>
+    <button id="ctxDuplicateVideoBtn" type="button" class="context-menu-btn" role="menuitem">
+      <span class="material-symbols-rounded">content_copy</span>
+      <span id="ctxDuplicateVideoLabel">Duplicate Video</span>
+    </button>
+    <button id="ctxLockGroupBtn" type="button" class="context-menu-btn hidden" role="menuitem">
+      <span class="material-symbols-rounded">lock</span>
+      <span id="ctxLockGroupLabel">Lock Selected Clips</span>
+    </button>
+    <button id="ctxUnlockGroupBtn" type="button" class="context-menu-btn hidden" role="menuitem">
+      <span class="material-symbols-rounded">lock_open</span>
+      <span id="ctxUnlockGroupLabel">Unlock Group</span>
+    </button>
+    <div class="context-menu-divider"></div>
     <button id="ctxAddLinkA0Btn" type="button" class="context-menu-btn" role="menuitem">
       <span class="material-symbols-rounded">audiotrack</span>
       <span>Add &amp; Link A0 Audio</span>
@@ -1756,6 +1770,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261212c"></script>
+  <script src="/app.js?v=20261212d"></script>
 </body>
 </html>

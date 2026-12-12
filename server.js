@@ -1419,24 +1419,68 @@ function normalizeVideoFilters(raw) {
   return out;
 }
 
+function sanitizeTrack1LockGroups(track1) {
+  if (!Array.isArray(track1) || track1.length === 0) return;
+  const seenGroups = new Set();
+  let i = 0;
+  while (i < track1.length) {
+    const clip = track1[i];
+    if (!clip || typeof clip !== 'object') {
+      i += 1;
+      continue;
+    }
+    const rawGid = typeof clip.lockGroupId === 'string' ? clip.lockGroupId.trim() : '';
+    if (!rawGid) {
+      if ('lockGroupId' in clip) delete clip.lockGroupId;
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    while (j < track1.length) {
+      const nextClip = track1[j];
+      const nextGid = nextClip && typeof nextClip.lockGroupId === 'string' ? nextClip.lockGroupId.trim() : '';
+      if (nextGid !== rawGid) break;
+      j += 1;
+    }
+    if (j - i < 2 || seenGroups.has(rawGid)) {
+      for (let k = i; k < j; k += 1) {
+        if (track1[k] && typeof track1[k] === 'object') delete track1[k].lockGroupId;
+      }
+    } else {
+      seenGroups.add(rawGid);
+      for (let k = i; k < j; k += 1) {
+        track1[k].lockGroupId = rawGid;
+      }
+    }
+    i = j;
+  }
+}
+
 function normalizeProjectData(project) {
   if (!project || typeof project !== 'object') return project;
   if (!project.tracks || typeof project.tracks !== 'object') {
     project.tracks = { track1: [], track0: [], track2: [], track3: [], track4: [] };
   }
   project.tracks.track1 = Array.isArray(project.tracks.track1)
-    ? project.tracks.track1.map((c) => ({
-        ...c,
-        mirrored: Boolean(c.mirrored),
-        exposure: clampColorGrade(c.exposure),
-        saturation: clampColorGrade(c.saturation),
-        contrast: clampColorGrade(c.contrast),
-        hue: clampHueGrade(c.hue),
-        red: clampColorGrade(c.red),
-        green: clampColorGrade(c.green),
-        blue: clampColorGrade(c.blue),
-      }))
+    ? project.tracks.track1.map((c) => {
+        const next = {
+          ...c,
+          mirrored: Boolean(c.mirrored),
+          exposure: clampColorGrade(c.exposure),
+          saturation: clampColorGrade(c.saturation),
+          contrast: clampColorGrade(c.contrast),
+          hue: clampHueGrade(c.hue),
+          red: clampColorGrade(c.red),
+          green: clampColorGrade(c.green),
+          blue: clampColorGrade(c.blue),
+        };
+        const gid = typeof c?.lockGroupId === 'string' ? c.lockGroupId.trim() : '';
+        if (gid) next.lockGroupId = gid;
+        else delete next.lockGroupId;
+        return next;
+      })
     : [];
+  sanitizeTrack1LockGroups(project.tracks.track1);
   project.tracks.track0 = Array.isArray(project.tracks.track0)
     ? project.tracks.track0.map((c) => {
         const sp = Number(c && c.speed);
@@ -1794,7 +1838,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.5.7',
+    version: '1.5.8',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -1802,7 +1846,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.5.7').replace(/^v/i, '').trim() || '1.5.7';
+        const version = String(data.version || '1.5.8').replace(/^v/i, '').trim() || '1.5.8';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -3199,6 +3243,7 @@ app.post('/api/projects/:id/merge-into', (req, res) => {
     }
 
     const clipIdMap = new Map();
+    const lockGroupMap = new Map();
     let addedClipsCount = 0;
 
     for (const clip of srcTracks.track1 || []) {
@@ -3208,6 +3253,15 @@ app.post('/api/projects/:id/merge-into', (req, res) => {
       const newClip = JSON.parse(JSON.stringify(clip));
       newClip.id = newCid;
       if (sourceIdMap.has(newClip.sourceId)) newClip.sourceId = sourceIdMap.get(newClip.sourceId);
+      const rawGid = typeof newClip.lockGroupId === 'string' ? newClip.lockGroupId.trim() : '';
+      if (rawGid) {
+        if (!lockGroupMap.has(rawGid)) {
+          lockGroupMap.set(rawGid, `grp_${crypto.randomBytes(5).toString('hex')}`);
+        }
+        newClip.lockGroupId = lockGroupMap.get(rawGid);
+      } else {
+        delete newClip.lockGroupId;
+      }
       dstTracks.track1.push(newClip);
       addedClipsCount += 1;
     }

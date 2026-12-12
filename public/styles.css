@@ -996,6 +996,11 @@ code {
   color: var(--accent-cyan);
 }
 
+.track-pill.lock {
+  background: var(--accent-amber-soft);
+  color: var(--accent-amber);
+}
+
 .inspector-title {
   font-size: 13px;
   max-width: 140px;
@@ -1583,6 +1588,45 @@ code {
   z-index: 4;
 }
 
+.tl-clip.v1.multi-selected {
+  outline: 2px solid var(--accent-cyan);
+  outline-offset: 1px;
+  z-index: 4;
+}
+
+.tl-clip.v1.locked-member {
+  border-color: var(--accent-amber);
+  box-shadow:
+    inset 0 2px 0 rgba(249, 171, 0, 0.78),
+    inset 0 -2px 0 rgba(249, 171, 0, 0.78);
+}
+
+.tl-clip.v1.locked-first {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  border-right-width: 1px;
+  border-right-style: dashed;
+}
+
+.tl-clip.v1.locked-mid {
+  border-radius: 0;
+  border-left-width: 0;
+  border-right-width: 1px;
+  border-right-style: dashed;
+}
+
+.tl-clip.v1.locked-last {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left-width: 0;
+}
+
+.tl-clip.v1.locked-member.selected {
+  outline: 2px solid var(--accent-amber);
+  outline-offset: 1px;
+  z-index: 5;
+}
+
 .tl-clip.drop-hover {
   outline: 2px dashed var(--accent-amber);
   outline-offset: 1px;
@@ -1705,6 +1749,19 @@ code {
   color: #FFFFFF;
 }
 
+.tl-badge.lock-badge {
+  background: var(--accent-amber);
+  color: #111317;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.tl-badge.lock-badge .material-symbols-rounded {
+  font-size: 11px;
+  line-height: 1;
+}
+
 /* Junction Transition Button on Track 1 Boundaries */
 .tl-junction-btn {
   position: absolute;
@@ -1762,6 +1819,16 @@ code {
   transform: translate(-50%, -50%) scale(1.18);
   outline: 2px solid var(--accent-blue);
   outline-offset: 1px;
+}
+
+.tl-junction-btn.locked-internal {
+  opacity: 0.75;
+  border-color: var(--accent-amber);
+  cursor: not-allowed;
+}
+
+.tl-junction-btn.locked-internal-empty {
+  display: none;
 }
 
 .tl-clip-footer {
@@ -3813,6 +3880,12 @@ body.is-fullscreen .color-grading-panel {
 .context-menu-btn-danger:hover:not(:disabled) {
   background: var(--accent-red-soft);
   border-color: var(--accent-red);
+}
+
+.context-menu-divider {
+  height: 1px;
+  margin: 2px 6px;
+  background: var(--border-subtle);
 }
 
 /* 48 fps Interpolation UI & Project Settings */
