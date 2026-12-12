@@ -10,6 +10,7 @@ import array
 import copy
 import ctypes
 from datetime import datetime, timezone
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -67,6 +68,9 @@ ALLOWED_AUDIO_BITRATES = {'128k', '192k', '256k', '320k'}
 ALLOWED_TARGET_FPS = {24, 48}
 ALLOWED_INTERP_ENGINES = {'ffmpeg', 'rife'}
 DEFAULT_RIFE_CHUNK_FRAMES = 72
+EXPORT_CHUNK_CACHE_SCHEMA = 1
+DEFAULT_EXPORT_CHUNK_SECONDS = 300.0
+DEFAULT_EXPORT_CHUNK_MAX_CLIPS = 30
 ZIP_STORED_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.m4a', '.mp3', '.jpg', '.jpeg', '.png', '.webp'}
 GITHUB_REPO_URL = 'https://github.com/archpawell/gCut.git'
 REMOTE_VERSION_URL = 'https://raw.githubusercontent.com/archpawell/gCut/main/version.json'
@@ -95,7 +99,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.5.12',
+        'version': '1.5.13',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -104,7 +108,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.5.12').lstrip('vV').strip() or '1.5.12'
+                ver = str(data.get('version') or '1.5.13').lstrip('vV').strip() or '1.5.13'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -1579,6 +1583,7 @@ def get_project_paths(project_id):
         'jsonFile': os.path.join(root, 'project.json'),
         'sourcesDir': os.path.join(root, 'sources'),
         'cacheDir': os.path.join(root, 'cache'),
+        'exportChunksDir': os.path.join(root, 'cache', 'export_chunks'),
         'exportsDir': os.path.join(root, 'exports'),
     }
 
@@ -1587,6 +1592,7 @@ def ensure_project_dirs(paths_obj):
     os.makedirs(paths_obj['root'], exist_ok=True)
     os.makedirs(paths_obj['sourcesDir'], exist_ok=True)
     os.makedirs(paths_obj['cacheDir'], exist_ok=True)
+    os.makedirs(paths_obj['exportChunksDir'], exist_ok=True)
     os.makedirs(paths_obj['exportsDir'], exist_ok=True)
 
 
@@ -2828,6 +2834,872 @@ def parse_ffmpeg_time_to_seconds(line):
     return hours * 3600.0 + mins * 60.0 + secs
 
 
+def get_export_chunk_target_seconds():
+    raw = str(os.environ.get('GCUT_EXPORT_CHUNK_SECONDS') or '').strip()
+    if raw:
+        try:
+            v = float(raw)
+            if v >= 2.0:
+                return v
+        except Exception:
+            pass
+    return DEFAULT_EXPORT_CHUNK_SECONDS
+
+
+def get_export_chunk_max_clips():
+    raw = str(os.environ.get('GCUT_EXPORT_CHUNK_MAX_CLIPS') or '').strip()
+    if raw:
+        try:
+            v = int(raw)
+            if v >= 2:
+                return v
+        except Exception:
+            pass
+    return DEFAULT_EXPORT_CHUNK_MAX_CLIPS
+
+
+def _get_file_stat_sig(file_path):
+    try:
+        st = os.stat(str(file_path))
+        return [int(st.st_size), int(getattr(st, 'st_mtime_ns', int(st.st_mtime * 1e9)))]
+    except Exception:
+        return None
+
+
+def _format_ffmpeg_concat_line(file_path):
+    abs_p = os.path.abspath(str(file_path))
+    if os.name == 'nt':
+        abs_p = abs_p.replace('\\', '/')
+    escaped = abs_p.replace("'", "'\\''")
+    return "file '{}'\n".format(escaped)
+
+
+def _split_resolved_clip_at_body_frame(clip, split_local_frame):
+    dur = clip['durationFrames']
+    left_tf = clip.get('leftTransitionFrames', 0)
+    right_tf = clip.get('rightTransitionFrames', 0)
+    if not (left_tf < split_local_frame < dur - right_tf):
+        raise ValueError(
+            'Cannot split clip inside transition or out of bounds ({} vs [{}..{}])'.format(
+                split_local_frame, left_tf, dur - right_tf
+            )
+        )
+    left_clip = dict(clip)
+    right_clip = dict(clip)
+
+    if abs(clip['speed'] - 1.0) <= 1e-4 and not clip.get('needsInlineMinterpolate') and clip.get('postTrimStart') is None:
+        in_f = clip['inFrame']
+        out_f = clip['outFrame']
+        if clip.get('reversed'):
+            mid_f = out_f - split_local_frame
+            left_clip['inFrame'] = mid_f
+            left_clip['outFrame'] = out_f
+            right_clip['inFrame'] = in_f
+            right_clip['outFrame'] = mid_f
+        else:
+            mid_f = in_f + split_local_frame
+            left_clip['inFrame'] = in_f
+            left_clip['outFrame'] = mid_f
+            right_clip['inFrame'] = mid_f
+            right_clip['outFrame'] = out_f
+    else:
+        orig_dur = clip.get('origDurationFrames') or dur
+        base_start = clip.get('postTrimStart') or 0
+        base_end = clip.get('postTrimEnd') or orig_dur
+        left_clip['origDurationFrames'] = orig_dur
+        left_clip['postTrimStart'] = base_start
+        left_clip['postTrimEnd'] = base_start + split_local_frame
+        right_clip['origDurationFrames'] = orig_dur
+        right_clip['postTrimStart'] = base_start + split_local_frame
+        right_clip['postTrimEnd'] = base_end
+
+    left_clip['durationFrames'] = split_local_frame
+    left_clip['rightTransitionFrames'] = 0
+
+    right_clip['timelineStartFrame'] = clip['timelineStartFrame'] + split_local_frame
+    right_clip['durationFrames'] = dur - split_local_frame
+    right_clip['leftTransitionFrames'] = 0
+
+    return left_clip, right_clip
+
+
+def _partition_track1_into_chunks(t1_resolved, junction_transitions, target_frames, grace_frames, max_clips):
+    if not t1_resolved:
+        return []
+    work_clips = [dict(c) for c in t1_resolved]
+    work_trans = [dict(t) if t else None for t in junction_transitions]
+    max_span = target_frames + grace_frames
+
+    chunks = []
+    start_idx = 0
+    while start_idx < len(work_clips):
+        chunk_start_frame = work_clips[start_idx]['timelineStartFrame']
+        best_clean_end = None
+        grace_clean_end = None
+        overflow_idx = None
+
+        for i in range(start_idx, len(work_clips)):
+            c = work_clips[i]
+            clip_end = c['timelineStartFrame'] + c['durationFrames']
+            span = clip_end - chunk_start_frame
+            cnt = i - start_idx + 1
+            is_last = i == len(work_clips) - 1
+            has_trans_right = (not is_last) and (work_trans[i] is not None)
+
+            if span <= target_frames and cnt <= max_clips:
+                if not has_trans_right:
+                    best_clean_end = i
+            elif span <= max_span and cnt <= max_clips:
+                if not has_trans_right:
+                    if grace_clean_end is None:
+                        grace_clean_end = i
+                    else:
+                        prev_end = work_clips[grace_clean_end]['timelineStartFrame'] + work_clips[grace_clean_end]['durationFrames']
+                        if abs(span - target_frames) < abs((prev_end - chunk_start_frame) - target_frames):
+                            grace_clean_end = i
+            else:
+                overflow_idx = i
+                break
+
+        chosen_end = best_clean_end if best_clean_end is not None else grace_clean_end
+
+        if chosen_end is None:
+            if overflow_idx is not None:
+                c = work_clips[overflow_idx]
+                c_start = c['timelineStartFrame']
+                c_end = c_start + c['durationFrames']
+                # If clip count exceeded max_clips or a transition chain exceeded max_span, split inside a safe clip body
+                split_candidate_idx = overflow_idx
+                c_cand = work_clips[split_candidate_idx]
+                left_min = c_cand['timelineStartFrame'] + c_cand.get('leftTransitionFrames', 0) + 1
+                right_max = c_cand['timelineStartFrame'] + c_cand['durationFrames'] - c_cand.get('rightTransitionFrames', 0) - 1
+
+                if split_candidate_idx > start_idx and (overflow_idx - start_idx) > 0 and right_max < left_min:
+                    # Try previous clip if overflow clip itself cannot split internally
+                    for back_idx in range(overflow_idx - 1, start_idx - 1, -1):
+                        cb = work_clips[back_idx]
+                        lm = cb['timelineStartFrame'] + cb.get('leftTransitionFrames', 0) + 1
+                        rm = cb['timelineStartFrame'] + cb['durationFrames'] - cb.get('rightTransitionFrames', 0) - 1
+                        if lm <= rm:
+                            split_candidate_idx = back_idx
+                            c_cand = cb
+                            left_min = lm
+                            right_max = rm
+                            break
+
+                if left_min <= right_max:
+                    desired_global = chunk_start_frame + target_frames
+                    split_global = max(left_min, min(right_max, desired_global))
+                    split_local = split_global - c_cand['timelineStartFrame']
+                    left_clip, right_clip = _split_resolved_clip_at_body_frame(c_cand, split_local)
+                    work_clips[split_candidate_idx:split_candidate_idx + 1] = [left_clip, right_clip]
+                    work_trans.insert(split_candidate_idx, None)
+                    chosen_end = split_candidate_idx
+                else:
+                    # Fallback: include overflow clip atomically if no clip body is splittable
+                    chosen_end = overflow_idx
+                    while chosen_end < len(work_clips) - 1 and work_trans[chosen_end] is not None:
+                        chosen_end += 1
+            else:
+                chosen_end = len(work_clips) - 1
+
+        chunk_clips = []
+        for idx in range(start_idx, chosen_end + 1):
+            cc = dict(work_clips[idx])
+            cc['localStartFrame'] = cc['timelineStartFrame'] - chunk_start_frame
+            chunk_clips.append(cc)
+        chunk_trans = [work_trans[idx] for idx in range(start_idx, chosen_end)]
+        last_c = work_clips[chosen_end]
+        chunk_end_frame = last_c['timelineStartFrame'] + last_c['durationFrames']
+        chunks.append({
+            'index': len(chunks),
+            'clips': chunk_clips,
+            'junctionTransitions': chunk_trans,
+            'startFrame': chunk_start_frame,
+            'endFrame': chunk_end_frame,
+            'durationFrames': max(1, chunk_end_frame - chunk_start_frame),
+        })
+        start_idx = chosen_end + 1
+
+    return chunks
+
+
+def _slice_audio_jobs_for_window(audio_jobs, window_start_frame, window_end_frame):
+    chunk_frames = max(1, window_end_frame - window_start_frame)
+    samples_per_frame = SAMPLE_RATE // FPS
+    sliced = []
+    for aj in audio_jobs:
+        sp = to_number(aj.get('speed'), 1.0)
+        sp = sp if sp > 0 else 1.0
+        clip_total_samples = max(
+            1,
+            js_round(((aj['outFrame'] - aj['inFrame']) / float(FPS * sp)) * SAMPLE_RATE),
+        )
+        local_start = aj['timelineStartFrame'] - window_start_frame
+        if local_start >= chunk_frames:
+            continue
+        if local_start < 0:
+            skip_samples = (-local_start) * samples_per_frame
+            if skip_samples >= clip_total_samples:
+                continue
+
+        local_aj = dict(aj)
+        local_aj['localStartFrame'] = local_start
+        ff_bounds = aj.get('ffBounds')
+        if isinstance(ff_bounds, dict):
+            mb = ff_bounds.get('muteBeforeFrame')
+            ma = ff_bounds.get('muteAfterFrame')
+            mb_loc = (mb - window_start_frame) if mb is not None else None
+            ma_loc = (ma - window_start_frame) if ma is not None else None
+            new_mb = mb_loc if (mb_loc is not None and mb_loc > 0) else None
+            new_ma = ma_loc if (ma_loc is not None and ma_loc < chunk_frames) else None
+            if new_mb is not None or new_ma is not None:
+                local_aj['ffBounds'] = {
+                    'muteBeforeFrame': max(0, min(chunk_frames, new_mb)) if new_mb is not None else None,
+                    'muteAfterFrame': max(0, min(chunk_frames, new_ma)) if new_ma is not None else None,
+                }
+            else:
+                local_aj['ffBounds'] = None
+        sliced.append(local_aj)
+    return sliced
+
+
+def _slice_filters_for_window(norm_filters, window_start_frame, window_end_frame):
+    chunk_frames = max(1, window_end_frame - window_start_frame)
+    local_filters = []
+    for flt in norm_filters:
+        op = flt.get('opacity', 100)
+        if op <= 0:
+            continue
+        s_f = max(0, flt['startFrame'] - window_start_frame)
+        e_f = min(chunk_frames, (flt['startFrame'] + flt['durationFrames']) - window_start_frame)
+        if e_f <= s_f:
+            continue
+        local_filters.append({
+            'type': flt['type'],
+            'opacity': op,
+            'startFrame': s_f,
+            'endFrame': e_f,
+        })
+    return local_filters
+
+
+def _compute_export_chunk_hash(encoding_sig, chunk_duration_frames, chunk_clips, chunk_transitions, local_filters, local_audio_jobs):
+    video_sig = []
+    for c in chunk_clips:
+        src = c['source']
+        src_path = src.get('path') or ''
+        video_sig.append({
+            'sourcePath': os.path.abspath(str(src_path)) if src_path else '',
+            'sourceStat': _get_file_stat_sig(src_path),
+            'inFrame': c['inFrame'],
+            'outFrame': c['outFrame'],
+            'speed': round(float(c['speed']), 6),
+            'reversed': bool(c.get('reversed')),
+            'mirrored': bool(c.get('mirrored')),
+            'exposure': clamp_color_grade(c.get('exposure')),
+            'saturation': clamp_color_grade(c.get('saturation')),
+            'contrast': clamp_color_grade(c.get('contrast')),
+            'hue': clamp_hue_grade(c.get('hue')),
+            'red': clamp_color_grade(c.get('red')),
+            'green': clamp_color_grade(c.get('green')),
+            'blue': clamp_color_grade(c.get('blue')),
+            'durationFrames': c['durationFrames'],
+            'origDurationFrames': c.get('origDurationFrames'),
+            'postTrimStart': c.get('postTrimStart'),
+            'postTrimEnd': c.get('postTrimEnd'),
+            'leftTransitionFrames': c.get('leftTransitionFrames', 0),
+            'rightTransitionFrames': c.get('rightTransitionFrames', 0),
+            'videoInputIs48': bool(c.get('videoInputIs48')),
+            'needsInlineMinterpolate': bool(c.get('needsInlineMinterpolate')),
+        })
+
+    trans_sig = [
+        {'type': t['type'], 'rampFrames': t['rampFrames']} if t else None
+        for t in chunk_transitions
+    ]
+
+    filters_sig = [
+        {
+            'type': f['type'],
+            'opacity': f['opacity'],
+            'startFrame': f['startFrame'],
+            'endFrame': f['endFrame'],
+        }
+        for f in local_filters
+    ]
+
+    audio_sig = []
+    for aj in local_audio_jobs:
+        src = aj['source']
+        src_path = src.get('path') or ''
+        audio_sig.append({
+            'sourcePath': os.path.abspath(str(src_path)) if src_path else '',
+            'sourceStat': _get_file_stat_sig(src_path),
+            'inFrame': aj['inFrame'],
+            'outFrame': aj['outFrame'],
+            'speed': round(float(aj['speed']), 6),
+            'reversed': bool(aj.get('reversed')),
+            'mirrored': bool(aj.get('mirrored')),
+            'volume': round(float(aj['volume']), 4),
+            'fadeInSec': round(float(aj['fadeInSec']), 4),
+            'fadeOutSec': round(float(aj['fadeOutSec']), 4),
+            'localStartFrame': aj.get('localStartFrame', aj.get('timelineStartFrame', 0)),
+            'ffBounds': aj.get('ffBounds'),
+        })
+
+    payload = {
+        'encoding': encoding_sig,
+        'durationFrames': chunk_duration_frames,
+        'clips': video_sig,
+        'transitions': trans_sig,
+        'filters': filters_sig,
+        'audio': audio_sig,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _build_segment_ffmpeg_spec(
+    chunk_clips,
+    chunk_transitions,
+    local_filters,
+    local_audio_jobs,
+    chunk_duration_frames,
+    project_has_audio,
+    out_w,
+    out_h,
+    out_fps,
+    fps_mult,
+    video_codec_args,
+    audio_bitrate,
+    mode='final_mp4',
+):
+    samples_per_frame = SAMPLE_RATE // FPS
+    chunk_samples = max(1, chunk_duration_frames * samples_per_frame)
+    chunk_seconds = chunk_duration_frames / float(FPS)
+
+    unique_input_paths = []
+    input_index_by_key = {}
+
+    def ensure_input(source_id, media_path):
+        key = (source_id, media_path)
+        if key not in input_index_by_key:
+            input_index_by_key[key] = len(unique_input_paths)
+            unique_input_paths.append(media_path)
+        return input_index_by_key[key]
+
+    video_use_count = {}
+    audio_use_count = {}
+
+    v_entries = []
+    for item in chunk_clips:
+        c_copy = dict(item)
+        idx = ensure_input(c_copy['source']['id'], c_copy['videoInputPath'])
+        c_copy['videoInputIdx'] = idx
+        video_use_count[idx] = video_use_count.get(idx, 0) + 1
+        v_entries.append(c_copy)
+
+    a_entries = []
+    for aj in local_audio_jobs:
+        aj_copy = dict(aj)
+        idx = ensure_input(aj_copy['source']['id'], aj_copy['source']['path'])
+        aj_copy['audioInputIdx'] = idx
+        audio_use_count[idx] = audio_use_count.get(idx, 0) + 1
+        a_entries.append(aj_copy)
+
+    filter_lines = []
+    video_pad_cursor = {}
+    audio_pad_cursor = {}
+
+    for idx, count in video_use_count.items():
+        if count > 1:
+            outs = ''.join('[vin_{}_{}]'.format(idx, k) for k in range(count))
+            filter_lines.append('[{}:v]split={}{}'.format(idx, count, outs))
+            video_pad_cursor[idx] = 0
+
+    for idx, count in audio_use_count.items():
+        if count > 1:
+            outs = ''.join('[ain_{}_{}]'.format(idx, k) for k in range(count))
+            filter_lines.append('[{}:a]asplit={}{}'.format(idx, count, outs))
+            audio_pad_cursor[idx] = 0
+
+    def next_video_pad(idx):
+        if video_use_count.get(idx, 0) > 1:
+            k = video_pad_cursor[idx]
+            video_pad_cursor[idx] = k + 1
+            return '[vin_{}_{}]'.format(idx, k)
+        return '[{}:v]'.format(idx)
+
+    def next_audio_pad(idx):
+        if audio_use_count.get(idx, 0) > 1:
+            k = audio_pad_cursor[idx]
+            audio_pad_cursor[idx] = k + 1
+            return '[ain_{}_{}]'.format(idx, k)
+        return '[{}:a]'.format(idx)
+
+    for i, clip in enumerate(v_entries):
+        idx = clip['videoInputIdx']
+        in_pad = next_video_pad(idx)
+        in_fps = 48 if clip['videoInputIs48'] else FPS
+        in_scale = 2 if clip['videoInputIs48'] else 1
+        parts = [
+            'fps={}'.format(in_fps),
+            'trim=start_frame={}:end_frame={}'.format(clip['inFrame'] * in_scale, clip['outFrame'] * in_scale),
+            'setpts=PTS-STARTPTS',
+        ]
+        if clip['reversed']:
+            parts.extend(['reverse', 'setpts=PTS-STARTPTS'])
+        if abs(clip['speed'] - 1.0) > 1e-4:
+            parts.append('setpts={:.6f}*PTS'.format(1.0 / clip['speed']))
+        if clip['mirrored']:
+            parts.append('hflip')
+        if clip['needsInlineMinterpolate']:
+            parts.append(
+                'minterpolate=fps=48:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff:scd_threshold=10'
+            )
+
+        exposure = clamp_color_grade(clip.get('exposure'))
+        saturation = clamp_color_grade(clip.get('saturation'))
+        contrast = clamp_color_grade(clip.get('contrast'))
+        hue = clamp_hue_grade(clip.get('hue'))
+        red = clamp_color_grade(clip.get('red'))
+        green = clamp_color_grade(clip.get('green'))
+        blue = clamp_color_grade(clip.get('blue'))
+
+        if exposure != 0:
+            exp_factor = '{:.3f}'.format(1.0 + exposure / 100.0)
+            parts.extend([
+                'format=yuv420p',
+                "lutyuv=y='clip(16+(val-16)*{},16,235)'".format(exp_factor),
+            ])
+        if contrast != 0 or saturation != 0:
+            con_factor = '{:.3f}'.format(1.0 + contrast / 100.0)
+            sat_factor = '{:.3f}'.format(1.0 + saturation / 100.0)
+            parts.append('eq=contrast={}:saturation={}'.format(con_factor, sat_factor))
+        if hue != 0:
+            parts.append('hue=h={}'.format(hue))
+        if red != 0 or green != 0 or blue != 0:
+            r_gain = max(0.0, 1.0 + red / 100.0)
+            g_gain = max(0.0, 1.0 + green / 100.0)
+            b_gain = max(0.0, 1.0 + blue / 100.0)
+            parts.extend([
+                'colorchannelmixer=rr={:.3f}:gg={:.3f}:bb={:.3f}'.format(r_gain, g_gain, b_gain),
+                'format=yuv420p',
+            ])
+
+        dur_out = clip['durationFrames'] * fps_mult
+        orig_dur = clip.get('origDurationFrames') or clip['durationFrames']
+        full_dur_out = orig_dur * fps_mult
+        tail_pad = ((int(math.ceil(1.0 / clip['speed'])) + 1) if clip['speed'] < 1.0 else 1) * fps_mult
+        parts.extend([
+            'fps={}'.format(out_fps),
+            'scale={}:{}:flags=lanczos:force_original_aspect_ratio=decrease'.format(out_w, out_h),
+            'pad={}:{}:(ow-iw)/2:(oh-ih)/2:black'.format(out_w, out_h),
+            'setsar=1',
+            'format=yuv420p',
+            'tpad=stop_mode=clone:stop={}'.format(tail_pad),
+        ])
+        if clip.get('postTrimStart') is not None and clip.get('postTrimEnd') is not None:
+            pt_s = clip['postTrimStart'] * fps_mult
+            pt_e = clip['postTrimEnd'] * fps_mult
+            parts.extend([
+                'trim=start_frame=0:end_frame={}'.format(full_dur_out),
+                'setpts=PTS-STARTPTS',
+                'trim=start_frame={}:end_frame={}'.format(pt_s, pt_e),
+                'setpts=PTS-STARTPTS',
+            ])
+        else:
+            parts.extend([
+                'trim=start_frame=0:end_frame={}'.format(dur_out),
+                'setpts=PTS-STARTPTS',
+            ])
+
+        left_out = clip['leftTransitionFrames'] * fps_mult
+        right_out = clip['rightTransitionFrames'] * fps_mult
+        has_left = left_out > 0
+        has_right = right_out > 0
+        out_trans_i = chunk_transitions[i] if i < len(chunk_transitions) else None
+        has_fb_right = bool(out_trans_i and out_trans_i['type'] == 'fast_backward')
+        slice_count = (1 if has_left else 0) + 1 + (1 if has_right else 0) + (1 if has_fb_right else 0)
+
+        if slice_count == 1:
+            filter_lines.append('{}{}[v_body_{}]'.format(in_pad, ','.join(parts), i))
+            continue
+
+        norm_pad = '[v_norm_{}]'.format(i)
+        filter_lines.append('{}{}{}'.format(in_pad, ','.join(parts), norm_pad))
+
+        split_pads = []
+        if has_left:
+            split_pads.append('[vsp_l_{}]'.format(i))
+        split_pads.append('[vsp_b_{}]'.format(i))
+        if has_right:
+            split_pads.append('[vsp_r_{}]'.format(i))
+        if has_fb_right:
+            split_pads.append('[vsp_fb_{}]'.format(i))
+        filter_lines.append('{}split={}{}'.format(norm_pad, slice_count, ''.join(split_pads)))
+
+        left_end = left_out
+        right_start = dur_out - right_out
+
+        if has_left:
+            in_trans = chunk_transitions[i - 1]
+            if in_trans and in_trans['type'] in FADE_TRANSITIONS:
+                fade_color = 'white' if in_trans['type'] == 'fade_white' else 'black'
+                ramp = left_end
+                filter_lines.append(
+                    '[vsp_l_{i}]trim=start_frame=0:end_frame={ramp},setpts=PTS-STARTPTS,'
+                    'tpad=start=1:start_mode=clone,fade=t=in:start_frame=0:nb_frames={nb}:color={color},'
+                    'trim=start_frame=1:end_frame={nb},setpts=PTS-STARTPTS[v_left_{i}]'.format(
+                        i=i, ramp=ramp, nb=ramp + 1, color=fade_color
+                    )
+                )
+            else:
+                filter_lines.append(
+                    '[vsp_l_{}]trim=start_frame=0:end_frame={},setpts=PTS-STARTPTS[v_left_{}]'.format(
+                        i, left_end, i
+                    )
+                )
+
+        filter_lines.append(
+            '[vsp_b_{}]trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS[v_body_{}]'.format(
+                i, left_end, right_start, i
+            )
+        )
+
+        if has_right:
+            if out_trans_i and out_trans_i['type'] in FADE_TRANSITIONS:
+                fade_color = 'white' if out_trans_i['type'] == 'fade_white' else 'black'
+                ramp = right_out
+                filter_lines.append(
+                    '[vsp_r_{i}]trim=start_frame={rs}:end_frame={dur},setpts=PTS-STARTPTS,'
+                    'tpad=start=1:start_mode=clone,fade=t=out:start_frame=0:nb_frames={nb}:color={color},'
+                    'trim=start_frame=1:end_frame={nb},setpts=PTS-STARTPTS[v_right_{i}]'.format(
+                        i=i, rs=right_start, dur=dur_out, nb=ramp + 1, color=fade_color
+                    )
+                )
+            else:
+                filter_lines.append(
+                    '[vsp_r_{}]trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS[v_right_{}]'.format(
+                        i, right_start, dur_out, i
+                    )
+                )
+
+        if has_fb_right:
+            fb_out = out_trans_i['rampFrames'] * fps_mult
+            fb_src_span = 4 * fb_out
+            fb_start = max(0, dur_out - fb_src_span)
+            filter_lines.append(
+                "[vsp_fb_{i}]trim=start_frame={fs}:end_frame={dur},setpts=PTS-STARTPTS,"
+                "reverse,setpts=PTS-STARTPTS,tmix=frames=3:weights='1 2 1',setpts=0.25*PTS,"
+                "fps={fps},trim=start_frame=0:end_frame={fout},setpts=PTS-STARTPTS[v_fb_{i}]".format(
+                    i=i, fs=fb_start, dur=dur_out, fps=out_fps, fout=fb_out
+                )
+            )
+
+    v_concat_pads = []
+    for i in range(len(v_entries)):
+        if i > 0:
+            prev_trans = chunk_transitions[i - 1]
+            if prev_trans and prev_trans['type'] in FADE_TRANSITIONS:
+                v_concat_pads.append('[v_left_{}]'.format(i))
+        v_concat_pads.append('[v_body_{}]'.format(i))
+        if i < len(v_entries) - 1:
+            next_trans = chunk_transitions[i]
+            if next_trans and next_trans['type'] == 'transform':
+                filter_lines.append(
+                    "[v_right_{i}][v_left_{n}]blend=all_expr='(A+B)/2',setpts=PTS-STARTPTS[vtrans_{i}]".format(
+                        i=i, n=i + 1
+                    )
+                )
+                v_concat_pads.append('[vtrans_{}]'.format(i))
+            elif next_trans and next_trans['type'] in FADE_TRANSITIONS:
+                fade_color = 'white' if next_trans['type'] == 'fade_white' else 'black'
+                filter_lines.append(
+                    'color=c={}:s={}x{}:r={}:d=0.1,trim=start_frame=0:end_frame={},'
+                    'setpts=PTS-STARTPTS,setsar=1,format=yuv420p[vcenter_{}]'.format(
+                        fade_color, out_w, out_h, out_fps, fps_mult, i
+                    )
+                )
+                v_concat_pads.extend(['[v_right_{}]'.format(i), '[vcenter_{}]'.format(i)])
+            elif next_trans and next_trans['type'] in SLIDE_TRANSITIONS:
+                n_frames = next_trans['rampFrames'] * fps_mult
+                d1 = n_frames + 1
+                ease_expr = "if(lt((n+1)/{d1},0.5),4*pow((n+1)/{d1},3),1-pow(-2*(n+1)/{d1}+2,3)/2)".format(d1=d1)
+                nt_type = next_trans['type']
+                if nt_type == 'slide_left':
+                    filter_lines.append(
+                        "[v_right_{i}][v_left_{n}]hstack=inputs=2,crop=w={w}:h={h}:x='{w}*({ease})':y=0,setpts=PTS-STARTPTS[vtrans_{i}]".format(
+                            i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr
+                        )
+                    )
+                elif nt_type == 'slide_right':
+                    filter_lines.append(
+                        "[v_left_{n}][v_right_{i}]hstack=inputs=2,crop=w={w}:h={h}:x='{w}*(1-({ease}))':y=0,setpts=PTS-STARTPTS[vtrans_{i}]".format(
+                            i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr
+                        )
+                    )
+                elif nt_type == 'slide_up':
+                    filter_lines.append(
+                        "[v_right_{i}][v_left_{n}]vstack=inputs=2,crop=w={w}:h={h}:x=0:y='{h}*({ease})',setpts=PTS-STARTPTS[vtrans_{i}]".format(
+                            i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr
+                        )
+                    )
+                else:
+                    filter_lines.append(
+                        "[v_left_{n}][v_right_{i}]vstack=inputs=2,crop=w={w}:h={h}:x=0:y='{h}*(1-({ease}))',setpts=PTS-STARTPTS[vtrans_{i}]".format(
+                            i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr
+                        )
+                    )
+                v_concat_pads.append('[vtrans_{}]'.format(i))
+            elif next_trans and next_trans['type'] == 'fast_forward':
+                half_out = next_trans['rampFrames'] * fps_mult
+                filter_lines.append(
+                    "[v_right_{i}]tmix=frames=3:weights='1 2 1',setpts=0.25*PTS,fps={fps},trim=start_frame=0:end_frame={ho},setpts=PTS-STARTPTS[vff_a_{i}]".format(
+                        i=i, fps=out_fps, ho=half_out
+                    )
+                )
+                filter_lines.append(
+                    "[v_left_{n}]tmix=frames=3:weights='1 2 1',setpts=0.25*PTS,fps={fps},trim=start_frame=0:end_frame={ho},setpts=PTS-STARTPTS[vff_b_{i}]".format(
+                        i=i, n=i + 1, fps=out_fps, ho=half_out
+                    )
+                )
+                v_concat_pads.extend(['[vff_a_{}]'.format(i), '[vff_b_{}]'.format(i)])
+            elif next_trans and next_trans['type'] == 'fast_backward':
+                v_concat_pads.append('[v_fb_{}]'.format(i))
+
+    filter_by_op = {'fog': {}, 'sepia': {}, 'bw': {}}
+    for flt in local_filters:
+        op = flt.get('opacity', 100)
+        if op <= 0:
+            continue
+        s_f = max(0, flt['startFrame'])
+        e_f = min(chunk_duration_frames, flt['endFrame'])
+        if e_f <= s_f:
+            continue
+        t0 = s_f / float(FPS)
+        t1 = max(t0 + 0.001, (e_f - 0.05) / float(FPS))
+        filter_by_op[flt['type']].setdefault(op, []).append('between(t,{:.6f},{:.6f})'.format(t0, t1))
+
+    sepia_by_op = filter_by_op['sepia']
+    bw_by_op = filter_by_op['bw']
+    fog_by_op = filter_by_op['fog']
+    has_any_filter = bool(sepia_by_op or bw_by_op or fog_by_op)
+    v_concat_out = '[vout_raw]' if has_any_filter else '[vout]'
+
+    if len(v_concat_pads) == 1:
+        filter_lines.append('{}null{}'.format(v_concat_pads[0], v_concat_out))
+    else:
+        filter_lines.append('{}concat=n={}:v=1:a=0{}'.format(''.join(v_concat_pads), len(v_concat_pads), v_concat_out))
+
+    if has_any_filter:
+        fx_chain = []
+        for op, exprs in sepia_by_op.items():
+            expr = '+'.join(exprs)
+            if op == 100:
+                fx_chain.append("colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131:0:enable='{}'".format(expr))
+            else:
+                p = op / 100.0
+                fx_chain.append(
+                    "colorchannelmixer={rr:.3f}:{rg:.3f}:{rb:.3f}:0:{gr:.3f}:{gg:.3f}:{gb:.3f}:0:{br:.3f}:{bg:.3f}:{bb:.3f}:0:enable='{expr}'".format(
+                        rr=1.0 - p + 0.393 * p, rg=0.769 * p, rb=0.189 * p,
+                        gr=0.349 * p, gg=1.0 - p + 0.686 * p, gb=0.168 * p,
+                        br=0.272 * p, bg=0.534 * p, bb=1.0 - p + 0.131 * p,
+                        expr=expr,
+                    )
+                )
+        for op, exprs in bw_by_op.items():
+            expr = '+'.join(exprs)
+            if op == 100:
+                fx_chain.append("hue=s=0:enable='{}'".format(expr))
+            else:
+                fx_chain.append("hue=s={:.2f}:enable='{}'".format(max(0.0, 1.0 - op / 100.0), expr))
+        for op, exprs in fog_by_op.items():
+            expr = '+'.join(exprs)
+            p = op / 100.0
+            if op == 100:
+                fx_chain.append("eq=brightness=0.08:contrast=0.76:saturation=0.68:enable='{}'".format(expr))
+            else:
+                fx_chain.append(
+                    "eq=brightness={:.4f}:contrast={:.4f}:saturation={:.4f}:enable='{}'".format(
+                        0.08 * p, 1.0 - 0.24 * p, 1.0 - 0.32 * p, expr
+                    )
+                )
+        if fog_by_op:
+            filter_lines.append('[vout_raw]{},format=yuv420p[v_fog_base_0]'.format(','.join(fx_chain)))
+            fog_items = list(fog_by_op.items())
+            for k, (op, exprs) in enumerate(fog_items):
+                expr = '+'.join(exprs)
+                p = op / 100.0
+                veil_pad = 'v_fog_veil' if k == 0 else 'v_fog_veil_{}'.format(k)
+                in_pad = 'v_fog_base_{}'.format(k)
+                out_pad = 'vout' if k == len(fog_items) - 1 else 'v_fog_base_{}'.format(k + 1)
+                if op == 100:
+                    alpha_expr = "clip(255*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,165)"
+                else:
+                    max_a = max(1, js_round(165 * p))
+                    alpha_expr = "clip(255*{:.4f}*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,{})".format(p, max_a)
+                filter_lines.append(
+                    "color=c=black@0.0:s=160x90:r={fps}:d=0.1,format=rgba,"
+                    "geq=r='220':g='232':b='244':a='{alpha}',"
+                    "trim=start_frame=0:end_frame=1,scale={w}:{h}:flags=bilinear[{vp}]".format(
+                        fps=out_fps, alpha=alpha_expr, w=out_w, h=out_h, vp=veil_pad
+                    )
+                )
+                filter_lines.append("[{ip}][{vp}]overlay=0:0:repeatlast=1:enable='{expr}',format=yuv420p[{opad}]".format(
+                    ip=in_pad, vp=veil_pad, expr=expr, opad=out_pad
+                ))
+        else:
+            filter_lines.append('[vout_raw]{},format=yuv420p[vout]'.format(','.join(fx_chain)))
+
+    a_seg_pads = []
+    for j, aj in enumerate(a_entries):
+        idx = aj['audioInputIdx']
+        in_pad = next_audio_pad(idx)
+        out_pad = '[aseg_{}]'.format(j)
+
+        raw_sp = to_number(aj.get('speed'), 1.0)
+        sp = raw_sp if raw_sp > 0 else 1.0
+        start_sample = js_round((aj['inFrame'] / float(FPS)) * SAMPLE_RATE)
+        end_sample = max(start_sample + 1, js_round((aj['outFrame'] / float(FPS)) * SAMPLE_RATE))
+        clip_dur_sec = (aj['outFrame'] - aj['inFrame']) / float(FPS * sp)
+
+        fade_in = min(aj['fadeInSec'], clip_dur_sec)
+        fade_out = min(aj['fadeOutSec'], max(0.0, clip_dur_sec - fade_in))
+        raw_start_frame = aj.get('localStartFrame', aj.get('timelineStartFrame', 0))
+
+        parts = [
+            'aresample={}'.format(SAMPLE_RATE),
+            'aformat=sample_fmts=fltp:channel_layouts=stereo',
+            'atrim=start_sample={}:end_sample={}'.format(start_sample, end_sample),
+            'asetpts=PTS-STARTPTS',
+        ]
+        if aj.get('mirrored'):
+            parts.append('pan=stereo|c0=c1|c1=c0')
+        if aj['reversed']:
+            parts.extend(['areverse', 'asetpts=PTS-STARTPTS'])
+        if abs(sp - 1.0) > 1e-4:
+            atempo_chain = build_atempo_chain(sp)
+            if atempo_chain:
+                parts.append(atempo_chain)
+        if abs(aj['volume'] - 1.0) > 1e-4:
+            parts.append('volume={:.3f}'.format(aj['volume']))
+        if fade_in > 0.001:
+            parts.append('afade=t=in:st=0:d={:.3f}'.format(fade_in))
+        if fade_out > 0.001:
+            fade_out_start = max(0.0, clip_dur_sec - fade_out)
+            parts.append('afade=t=out:st={:.3f}:d={:.3f}'.format(fade_out_start, fade_out))
+        if raw_start_frame < 0:
+            skip_samples = (-raw_start_frame) * samples_per_frame
+            parts.extend(['atrim=start_sample={}'.format(skip_samples), 'asetpts=PTS-STARTPTS'])
+        elif raw_start_frame > 0:
+            if mode == 'cache_chunk_mov':
+                delay_samples = raw_start_frame * samples_per_frame
+                if delay_samples > 0:
+                    parts.append('adelay={}S|{}S'.format(delay_samples, delay_samples))
+            else:
+                delay_ms = max(0, js_round((raw_start_frame / float(FPS)) * 1000.0))
+                if delay_ms > 0:
+                    parts.append('adelay={}|{}'.format(delay_ms, delay_ms))
+
+        ff_bounds = aj.get('ffBounds')
+        if isinstance(ff_bounds, dict):
+            mute_exprs = []
+            mb_f = ff_bounds.get('muteBeforeFrame')
+            ma_f = ff_bounds.get('muteAfterFrame')
+            if mb_f is not None and mb_f > 0:
+                mute_exprs.append('lt(t,{:.6f})'.format(max(0.0, (mb_f - 0.05) / float(FPS))))
+            if ma_f is not None:
+                mute_exprs.append('gte(t,{:.6f})'.format(max(0.0, (ma_f - 0.05) / float(FPS))))
+            if mute_exprs:
+                parts.append("volume=0:enable='{}'".format('+'.join(mute_exprs)))
+
+        filter_lines.append('{}{}{}'.format(in_pad, ','.join(parts), out_pad))
+        a_seg_pads.append(out_pad)
+
+    has_output_audio = False
+    if mode == 'cache_chunk_mov':
+        if project_has_audio:
+            has_output_audio = True
+            if len(a_seg_pads) > 1:
+                filter_lines.append(
+                    '{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,'
+                    'alimiter=limit=0.98:level=disabled,'
+                    'apad=whole_len={cs},atrim=start_sample=0:end_sample={cs},asetpts=PTS-STARTPTS[aout]'.format(
+                        ''.join(a_seg_pads), len(a_seg_pads), cs=chunk_samples
+                    )
+                )
+            elif len(a_seg_pads) == 1:
+                filter_lines.append(
+                    '{}alimiter=limit=0.98:level=disabled,'
+                    'apad=whole_len={cs},atrim=start_sample=0:end_sample={cs},asetpts=PTS-STARTPTS[aout]'.format(
+                        a_seg_pads[0], cs=chunk_samples
+                    )
+                )
+            else:
+                filter_lines.append(
+                    'anullsrc=r={sr}:cl=stereo,atrim=start_sample=0:end_sample={cs},asetpts=PTS-STARTPTS[aout]'.format(
+                        sr=SAMPLE_RATE, cs=chunk_samples
+                    )
+                )
+    else:
+        if len(a_seg_pads) > 1:
+            has_output_audio = True
+            filter_lines.append(
+                '{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,'
+                'alimiter=limit=0.98:level=disabled,atrim=0:{:.6f},asetpts=PTS-STARTPTS[aout]'.format(
+                    ''.join(a_seg_pads), len(a_seg_pads), chunk_seconds
+                )
+            )
+        elif len(a_seg_pads) == 1:
+            has_output_audio = True
+            filter_lines.append(
+                '{}alimiter=limit=0.98:level=disabled,atrim=0:{:.6f},asetpts=PTS-STARTPTS[aout]'.format(
+                    a_seg_pads[0], chunk_seconds
+                )
+            )
+
+    filter_complex = ';'.join(filter_lines)
+    input_args = ['-y', '-hide_banner']
+    for media_path in unique_input_paths:
+        input_args.extend(['-i', media_path])
+
+    tail_args = ['-map', '[vout]']
+    if mode == 'cache_chunk_mov':
+        if has_output_audio:
+            tail_args.extend(['-map', '[aout]', '-c:a', 'pcm_s16le', '-ar', str(SAMPLE_RATE), '-ac', '2'])
+        else:
+            tail_args.append('-an')
+        tail_args.extend(video_codec_args)
+        tail_args.extend([
+            '-pix_fmt', 'yuv420p',
+            '-r', str(out_fps),
+            '-video_track_timescale', str(out_fps * 1000),
+            '-t', '{:.6f}'.format(chunk_seconds),
+        ])
+    else:
+        if has_output_audio:
+            tail_args.extend(['-map', '[aout]', '-c:a', 'aac', '-ar', str(SAMPLE_RATE), '-ac', '2', '-b:a', audio_bitrate])
+        else:
+            tail_args.append('-an')
+        tail_args.extend(video_codec_args)
+        tail_args.extend([
+            '-pix_fmt', 'yuv420p',
+            '-r', str(out_fps),
+            '-t', '{:.6f}'.format(chunk_seconds),
+            '-movflags', '+faststart',
+        ])
+
+    return {
+        'inputArgs': input_args,
+        'filterComplex': filter_complex,
+        'tailArgs': tail_args,
+        'hasOutputAudio': has_output_audio,
+        'durationSeconds': chunk_seconds,
+    }
+
+
 def build_export_pipeline(project, paths_obj, options):
     options = options if isinstance(options, dict) else {}
     res_map = {
@@ -2883,48 +3755,6 @@ def build_export_pipeline(project, paths_obj, options):
         t1_resolved.append(item)
 
     total_video_seconds = total_track1_frames / float(FPS)
-
-    rife_tasks = []
-    rife_seen_ids = set()
-    for clip in t1_resolved:
-        src = clip['source']
-        sid = src['id']
-        if target_fps == 48 and not is_source_natively_48fps(src):
-            cache_48 = get_source_48_cache_path(paths_obj, sid, interp_engine)
-            has_cached_48 = os.path.isfile(cache_48) and os.path.getsize(cache_48) > 0
-            if interp_engine == 'rife' and not has_cached_48:
-                if not (rife_path and rife_model_dir):
-                    raise ValueError(
-                        'RIFE AI interpolation is selected, but rife-ncnn-vulkan or a model directory '
-                        'was not found. Switch interpolation engine to FFmpeg Native or install RIFE.'
-                    )
-                if sid not in rife_seen_ids:
-                    rife_seen_ids.add(sid)
-                    rife_tasks.append({
-                        'sourceId': sid,
-                        'sourcePath': src['path'],
-                        'cachePath': cache_48,
-                        'cacheFile': os.path.basename(cache_48),
-                    })
-                clip['videoInputPath'] = cache_48
-                clip['videoInputIs48'] = True
-                clip['needsInlineMinterpolate'] = False
-            elif has_cached_48:
-                clip['videoInputPath'] = cache_48
-                clip['videoInputIs48'] = True
-                clip['needsInlineMinterpolate'] = False
-            else:
-                clip['videoInputPath'] = src['path']
-                clip['videoInputIs48'] = False
-                clip['needsInlineMinterpolate'] = True
-        elif target_fps == 48 and is_source_natively_48fps(src):
-            clip['videoInputPath'] = src['path']
-            clip['videoInputIs48'] = True
-            clip['needsInlineMinterpolate'] = False
-        else:
-            clip['videoInputPath'] = src['path']
-            clip['videoInputIs48'] = False
-            clip['needsInlineMinterpolate'] = False
 
     # Suppress embedded Track 1 audio whenever a linked A0 (track0) clip owns that video clip's audio
     linked_video_clip_ids = {
@@ -3021,438 +3851,7 @@ def build_export_pipeline(project, paths_obj, options):
                 'fadeOutSec': max(0.0, to_number(clip.get('fadeOutSec'), 0.0)),
             })
 
-    # Deduplicate -i inputs across all used sources & resolved media paths
-    unique_input_paths = []
-    input_index_by_key = {}
-
-    def ensure_input(source_id, media_path):
-        key = (source_id, media_path)
-        if key not in input_index_by_key:
-            input_index_by_key[key] = len(unique_input_paths)
-            unique_input_paths.append(media_path)
-        return input_index_by_key[key]
-
-    video_use_count = {}
-    audio_use_count = {}
-
-    for item in t1_resolved:
-        idx = ensure_input(item['source']['id'], item['videoInputPath'])
-        item['videoInputIdx'] = idx
-        video_use_count[idx] = video_use_count.get(idx, 0) + 1
-    for aj in audio_jobs:
-        idx = ensure_input(aj['source']['id'], aj['source']['path'])
-        aj['audioInputIdx'] = idx
-        audio_use_count[idx] = audio_use_count.get(idx, 0) + 1
-
-    filter_lines = []
-    video_pad_cursor = {}
-    audio_pad_cursor = {}
-
-    for idx, count in video_use_count.items():
-        if count > 1:
-            outs = ''.join('[vin_{}_{}]'.format(idx, k) for k in range(count))
-            filter_lines.append('[{}:v]split={}{}'.format(idx, count, outs))
-            video_pad_cursor[idx] = 0
-
-    for idx, count in audio_use_count.items():
-        if count > 1:
-            outs = ''.join('[ain_{}_{}]'.format(idx, k) for k in range(count))
-            filter_lines.append('[{}:a]asplit={}{}'.format(idx, count, outs))
-            audio_pad_cursor[idx] = 0
-
-    def next_video_pad(idx):
-        if video_use_count.get(idx, 0) > 1:
-            k = video_pad_cursor[idx]
-            video_pad_cursor[idx] = k + 1
-            return '[vin_{}_{}]'.format(idx, k)
-        return '[{}:v]'.format(idx)
-
-    def next_audio_pad(idx):
-        if audio_use_count.get(idx, 0) > 1:
-            k = audio_pad_cursor[idx]
-            audio_pad_cursor[idx] = k + 1
-            return '[ain_{}_{}]'.format(idx, k)
-        return '[{}:a]'.format(idx)
-
-    # Track 1 canonical video normalization & junction transitions graph
-    for i, clip in enumerate(t1_resolved):
-        idx = clip['videoInputIdx']
-        in_pad = next_video_pad(idx)
-        in_fps = 48 if clip['videoInputIs48'] else FPS
-        in_scale = 2 if clip['videoInputIs48'] else 1
-        parts = [
-            'fps={}'.format(in_fps),
-            'trim=start_frame={}:end_frame={}'.format(clip['inFrame'] * in_scale, clip['outFrame'] * in_scale),
-            'setpts=PTS-STARTPTS',
-        ]
-        if clip['reversed']:
-            parts.extend(['reverse', 'setpts=PTS-STARTPTS'])
-        if abs(clip['speed'] - 1.0) > 1e-4:
-            parts.append('setpts={:.6f}*PTS'.format(1.0 / clip['speed']))
-        if clip['mirrored']:
-            parts.append('hflip')
-        if clip['needsInlineMinterpolate']:
-            parts.append(
-                'minterpolate=fps=48:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff:scd_threshold=10'
-            )
-
-        exposure = clamp_color_grade(clip.get('exposure'))
-        saturation = clamp_color_grade(clip.get('saturation'))
-        contrast = clamp_color_grade(clip.get('contrast'))
-        hue = clamp_hue_grade(clip.get('hue'))
-        red = clamp_color_grade(clip.get('red'))
-        green = clamp_color_grade(clip.get('green'))
-        blue = clamp_color_grade(clip.get('blue'))
-
-        if exposure != 0:
-            exp_factor = '{:.3f}'.format(1.0 + exposure / 100.0)
-            parts.extend([
-                'format=yuv420p',
-                "lutyuv=y='clip(16+(val-16)*{},16,235)'".format(exp_factor),
-            ])
-        if contrast != 0 or saturation != 0:
-            con_factor = '{:.3f}'.format(1.0 + contrast / 100.0)
-            sat_factor = '{:.3f}'.format(1.0 + saturation / 100.0)
-            parts.append('eq=contrast={}:saturation={}'.format(con_factor, sat_factor))
-        if hue != 0:
-            parts.append('hue=h={}'.format(hue))
-        if red != 0 or green != 0 or blue != 0:
-            r_gain = max(0.0, 1.0 + red / 100.0)
-            g_gain = max(0.0, 1.0 + green / 100.0)
-            b_gain = max(0.0, 1.0 + blue / 100.0)
-            parts.extend([
-                'colorchannelmixer=rr={:.3f}:gg={:.3f}:bb={:.3f}'.format(r_gain, g_gain, b_gain),
-                'format=yuv420p',
-            ])
-
-        dur_out = clip['durationFrames'] * fps_mult
-        tail_pad = ((int(math.ceil(1.0 / clip['speed'])) + 1) if clip['speed'] < 1.0 else 1) * fps_mult
-        parts.extend([
-            'fps={}'.format(out_fps),
-            'scale={}:{}:flags=lanczos:force_original_aspect_ratio=decrease'.format(out_w, out_h),
-            'pad={}:{}:(ow-iw)/2:(oh-ih)/2:black'.format(out_w, out_h),
-            'setsar=1',
-            'format=yuv420p',
-            'tpad=stop_mode=clone:stop={}'.format(tail_pad),
-            'trim=start_frame=0:end_frame={}'.format(dur_out),
-            'setpts=PTS-STARTPTS',
-        ])
-
-        left_out = clip['leftTransitionFrames'] * fps_mult
-        right_out = clip['rightTransitionFrames'] * fps_mult
-        has_left = left_out > 0
-        has_right = right_out > 0
-        out_trans_i = junction_transitions[i] if i < len(junction_transitions) else None
-        has_fb_right = bool(out_trans_i and out_trans_i['type'] == 'fast_backward')
-        slice_count = (1 if has_left else 0) + 1 + (1 if has_right else 0) + (1 if has_fb_right else 0)
-
-        if slice_count == 1:
-            filter_lines.append('{}{}[v_body_{}]'.format(in_pad, ','.join(parts), i))
-            continue
-
-        norm_pad = '[v_norm_{}]'.format(i)
-        filter_lines.append('{}{}{}'.format(in_pad, ','.join(parts), norm_pad))
-
-        split_pads = []
-        if has_left:
-            split_pads.append('[vsp_l_{}]'.format(i))
-        split_pads.append('[vsp_b_{}]'.format(i))
-        if has_right:
-            split_pads.append('[vsp_r_{}]'.format(i))
-        if has_fb_right:
-            split_pads.append('[vsp_fb_{}]'.format(i))
-        filter_lines.append('{}split={}{}'.format(norm_pad, slice_count, ''.join(split_pads)))
-
-        left_end = left_out
-        right_start = dur_out - right_out
-
-        if has_left:
-            in_trans = junction_transitions[i - 1]
-            if in_trans and in_trans['type'] in FADE_TRANSITIONS:
-                fade_color = 'white' if in_trans['type'] == 'fade_white' else 'black'
-                ramp = left_end
-                filter_lines.append(
-                    '[vsp_l_{i}]trim=start_frame=0:end_frame={ramp},setpts=PTS-STARTPTS,'
-                    'tpad=start=1:start_mode=clone,fade=t=in:start_frame=0:nb_frames={nb}:color={color},'
-                    'trim=start_frame=1:end_frame={nb},setpts=PTS-STARTPTS[v_left_{i}]'.format(
-                        i=i, ramp=ramp, nb=ramp + 1, color=fade_color
-                    )
-                )
-            else:
-                filter_lines.append(
-                    '[vsp_l_{}]trim=start_frame=0:end_frame={},setpts=PTS-STARTPTS[v_left_{}]'.format(
-                        i, left_end, i
-                    )
-                )
-
-        filter_lines.append(
-            '[vsp_b_{}]trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS[v_body_{}]'.format(
-                i, left_end, right_start, i
-            )
-        )
-
-        if has_right:
-            if out_trans_i and out_trans_i['type'] in FADE_TRANSITIONS:
-                fade_color = 'white' if out_trans_i['type'] == 'fade_white' else 'black'
-                ramp = right_out
-                filter_lines.append(
-                    '[vsp_r_{i}]trim=start_frame={rs}:end_frame={dur},setpts=PTS-STARTPTS,'
-                    'tpad=start=1:start_mode=clone,fade=t=out:start_frame=0:nb_frames={nb}:color={color},'
-                    'trim=start_frame=1:end_frame={nb},setpts=PTS-STARTPTS[v_right_{i}]'.format(
-                        i=i, rs=right_start, dur=dur_out, nb=ramp + 1, color=fade_color
-                    )
-                )
-            else:
-                filter_lines.append(
-                    '[vsp_r_{}]trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS[v_right_{}]'.format(
-                        i, right_start, dur_out, i
-                    )
-                )
-
-        if has_fb_right:
-            fb_out = out_trans_i['rampFrames'] * fps_mult
-            fb_src_span = 4 * fb_out
-            fb_start = max(0, dur_out - fb_src_span)
-            filter_lines.append(
-                "[vsp_fb_{i}]trim=start_frame={fs}:end_frame={dur},setpts=PTS-STARTPTS,"
-                "reverse,setpts=PTS-STARTPTS,tmix=frames=3:weights='1 2 1',setpts=0.25*PTS,"
-                "fps={fps},trim=start_frame=0:end_frame={fout},setpts=PTS-STARTPTS[v_fb_{i}]".format(
-                    i=i, fs=fb_start, dur=dur_out, fps=out_fps, fout=fb_out
-                )
-            )
-
-    # Assemble ordered video segments across clips and junctions
-    v_concat_pads = []
-    for i in range(len(t1_resolved)):
-        if i > 0:
-            prev_trans = junction_transitions[i - 1]
-            if prev_trans and prev_trans['type'] in FADE_TRANSITIONS:
-                v_concat_pads.append('[v_left_{}]'.format(i))
-        v_concat_pads.append('[v_body_{}]'.format(i))
-        if i < len(t1_resolved) - 1:
-            next_trans = junction_transitions[i]
-            if next_trans and next_trans['type'] == 'transform':
-                filter_lines.append(
-                    "[v_right_{i}][v_left_{n}]blend=all_expr='(A+B)/2',setpts=PTS-STARTPTS[vtrans_{i}]".format(
-                        i=i, n=i + 1
-                    )
-                )
-                v_concat_pads.append('[vtrans_{}]'.format(i))
-            elif next_trans and next_trans['type'] in FADE_TRANSITIONS:
-                fade_color = 'white' if next_trans['type'] == 'fade_white' else 'black'
-                filter_lines.append(
-                    'color=c={}:s={}x{}:r={}:d=0.1,trim=start_frame=0:end_frame={},'
-                    'setpts=PTS-STARTPTS,setsar=1,format=yuv420p[vcenter_{}]'.format(
-                        fade_color, out_w, out_h, out_fps, fps_mult, i
-                    )
-                )
-                v_concat_pads.extend(['[v_right_{}]'.format(i), '[vcenter_{}]'.format(i)])
-            elif next_trans and next_trans['type'] in SLIDE_TRANSITIONS:
-                n_frames = next_trans['rampFrames'] * fps_mult
-                d1 = n_frames + 1
-                ease_expr = "if(lt((n+1)/{d1},0.5),4*pow((n+1)/{d1},3),1-pow(-2*(n+1)/{d1}+2,3)/2)".format(d1=d1)
-                nt_type = next_trans['type']
-                if nt_type == 'slide_left':
-                    filter_lines.append(
-                        "[v_right_{i}][v_left_{n}]hstack=inputs=2,crop=w={w}:h={h}:x='{w}*({ease})':y=0,setpts=PTS-STARTPTS[vtrans_{i}]".format(
-                            i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr
-                        )
-                    )
-                elif nt_type == 'slide_right':
-                    filter_lines.append(
-                        "[v_left_{n}][v_right_{i}]hstack=inputs=2,crop=w={w}:h={h}:x='{w}*(1-({ease}))':y=0,setpts=PTS-STARTPTS[vtrans_{i}]".format(
-                            i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr
-                        )
-                    )
-                elif nt_type == 'slide_up':
-                    filter_lines.append(
-                        "[v_right_{i}][v_left_{n}]vstack=inputs=2,crop=w={w}:h={h}:x=0:y='{h}*({ease})',setpts=PTS-STARTPTS[vtrans_{i}]".format(
-                            i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr
-                        )
-                    )
-                else:
-                    filter_lines.append(
-                        "[v_left_{n}][v_right_{i}]vstack=inputs=2,crop=w={w}:h={h}:x=0:y='{h}*(1-({ease}))',setpts=PTS-STARTPTS[vtrans_{i}]".format(
-                            i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr
-                        )
-                    )
-                v_concat_pads.append('[vtrans_{}]'.format(i))
-            elif next_trans and next_trans['type'] == 'fast_forward':
-                half_out = next_trans['rampFrames'] * fps_mult
-                filter_lines.append(
-                    "[v_right_{i}]tmix=frames=3:weights='1 2 1',setpts=0.25*PTS,fps={fps},trim=start_frame=0:end_frame={ho},setpts=PTS-STARTPTS[vff_a_{i}]".format(
-                        i=i, fps=out_fps, ho=half_out
-                    )
-                )
-                filter_lines.append(
-                    "[v_left_{n}]tmix=frames=3:weights='1 2 1',setpts=0.25*PTS,fps={fps},trim=start_frame=0:end_frame={ho},setpts=PTS-STARTPTS[vff_b_{i}]".format(
-                        i=i, n=i + 1, fps=out_fps, ho=half_out
-                    )
-                )
-                v_concat_pads.extend(['[vff_a_{}]'.format(i), '[vff_b_{}]'.format(i)])
-            elif next_trans and next_trans['type'] == 'fast_backward':
-                v_concat_pads.append('[v_fb_{}]'.format(i))
-
-    # Post-concat global Video Filters strip (Fog, Sepia, Black & White with 0-100% opacity)
     norm_filters = normalize_video_filters(project.get('filters'))
-    filter_by_op = {'fog': {}, 'sepia': {}, 'bw': {}}
-    for flt in norm_filters:
-        op = flt.get('opacity', 100)
-        if op <= 0:
-            continue
-        s_f = max(0, flt['startFrame'])
-        e_f = min(total_track1_frames, flt['startFrame'] + flt['durationFrames'])
-        if e_f <= s_f or total_track1_frames <= 0:
-            continue
-        t0 = s_f / float(FPS)
-        t1 = max(t0 + 0.001, (e_f - 0.05) / float(FPS))
-        filter_by_op[flt['type']].setdefault(op, []).append('between(t,{:.6f},{:.6f})'.format(t0, t1))
-
-    sepia_by_op = filter_by_op['sepia']
-    bw_by_op = filter_by_op['bw']
-    fog_by_op = filter_by_op['fog']
-    has_any_filter = bool(sepia_by_op or bw_by_op or fog_by_op)
-    v_concat_out = '[vout_raw]' if has_any_filter else '[vout]'
-
-    if len(v_concat_pads) == 1:
-        filter_lines.append('{}null{}'.format(v_concat_pads[0], v_concat_out))
-    else:
-        filter_lines.append('{}concat=n={}:v=1:a=0{}'.format(''.join(v_concat_pads), len(v_concat_pads), v_concat_out))
-
-    if has_any_filter:
-        fx_chain = []
-        for op, exprs in sepia_by_op.items():
-            expr = '+'.join(exprs)
-            if op == 100:
-                fx_chain.append("colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131:0:enable='{}'".format(expr))
-            else:
-                p = op / 100.0
-                fx_chain.append(
-                    "colorchannelmixer={rr:.3f}:{rg:.3f}:{rb:.3f}:0:{gr:.3f}:{gg:.3f}:{gb:.3f}:0:{br:.3f}:{bg:.3f}:{bb:.3f}:0:enable='{expr}'".format(
-                        rr=1.0 - p + 0.393 * p, rg=0.769 * p, rb=0.189 * p,
-                        gr=0.349 * p, gg=1.0 - p + 0.686 * p, gb=0.168 * p,
-                        br=0.272 * p, bg=0.534 * p, bb=1.0 - p + 0.131 * p,
-                        expr=expr,
-                    )
-                )
-        for op, exprs in bw_by_op.items():
-            expr = '+'.join(exprs)
-            if op == 100:
-                fx_chain.append("hue=s=0:enable='{}'".format(expr))
-            else:
-                fx_chain.append("hue=s={:.2f}:enable='{}'".format(max(0.0, 1.0 - op / 100.0), expr))
-        for op, exprs in fog_by_op.items():
-            expr = '+'.join(exprs)
-            p = op / 100.0
-            if op == 100:
-                fx_chain.append("eq=brightness=0.08:contrast=0.76:saturation=0.68:enable='{}'".format(expr))
-            else:
-                fx_chain.append(
-                    "eq=brightness={:.4f}:contrast={:.4f}:saturation={:.4f}:enable='{}'".format(
-                        0.08 * p, 1.0 - 0.24 * p, 1.0 - 0.32 * p, expr
-                    )
-                )
-        if fog_by_op:
-            filter_lines.append('[vout_raw]{},format=yuv420p[v_fog_base_0]'.format(','.join(fx_chain)))
-            fog_items = list(fog_by_op.items())
-            for k, (op, exprs) in enumerate(fog_items):
-                expr = '+'.join(exprs)
-                p = op / 100.0
-                veil_pad = 'v_fog_veil' if k == 0 else 'v_fog_veil_{}'.format(k)
-                in_pad = 'v_fog_base_{}'.format(k)
-                out_pad = 'vout' if k == len(fog_items) - 1 else 'v_fog_base_{}'.format(k + 1)
-                if op == 100:
-                    alpha_expr = "clip(255*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,165)"
-                else:
-                    max_a = max(1, js_round(165 * p))
-                    alpha_expr = "clip(255*{:.4f}*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,{})".format(p, max_a)
-                filter_lines.append(
-                    "color=c=black@0.0:s=160x90:r={fps}:d=0.1,format=rgba,"
-                    "geq=r='220':g='232':b='244':a='{alpha}',"
-                    "trim=start_frame=0:end_frame=1,scale={w}:{h}:flags=bilinear[{vp}]".format(
-                        fps=out_fps, alpha=alpha_expr, w=out_w, h=out_h, vp=veil_pad
-                    )
-                )
-                filter_lines.append("[{ip}][{vp}]overlay=0:0:repeatlast=1:enable='{expr}',format=yuv420p[{opad}]".format(
-                    ip=in_pad, vp=veil_pad, expr=expr, opad=out_pad
-                ))
-        else:
-            filter_lines.append('[vout_raw]{},format=yuv420p[vout]'.format(','.join(fx_chain)))
-
-    # Audio filter chains (48kHz stereo, exact sample trim, fades, adelay, amix + alimiter)
-    a_seg_pads = []
-    for j, aj in enumerate(audio_jobs):
-        idx = aj['audioInputIdx']
-        in_pad = next_audio_pad(idx)
-        out_pad = '[aseg_{}]'.format(j)
-
-        raw_sp = to_number(aj.get('speed'), 1.0)
-        sp = raw_sp if raw_sp > 0 else 1.0
-        start_sample = js_round((aj['inFrame'] / float(FPS)) * SAMPLE_RATE)
-        end_sample = max(start_sample + 1, js_round((aj['outFrame'] / float(FPS)) * SAMPLE_RATE))
-        clip_dur_sec = (aj['outFrame'] - aj['inFrame']) / float(FPS * sp)
-
-        fade_in = min(aj['fadeInSec'], clip_dur_sec)
-        fade_out = min(aj['fadeOutSec'], max(0.0, clip_dur_sec - fade_in))
-        raw_start_frame = aj['timelineStartFrame']
-
-        parts = [
-            'aresample={}'.format(SAMPLE_RATE),
-            'aformat=sample_fmts=fltp:channel_layouts=stereo',
-            'atrim=start_sample={}:end_sample={}'.format(start_sample, end_sample),
-            'asetpts=PTS-STARTPTS',
-        ]
-        if aj.get('mirrored'):
-            parts.append('pan=stereo|c0=c1|c1=c0')
-        if aj['reversed']:
-            parts.extend(['areverse', 'asetpts=PTS-STARTPTS'])
-        if abs(sp - 1.0) > 1e-4:
-            atempo_chain = build_atempo_chain(sp)
-            if atempo_chain:
-                parts.append(atempo_chain)
-        if abs(aj['volume'] - 1.0) > 1e-4:
-            parts.append('volume={:.3f}'.format(aj['volume']))
-        if fade_in > 0.001:
-            parts.append('afade=t=in:st=0:d={:.3f}'.format(fade_in))
-        if fade_out > 0.001:
-            fade_out_start = max(0.0, clip_dur_sec - fade_out)
-            parts.append('afade=t=out:st={:.3f}:d={:.3f}'.format(fade_out_start, fade_out))
-        if raw_start_frame < 0:
-            skip_sec = (-raw_start_frame) / float(FPS)
-            parts.extend(['atrim=start={:.6f}'.format(skip_sec), 'asetpts=PTS-STARTPTS'])
-        elif raw_start_frame > 0:
-            delay_ms = max(0, js_round((raw_start_frame / float(FPS)) * 1000.0))
-            if delay_ms > 0:
-                parts.append('adelay={}|{}'.format(delay_ms, delay_ms))
-
-        ff_bounds = aj.get('ffBounds')
-        if isinstance(ff_bounds, dict):
-            mute_exprs = []
-            mb_f = ff_bounds.get('muteBeforeFrame')
-            ma_f = ff_bounds.get('muteAfterFrame')
-            if mb_f is not None and mb_f > 0:
-                mute_exprs.append('lt(t,{:.6f})'.format(max(0.0, (mb_f - 0.05) / float(FPS))))
-            if ma_f is not None:
-                mute_exprs.append('gte(t,{:.6f})'.format(max(0.0, (ma_f - 0.05) / float(FPS))))
-            if mute_exprs:
-                parts.append("volume=0:enable='{}'".format('+'.join(mute_exprs)))
-
-        filter_lines.append('{}{}{}'.format(in_pad, ','.join(parts), out_pad))
-        a_seg_pads.append(out_pad)
-
-    if len(a_seg_pads) > 1:
-        filter_lines.append(
-            '{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,'
-            'alimiter=limit=0.98:level=disabled,atrim=0:{:.6f},asetpts=PTS-STARTPTS[aout]'.format(
-                ''.join(a_seg_pads), len(a_seg_pads), total_video_seconds
-            )
-        )
-    elif len(a_seg_pads) == 1:
-        filter_lines.append(
-            '{}alimiter=limit=0.98:level=disabled,atrim=0:{:.6f},asetpts=PTS-STARTPTS[aout]'.format(
-                a_seg_pads[0], total_video_seconds
-            )
-        )
 
     codec = 'h265' if options.get('codec') == 'h265' else 'h264'
     encoder_mode = 'software' if options.get('encoderMode') == 'software' else 'hardware'
@@ -3513,11 +3912,186 @@ def build_export_pipeline(project, paths_obj, options):
     out_filename = '{}_{}.mp4'.format(safe_base, timestamp)
     out_path = os.path.join(paths_obj['exportsDir'], out_filename)
 
-    filter_complex = ';'.join(filter_lines)
-    ffmpeg_args = ['-y', '-hide_banner']
-    for media_path in unique_input_paths:
-        ffmpeg_args.extend(['-i', media_path])
+    # Resolve 48 fps interpolation routing on Track 1 clips before chunk partitioning/hashing
+    rife_needed_by_clip = []
+    for clip in t1_resolved:
+        src = clip['source']
+        sid = src['id']
+        if target_fps == 48 and not is_source_natively_48fps(src):
+            cache_48 = get_source_48_cache_path(paths_obj, sid, interp_engine)
+            has_cached_48 = os.path.isfile(cache_48) and os.path.getsize(cache_48) > 0
+            if interp_engine == 'rife' and not has_cached_48:
+                if not (rife_path and rife_model_dir):
+                    raise ValueError(
+                        'RIFE AI interpolation is selected, but rife-ncnn-vulkan or a model directory '
+                        'was not found. Switch interpolation engine to FFmpeg Native or install RIFE.'
+                    )
+                clip['videoInputPath'] = cache_48
+                clip['videoInputIs48'] = True
+                clip['needsInlineMinterpolate'] = False
+                rife_needed_by_clip.append(True)
+            elif has_cached_48:
+                clip['videoInputPath'] = cache_48
+                clip['videoInputIs48'] = True
+                clip['needsInlineMinterpolate'] = False
+                rife_needed_by_clip.append(False)
+            else:
+                clip['videoInputPath'] = src['path']
+                clip['videoInputIs48'] = False
+                clip['needsInlineMinterpolate'] = True
+                rife_needed_by_clip.append(False)
+        elif target_fps == 48 and is_source_natively_48fps(src):
+            clip['videoInputPath'] = src['path']
+            clip['videoInputIs48'] = True
+            clip['needsInlineMinterpolate'] = False
+            rife_needed_by_clip.append(False)
+        else:
+            clip['videoInputPath'] = src['path']
+            clip['videoInputIs48'] = False
+            clip['needsInlineMinterpolate'] = False
+            rife_needed_by_clip.append(False)
 
+    target_chunk_sec = get_export_chunk_target_seconds()
+    target_chunk_frames = max(24, js_round(target_chunk_sec * FPS))
+    grace_chunk_frames = max(24, js_round(target_chunk_frames * 0.3))
+    max_chunk_clips = get_export_chunk_max_clips()
+    should_chunk = (total_track1_frames > target_chunk_frames) or (len(t1_resolved) > max_chunk_clips)
+
+    if should_chunk:
+        chunks = _partition_track1_into_chunks(
+            t1_resolved,
+            junction_transitions,
+            target_chunk_frames,
+            grace_chunk_frames,
+            max_chunk_clips,
+        )
+        if len(chunks) >= 2:
+            project_has_audio = len(audio_jobs) > 0
+            encoding_sig = {
+                'schema': EXPORT_CHUNK_CACHE_SCHEMA,
+                'outW': out_w,
+                'outH': out_h,
+                'outFps': out_fps,
+                'interpEngine': interp_engine,
+                'codec': codec,
+                'encoderUsed': video_codec_args[1],
+                'videoCodecArgs': video_codec_args,
+                'projectHasAudio': project_has_audio,
+            }
+            chunk_plans = []
+            rife_tasks = []
+            rife_seen_ids = set()
+
+            for ch in chunks:
+                local_filters = _slice_filters_for_window(norm_filters, ch['startFrame'], ch['endFrame'])
+                local_audio = _slice_audio_jobs_for_window(audio_jobs, ch['startFrame'], ch['endFrame'])
+                chunk_hash = _compute_export_chunk_hash(
+                    encoding_sig,
+                    ch['durationFrames'],
+                    ch['clips'],
+                    ch['junctionTransitions'],
+                    local_filters,
+                    local_audio,
+                )
+                cache_path = os.path.join(paths_obj['exportChunksDir'], 'chunk_{}.mov'.format(chunk_hash))
+                is_cached = os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0
+
+                if not is_cached:
+                    for c in ch['clips']:
+                        if target_fps == 48 and interp_engine == 'rife' and not is_source_natively_48fps(c['source']):
+                            sid = c['source']['id']
+                            cache_48 = c['videoInputPath']
+                            if not (os.path.isfile(cache_48) and os.path.getsize(cache_48) > 0) and sid not in rife_seen_ids:
+                                rife_seen_ids.add(sid)
+                                rife_tasks.append({
+                                    'sourceId': sid,
+                                    'sourcePath': c['source']['path'],
+                                    'cachePath': cache_48,
+                                    'cacheFile': os.path.basename(cache_48),
+                                })
+
+                seg_spec = _build_segment_ffmpeg_spec(
+                    ch['clips'],
+                    ch['junctionTransitions'],
+                    local_filters,
+                    local_audio,
+                    ch['durationFrames'],
+                    project_has_audio,
+                    out_w,
+                    out_h,
+                    out_fps,
+                    fps_mult,
+                    video_codec_args,
+                    audio_bitrate,
+                    mode='cache_chunk_mov',
+                )
+                chunk_plans.append({
+                    'index': ch['index'],
+                    'startFrame': ch['startFrame'],
+                    'endFrame': ch['endFrame'],
+                    'durationFrames': ch['durationFrames'],
+                    'durationSeconds': seg_spec['durationSeconds'],
+                    'hash': chunk_hash,
+                    'cachePath': cache_path,
+                    'isCached': is_cached,
+                    'inputArgs': seg_spec['inputArgs'],
+                    'filterComplex': seg_spec['filterComplex'],
+                    'tailArgs': seg_spec['tailArgs'],
+                })
+
+            return {
+                'chunked': True,
+                'chunkCount': len(chunk_plans),
+                'chunks': chunk_plans,
+                'projectHasAudio': project_has_audio,
+                'codec': codec,
+                'audioBitrate': audio_bitrate,
+                'outFilename': out_filename,
+                'outPath': out_path,
+                'totalVideoSeconds': total_video_seconds,
+                'encoderUsed': video_codec_args[1],
+                'targetFps': target_fps,
+                'interpolationEngine': interp_engine,
+                'rifeTasks': rife_tasks,
+                'pathsObj': paths_obj,
+            }
+
+    # Single-pass export for <= 5 min projects (or unsplittable single chunk)
+    rife_tasks = []
+    rife_seen_ids = set()
+    for clip, needs_rife in zip(t1_resolved, rife_needed_by_clip):
+        if needs_rife:
+            src = clip['source']
+            sid = src['id']
+            if sid not in rife_seen_ids:
+                rife_seen_ids.add(sid)
+                rife_tasks.append({
+                    'sourceId': sid,
+                    'sourcePath': src['path'],
+                    'cachePath': clip['videoInputPath'],
+                    'cacheFile': os.path.basename(clip['videoInputPath']),
+                })
+
+    local_filters = _slice_filters_for_window(norm_filters, 0, max(1, total_track1_frames))
+    local_audio = _slice_audio_jobs_for_window(audio_jobs, 0, max(1, total_track1_frames))
+    seg_spec = _build_segment_ffmpeg_spec(
+        t1_resolved,
+        junction_transitions,
+        local_filters,
+        local_audio,
+        max(1, total_track1_frames),
+        len(audio_jobs) > 0,
+        out_w,
+        out_h,
+        out_fps,
+        fps_mult,
+        video_codec_args,
+        audio_bitrate,
+        mode='final_mp4',
+    )
+
+    ffmpeg_args = list(seg_spec['inputArgs'])
+    filter_complex = seg_spec['filterComplex']
     filter_script_path = None
     if len(filter_complex) > 24000:
         os.makedirs(paths_obj['exportsDir'], exist_ok=True)
@@ -3527,23 +4101,12 @@ def build_export_pipeline(project, paths_obj, options):
         ffmpeg_args.extend([get_ffmpeg_filter_complex_file_flag(), filter_script_path])
     else:
         ffmpeg_args.extend(['-filter_complex', filter_complex])
-
-    ffmpeg_args.extend(['-map', '[vout]'])
-    if len(a_seg_pads) > 0:
-        ffmpeg_args.extend(['-map', '[aout]', '-c:a', 'aac', '-ar', str(SAMPLE_RATE), '-ac', '2', '-b:a', audio_bitrate])
-    else:
-        ffmpeg_args.append('-an')
-
-    ffmpeg_args.extend(video_codec_args)
-    ffmpeg_args.extend([
-        '-pix_fmt', 'yuv420p',
-        '-r', str(out_fps),
-        '-t', '{:.6f}'.format(total_video_seconds),
-        '-movflags', '+faststart',
-        out_path,
-    ])
+    ffmpeg_args.extend(seg_spec['tailArgs'])
+    ffmpeg_args.append(out_path)
 
     return {
+        'chunked': False,
+        'chunkCount': 0,
         'ffmpegArgs': ffmpeg_args,
         'outFilename': out_filename,
         'outPath': out_path,
@@ -3557,9 +4120,45 @@ def build_export_pipeline(project, paths_obj, options):
     }
 
 
-def _run_export_worker(job_id, plan):
+def _run_ffmpeg_monitored(job_id, ffmpeg_args, cancel_event, on_time_cb=None):
     stderr_tail = ''
+    proc = subprocess.Popen(
+        [ffmpeg_path] + ffmpeg_args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    _register_and_check_cancel_proc(job_id, proc, cancel_event)
+    carry = ''
+    while True:
+        chunk = proc.stderr.read(4096)
+        if not chunk:
+            break
+        text = chunk.decode('utf-8', errors='replace')
+        stderr_tail = (stderr_tail + text)[-6000:]
+        combined = carry + text
+        lines = re.split(r'\r\n|\r|\n', combined)
+        carry = lines.pop() if lines else ''
+        if on_time_cb:
+            for line in lines:
+                t = parse_ffmpeg_time_to_seconds(line)
+                if t is not None:
+                    on_time_cb(t)
+    if carry and on_time_cb:
+        t = parse_ffmpeg_time_to_seconds(carry)
+        if t is not None:
+            on_time_cb(t)
+
+    code = proc.wait()
+    _unregister_export_job_proc(job_id, proc)
+    if cancel_event is not None and cancel_event.is_set():
+        raise _ExportCancelledError('Export cancelled by user')
+    return code, stderr_tail
+
+
+def _run_export_worker(job_id, plan):
     cancel_event = None
+    temp_cleanup_paths = []
     with export_jobs_lock:
         rt = export_job_runtime.get(job_id)
         if rt is not None:
@@ -3568,11 +4167,10 @@ def _run_export_worker(job_id, plan):
         if cancel_event is not None and cancel_event.is_set():
             raise _ExportCancelledError('Export cancelled by user')
         rife_tasks = plan.get('rifeTasks') or []
-        ffmpeg_base_pct = 0
-        ffmpeg_span_pct = 100.0
+        is_chunked = bool(plan.get('chunked'))
+        ffmpeg_base_pct = (55 if is_chunked else 60) if rife_tasks else 0
+
         if rife_tasks:
-            ffmpeg_base_pct = 60
-            ffmpeg_span_pct = 40.0
             total_tasks = len(rife_tasks)
             for t_idx, task in enumerate(rife_tasks):
                 if cancel_event is not None and cancel_event.is_set():
@@ -3580,7 +4178,7 @@ def _run_export_worker(job_id, plan):
                 cache_path = task['cachePath']
                 if not (os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0):
                     def on_rife_pct(sub_pct, idx=t_idx):
-                        overall = min(59, js_round(((idx + (sub_pct / 100.0)) / float(total_tasks)) * 60.0))
+                        overall = min(ffmpeg_base_pct - 1, js_round(((idx + (sub_pct / 100.0)) / float(total_tasks)) * float(ffmpeg_base_pct)))
                         with export_jobs_lock:
                             job = export_jobs.get(job_id)
                             if job is not None and job.get('status') == 'running':
@@ -3598,7 +4196,7 @@ def _run_export_worker(job_id, plan):
                     )
                 if cancel_event is not None and cancel_event.is_set():
                     raise _ExportCancelledError('Export cancelled by user')
-                done_overall = min(60, js_round(((t_idx + 1) / float(total_tasks)) * 60.0))
+                done_overall = min(ffmpeg_base_pct, js_round(((t_idx + 1) / float(total_tasks)) * float(ffmpeg_base_pct)))
                 with export_jobs_lock:
                     job = export_jobs.get(job_id)
                     if job is not None and job.get('status') == 'running':
@@ -3608,41 +4206,174 @@ def _run_export_worker(job_id, plan):
         if cancel_event is not None and cancel_event.is_set():
             raise _ExportCancelledError('Export cancelled by user')
 
+        if is_chunked:
+            chunks = plan['chunks']
+            chunks_span_pct = 94.0 - float(ffmpeg_base_pct)
+            total_video_sec = max(0.001, float(plan['totalVideoSeconds']))
+            elapsed_video_sec = 0.0
+            reused_chunks = 0
+            chunks_dir = plan['pathsObj']['exportChunksDir']
+            exports_dir = plan['pathsObj']['exportsDir']
+            os.makedirs(chunks_dir, exist_ok=True)
+            os.makedirs(exports_dir, exist_ok=True)
+
+            for c_idx, ch in enumerate(chunks):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _ExportCancelledError('Export cancelled by user')
+
+                cache_path = ch['cachePath']
+                chunk_sec = float(ch['durationSeconds'])
+
+                if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
+                    try:
+                        os.utime(cache_path, None)
+                    except Exception:
+                        pass
+                    reused_chunks += 1
+                    elapsed_video_sec += chunk_sec
+                    pct = min(94, js_round(ffmpeg_base_pct + (min(total_video_sec, elapsed_video_sec) / total_video_sec) * chunks_span_pct))
+                    with export_jobs_lock:
+                        job = export_jobs.get(job_id)
+                        if job is not None and job.get('status') == 'running':
+                            job['stage'] = 'encoding'
+                            job['currentChunk'] = c_idx + 1
+                            job['reusedChunks'] = reused_chunks
+                            job['percent'] = max(job['percent'], pct)
+                    continue
+
+                with export_jobs_lock:
+                    job = export_jobs.get(job_id)
+                    if job is not None and job.get('status') == 'running':
+                        job['stage'] = 'encoding'
+                        job['currentChunk'] = c_idx + 1
+                        job['reusedChunks'] = reused_chunks
+                        job['percent'] = max(job['percent'], ffmpeg_base_pct)
+
+                tmp_chunk_path = os.path.join(
+                    chunks_dir,
+                    'chunk_{}.tmp.{}.{}.mov'.format(ch['hash'], job_id, c_idx),
+                )
+                temp_cleanup_paths.append(tmp_chunk_path)
+                chunk_filter_path = None
+                chunk_args = list(ch['inputArgs'])
+                fc = ch['filterComplex']
+                if len(fc) > 24000:
+                    chunk_filter_path = os.path.join(exports_dir, '.filter_{}_c{}.txt'.format(job_id, c_idx))
+                    with open(chunk_filter_path, 'w', encoding='utf-8', newline='\n') as f:
+                        f.write(fc)
+                    temp_cleanup_paths.append(chunk_filter_path)
+                    chunk_args.extend([get_ffmpeg_filter_complex_file_flag(), chunk_filter_path])
+                else:
+                    chunk_args.extend(['-filter_complex', fc])
+                chunk_args.extend(ch['tailArgs'])
+                chunk_args.append(tmp_chunk_path)
+
+                def on_chunk_time(t, base_sec=elapsed_video_sec, c_dur=chunk_sec):
+                    cur_total = base_sec + min(c_dur, max(0.0, t))
+                    sub = min(1.0, max(0.0, cur_total / total_video_sec))
+                    pct = min(94, js_round(ffmpeg_base_pct + sub * chunks_span_pct))
+                    with export_jobs_lock:
+                        job = export_jobs.get(job_id)
+                        if job is not None and job.get('status') == 'running':
+                            job['percent'] = max(job['percent'], pct)
+
+                code, stderr_tail = _run_ffmpeg_monitored(job_id, chunk_args, cancel_event, on_time_cb=on_chunk_time)
+                if chunk_filter_path and os.path.exists(chunk_filter_path):
+                    try:
+                        os.unlink(chunk_filter_path)
+                    except Exception:
+                        pass
+
+                if code != 0 or not os.path.isfile(tmp_chunk_path) or os.path.getsize(tmp_chunk_path) == 0:
+                    if os.path.exists(tmp_chunk_path):
+                        try:
+                            os.unlink(tmp_chunk_path)
+                        except Exception:
+                            pass
+                    tail_lines = re.split(r'\r?\n', stderr_tail.strip())
+                    err_msg = '\n'.join(tail_lines[-6:]).strip() or 'FFmpeg exited with code {}'.format(code)
+                    raise RuntimeError('Part {}/{} failed: {}'.format(c_idx + 1, len(chunks), err_msg))
+
+                os.replace(tmp_chunk_path, cache_path)
+                elapsed_video_sec += chunk_sec
+                done_pct = min(94, js_round(ffmpeg_base_pct + (min(total_video_sec, elapsed_video_sec) / total_video_sec) * chunks_span_pct))
+                with export_jobs_lock:
+                    job = export_jobs.get(job_id)
+                    if job is not None and job.get('status') == 'running':
+                        job['percent'] = max(job['percent'], done_pct)
+
+            if cancel_event is not None and cancel_event.is_set():
+                raise _ExportCancelledError('Export cancelled by user')
+
+            with export_jobs_lock:
+                job = export_jobs.get(job_id)
+                if job is not None and job.get('status') == 'running':
+                    job['stage'] = 'concat'
+                    job['reusedChunks'] = reused_chunks
+                    job['percent'] = max(job['percent'], 94)
+
+            concat_list_path = os.path.join(exports_dir, '.concat_{}.txt'.format(job_id))
+            with open(concat_list_path, 'w', encoding='utf-8', newline='\n') as f:
+                for ch in chunks:
+                    f.write(_format_ffmpeg_concat_line(ch['cachePath']))
+            temp_cleanup_paths.append(concat_list_path)
+
+            concat_args = [
+                '-y', '-hide_banner',
+                '-f', 'concat', '-safe', '0',
+                '-i', concat_list_path,
+                '-map', '0:v:0',
+                '-c:v', 'copy',
+            ]
+            if plan['codec'] == 'h265':
+                concat_args.extend(['-tag:v', 'hvc1'])
+            if plan['projectHasAudio']:
+                concat_args.extend([
+                    '-map', '0:a:0',
+                    '-c:a', 'aac',
+                    '-ar', str(SAMPLE_RATE),
+                    '-ac', '2',
+                    '-b:a', plan['audioBitrate'],
+                ])
+            else:
+                concat_args.append('-an')
+            concat_args.extend(['-movflags', '+faststart', plan['outPath']])
+
+            def on_concat_time(t):
+                sub = min(1.0, max(0.0, t / total_video_sec))
+                pct = min(99, 94 + js_round(sub * 5.0))
+                with export_jobs_lock:
+                    job = export_jobs.get(job_id)
+                    if job is not None and job.get('status') == 'running':
+                        job['percent'] = max(job['percent'], pct)
+
+            code, stderr_tail = _run_ffmpeg_monitored(job_id, concat_args, cancel_event, on_time_cb=on_concat_time)
+            with export_jobs_lock:
+                job = export_jobs.get(job_id)
+                if job is not None:
+                    if code == 0 and os.path.exists(plan['outPath']):
+                        job['status'] = 'completed'
+                        job['stage'] = 'completed'
+                        job['percent'] = 100
+                        job['reusedChunks'] = reused_chunks
+                        job['completedAt'] = iso_now()
+                    else:
+                        job['status'] = 'failed'
+                        job['stage'] = 'failed'
+                        tail_lines = re.split(r'\r?\n', stderr_tail.strip())
+                        job['error'] = '\n'.join(tail_lines[-6:]).strip() or 'FFmpeg concat exited with code {}'.format(code)
+            return
+
+        # Single-pass worker
+        ffmpeg_span_pct = float(100 - ffmpeg_base_pct)
         with export_jobs_lock:
             job = export_jobs.get(job_id)
             if job is not None:
                 job['stage'] = 'encoding'
                 job['percent'] = max(job['percent'], ffmpeg_base_pct)
 
-        proc = subprocess.Popen(
-            [ffmpeg_path] + plan['ffmpegArgs'],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        _register_and_check_cancel_proc(job_id, proc, cancel_event)
-        carry = ''
-        while True:
-            chunk = proc.stderr.read(4096)
-            if not chunk:
-                break
-            text = chunk.decode('utf-8', errors='replace')
-            stderr_tail = (stderr_tail + text)[-6000:]
-            combined = carry + text
-            lines = re.split(r'\r\n|\r|\n', combined)
-            carry = lines.pop() if lines else ''
-            for line in lines:
-                t = parse_ffmpeg_time_to_seconds(line)
-                if t is not None and plan['totalVideoSeconds'] > 0:
-                    sub = min(1.0, max(0.0, t / plan['totalVideoSeconds']))
-                    pct = min(99, js_round(ffmpeg_base_pct + sub * ffmpeg_span_pct))
-                    with export_jobs_lock:
-                        job = export_jobs.get(job_id)
-                        if job is not None and job.get('status') == 'running':
-                            job['percent'] = max(job['percent'], pct)
-        if carry:
-            t = parse_ffmpeg_time_to_seconds(carry)
-            if t is not None and plan['totalVideoSeconds'] > 0:
+        def on_single_time(t):
+            if plan['totalVideoSeconds'] > 0:
                 sub = min(1.0, max(0.0, t / plan['totalVideoSeconds']))
                 pct = min(99, js_round(ffmpeg_base_pct + sub * ffmpeg_span_pct))
                 with export_jobs_lock:
@@ -3650,11 +4381,7 @@ def _run_export_worker(job_id, plan):
                     if job is not None and job.get('status') == 'running':
                         job['percent'] = max(job['percent'], pct)
 
-        code = proc.wait()
-        _unregister_export_job_proc(job_id, proc)
-        if cancel_event is not None and cancel_event.is_set():
-            raise _ExportCancelledError('Export cancelled by user')
-
+        code, stderr_tail = _run_ffmpeg_monitored(job_id, plan['ffmpegArgs'], cancel_event, on_time_cb=on_single_time)
         with export_jobs_lock:
             job = export_jobs.get(job_id)
             if job is not None:
@@ -3711,6 +4438,12 @@ def _run_export_worker(job_id, plan):
                 os.unlink(fsp)
             except Exception:
                 pass
+        for tp in temp_cleanup_paths:
+            if tp and os.path.exists(tp):
+                try:
+                    os.unlink(tp)
+                except Exception:
+                    pass
         with export_jobs_lock:
             export_job_runtime.pop(job_id, None)
 
@@ -6962,6 +7695,10 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 'targetFps': plan['targetFps'],
                 'interpolationEngine': plan['interpolationEngine'],
                 'totalSeconds': plan['totalVideoSeconds'],
+                'chunked': bool(plan.get('chunked')),
+                'chunkCount': int(plan.get('chunkCount') or 0),
+                'currentChunk': 0,
+                'reusedChunks': 0,
                 'error': None,
                 'logs': [],
                 'startedAt': iso_now(),

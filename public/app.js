@@ -109,7 +109,7 @@
 
   const state = {
     systemStatus: {
-      version: '1.5.12',
+      version: '1.5.13',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -122,7 +122,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.5.12',
+    appVersion: '1.5.13',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -8944,7 +8944,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.5.12').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.5.13').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -10966,13 +10966,25 @@
         }
       }
 
-      const fpsLabel = job.targetFps === 48 ? '48 fps ' : '';
-      el.exportStatusText.textContent =
-        state.activeExportJob?.cancelling || job.status === 'cancelling'
-          ? 'Cancelling export...'
-          : job.stage === 'rife'
-            ? `RIFE AI interpolating clips (${job.percent || 0}%)...`
-            : `Rendering ${fpsLabel}(${job.encoderUsed})...`;
+      const formatExportStatus = (j) => {
+        if (state.activeExportJob?.cancelling || j.status === 'cancelling') {
+          return 'Cancelling export...';
+        }
+        if (j.stage === 'rife') {
+          return `RIFE AI interpolating clips (${j.percent || 0}%)...`;
+        }
+        const reusedNote = j.reusedChunks > 0 ? ` (${j.reusedChunks} cached)` : '';
+        if (j.stage === 'concat') {
+          return `Joining ${j.chunkCount} parts into final MP4${reusedNote}...`;
+        }
+        const fpsLabel = j.targetFps === 48 ? '48 fps ' : '';
+        if (j.chunked && j.chunkCount > 1) {
+          return `Rendering part ${j.currentChunk || 1}/${j.chunkCount}${reusedNote} ${fpsLabel}(${j.encoderUsed})...`;
+        }
+        return `Rendering ${fpsLabel}(${j.encoderUsed})...`;
+      };
+
+      el.exportStatusText.textContent = formatExportStatus(job);
 
       if (state.exportPollTimer) clearInterval(state.exportPollTimer);
       state.exportPollTimer = setInterval(async () => {
@@ -10983,11 +10995,7 @@
           el.exportProgressBar.style.width = `${j.percent}%`;
 
           if (j.status === 'running') {
-            el.exportStatusText.textContent = state.activeExportJob?.cancelling
-              ? 'Cancelling export...'
-              : j.stage === 'rife'
-                ? `RIFE AI interpolating clips (${j.percent}%)...`
-                : `Rendering ${j.targetFps === 48 ? '48 fps ' : ''}(${j.encoderUsed})...`;
+            el.exportStatusText.textContent = formatExportStatus(j);
           } else if (j.status === 'cancelling') {
             if (state.activeExportJob) state.activeExportJob.cancelling = true;
             syncExportModalRunningUI(true);
@@ -10999,7 +11007,9 @@
             state.exportPollTimer = null;
             state.activeExportJob = null;
             closeCancelExportConfirmModal();
-            el.exportStatusText.textContent = 'Export complete!';
+            el.exportStatusText.textContent = j.chunked
+              ? `Export complete! (${j.chunkCount} parts${j.reusedChunks > 0 ? `, ${j.reusedChunks} reused from cache` : ''})`
+              : 'Export complete!';
             el.exportDownloadLink.href = `/api/projects/${activeProjectId}/exports/file/${encodeURIComponent(j.filename)}`;
             el.exportSavedPathNote.textContent = `Saved in project exports/${j.filename}`;
             el.exportDoneActions.classList.remove('hidden');

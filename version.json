@@ -1,11 +1,22 @@
 {
-  "version": "1.5.12",
+  "version": "1.5.13",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.13",
+      "type": "tiny",
+      "date": "2026-12-12",
+      "title": "5-Minute Segmented Export With Cached Chunk Reuse",
+      "changes": [
+        "Automatically splits projects longer than 5 minutes (or over 30 Video Track clips) into ~5-minute chunks rendered cleanly at transition-free junctions or safe clip bodies, avoiding macOS open-file and encoder session limits",
+        "Persists rendered 5-minute intermediate chunks inside each project's cache/export_chunks/ folder keyed by content-hashed chunk-relative timeline, media, effects, audio, and export settings so unchanged segments are reused automatically on future exports",
+        "Stitches cached and newly rendered parts into the final MP4 with lossless video copy (-c:v copy) and continuous AAC audio encoding, and reports multi-part progress and cache reuse in both server.py and server.js"
+      ]
+    },
     {
       "version": "1.5.12",
       "type": "tiny",

@@ -37,6 +37,9 @@ const ALLOWED_VIDEO_FILTERS = new Set(['fog', 'sepia', 'bw']);
 const ALLOWED_TARGET_FPS = new Set([24, 48]);
 const ALLOWED_INTERP_ENGINES = new Set(['ffmpeg', 'rife']);
 const DEFAULT_RIFE_CHUNK_FRAMES = 72;
+const EXPORT_CHUNK_CACHE_SCHEMA = 1;
+const DEFAULT_EXPORT_CHUNK_SECONDS = 300;
+const DEFAULT_EXPORT_CHUNK_MAX_CLIPS = 30;
 const VERSION_FILE = path.join(__dirname, 'version.json');
 const REMOTE_VERSION_URL = 'https://raw.githubusercontent.com/archpawell/gCut/main/version.json';
 const TOOL_SLOTS = ['ffmpeg', 'ffprobe', 'demucs', 'matchering', 'vst3_dir', 'au_dir'];
@@ -1168,6 +1171,7 @@ function getProjectPaths(projectId) {
     jsonFile: path.join(root, 'project.json'),
     sourcesDir: path.join(root, 'sources'),
     cacheDir: path.join(root, 'cache'),
+    exportChunksDir: path.join(root, 'cache', 'export_chunks'),
     exportsDir: path.join(root, 'exports'),
   };
 }
@@ -1176,6 +1180,7 @@ function ensureProjectDirs(pathsObj) {
   fs.mkdirSync(pathsObj.root, { recursive: true });
   fs.mkdirSync(pathsObj.sourcesDir, { recursive: true });
   fs.mkdirSync(pathsObj.cacheDir, { recursive: true });
+  fs.mkdirSync(pathsObj.exportChunksDir, { recursive: true });
   fs.mkdirSync(pathsObj.exportsDir, { recursive: true });
 }
 
@@ -1942,7 +1947,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.5.12',
+    version: '1.5.13',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -1950,7 +1955,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.5.12').replace(/^v/i, '').trim() || '1.5.12';
+        const version = String(data.version || '1.5.13').replace(/^v/i, '').trim() || '1.5.13';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -4673,6 +4678,861 @@ function parseFfmpegTimeToSeconds(line) {
   return hours * 3600 + mins * 60 + secs;
 }
 
+function getExportChunkTargetSeconds() {
+  const raw = String(process.env.GCUT_EXPORT_CHUNK_SECONDS || '').trim();
+  if (raw) {
+    const v = Number(raw);
+    if (Number.isFinite(v) && v >= 2) return v;
+  }
+  return DEFAULT_EXPORT_CHUNK_SECONDS;
+}
+
+function getExportChunkMaxClips() {
+  const raw = String(process.env.GCUT_EXPORT_CHUNK_MAX_CLIPS || '').trim();
+  if (raw) {
+    const v = parseInt(raw, 10);
+    if (Number.isFinite(v) && v >= 2) return v;
+  }
+  return DEFAULT_EXPORT_CHUNK_MAX_CLIPS;
+}
+
+function getFileStatSig(filePath) {
+  try {
+    const st = fs.statSync(String(filePath), { bigint: true });
+    return [Number(st.size), st.mtimeNs ? st.mtimeNs.toString() : String(Math.round(Number(st.mtimeMs) * 1e6))];
+  } catch {
+    return null;
+  }
+}
+
+function formatFfmpegConcatLine(filePath) {
+  let absP = path.resolve(String(filePath));
+  if (process.platform === 'win32') {
+    absP = absP.replace(/\\/g, '/');
+  }
+  const escaped = absP.replace(/'/g, "'\\''");
+  return `file '${escaped}'\n`;
+}
+
+function canonicalJsonStringify(val) {
+  if (val === null || typeof val !== 'object') {
+    return JSON.stringify(val);
+  }
+  if (Array.isArray(val)) {
+    return `[${val.map((item) => (item === undefined ? 'null' : canonicalJsonStringify(item))).join(',')}]`;
+  }
+  const keys = Object.keys(val).sort();
+  const parts = [];
+  for (const k of keys) {
+    if (val[k] === undefined) continue;
+    parts.push(`${JSON.stringify(k)}:${canonicalJsonStringify(val[k])}`);
+  }
+  return `{${parts.join(',')}}`;
+}
+
+function splitResolvedClipAtBodyFrame(clip, splitLocalFrame) {
+  const dur = clip.durationFrames;
+  const leftTf = clip.leftTransitionFrames || 0;
+  const rightTf = clip.rightTransitionFrames || 0;
+  if (!(leftTf < splitLocalFrame && splitLocalFrame < dur - rightTf)) {
+    throw new Error(`Cannot split clip inside transition or out of bounds (${splitLocalFrame} vs [${leftTf}..${dur - rightTf}])`);
+  }
+  const leftClip = { ...clip };
+  const rightClip = { ...clip };
+
+  if (Math.abs(clip.speed - 1) <= 1e-4 && !clip.needsInlineMinterpolate && (clip.postTrimStart === undefined || clip.postTrimStart === null)) {
+    const inF = clip.inFrame;
+    const outF = clip.outFrame;
+    if (clip.reversed) {
+      const midF = outF - splitLocalFrame;
+      leftClip.inFrame = midF;
+      leftClip.outFrame = outF;
+      rightClip.inFrame = inF;
+      rightClip.outFrame = midF;
+    } else {
+      const midF = inF + splitLocalFrame;
+      leftClip.inFrame = inF;
+      leftClip.outFrame = midF;
+      rightClip.inFrame = midF;
+      rightClip.outFrame = outF;
+    }
+  } else {
+    const origDur = clip.origDurationFrames || dur;
+    const baseStart = clip.postTrimStart || 0;
+    const baseEnd = clip.postTrimEnd || origDur;
+    leftClip.origDurationFrames = origDur;
+    leftClip.postTrimStart = baseStart;
+    leftClip.postTrimEnd = baseStart + splitLocalFrame;
+    rightClip.origDurationFrames = origDur;
+    rightClip.postTrimStart = baseStart + splitLocalFrame;
+    rightClip.postTrimEnd = baseEnd;
+  }
+
+  leftClip.durationFrames = splitLocalFrame;
+  leftClip.rightTransitionFrames = 0;
+
+  rightClip.timelineStartFrame = clip.timelineStartFrame + splitLocalFrame;
+  rightClip.durationFrames = dur - splitLocalFrame;
+  rightClip.leftTransitionFrames = 0;
+
+  return [leftClip, rightClip];
+}
+
+function partitionTrack1IntoChunks(t1Resolved, junctionTransitions, targetFrames, graceFrames, maxClips) {
+  if (!Array.isArray(t1Resolved) || t1Resolved.length === 0) return [];
+  const workClips = t1Resolved.map((c) => ({ ...c }));
+  const workTrans = junctionTransitions.map((t) => (t ? { ...t } : null));
+  const maxSpan = targetFrames + graceFrames;
+
+  const chunks = [];
+  let startIdx = 0;
+  while (startIdx < workClips.length) {
+    const chunkStartFrame = workClips[startIdx].timelineStartFrame;
+    let bestCleanEnd = null;
+    let graceCleanEnd = null;
+    let overflowIdx = null;
+
+    for (let i = startIdx; i < workClips.length; i += 1) {
+      const c = workClips[i];
+      const clipEnd = c.timelineStartFrame + c.durationFrames;
+      const span = clipEnd - chunkStartFrame;
+      const cnt = i - startIdx + 1;
+      const isLast = i === workClips.length - 1;
+      const hasTransRight = !isLast && Boolean(workTrans[i]);
+
+      if (span <= targetFrames && cnt <= maxClips) {
+        if (!hasTransRight) bestCleanEnd = i;
+      } else if (span <= maxSpan && cnt <= maxClips) {
+        if (!hasTransRight) {
+          if (graceCleanEnd === null) {
+            graceCleanEnd = i;
+          } else {
+            const prevEnd = workClips[graceCleanEnd].timelineStartFrame + workClips[graceCleanEnd].durationFrames;
+            if (Math.abs(span - targetFrames) < Math.abs((prevEnd - chunkStartFrame) - targetFrames)) {
+              graceCleanEnd = i;
+            }
+          }
+        }
+      } else {
+        overflowIdx = i;
+        break;
+      }
+    }
+
+    let chosenEnd = bestCleanEnd !== null ? bestCleanEnd : graceCleanEnd;
+    if (chosenEnd === null) {
+      if (overflowIdx !== null) {
+        let splitCandidateIdx = overflowIdx;
+        let cCand = workClips[splitCandidateIdx];
+        let leftMin = cCand.timelineStartFrame + (cCand.leftTransitionFrames || 0) + 1;
+        let rightMax = cCand.timelineStartFrame + cCand.durationFrames - (cCand.rightTransitionFrames || 0) - 1;
+
+        if (splitCandidateIdx > startIdx && rightMax < leftMin) {
+          for (let backIdx = overflowIdx - 1; backIdx >= startIdx; backIdx -= 1) {
+            const cb = workClips[backIdx];
+            const lm = cb.timelineStartFrame + (cb.leftTransitionFrames || 0) + 1;
+            const rm = cb.timelineStartFrame + cb.durationFrames - (cb.rightTransitionFrames || 0) - 1;
+            if (lm <= rm) {
+              splitCandidateIdx = backIdx;
+              cCand = cb;
+              leftMin = lm;
+              rightMax = rm;
+              break;
+            }
+          }
+        }
+
+        if (leftMin <= rightMax) {
+          const desiredGlobal = chunkStartFrame + targetFrames;
+          const splitGlobal = Math.max(leftMin, Math.min(rightMax, desiredGlobal));
+          const splitLocal = splitGlobal - cCand.timelineStartFrame;
+          const [leftClip, rightClip] = splitResolvedClipAtBodyFrame(cCand, splitLocal);
+          workClips.splice(splitCandidateIdx, 1, leftClip, rightClip);
+          workTrans.splice(splitCandidateIdx, 0, null);
+          chosenEnd = splitCandidateIdx;
+        } else {
+          chosenEnd = overflowIdx;
+          while (chosenEnd < workClips.length - 1 && workTrans[chosenEnd]) {
+            chosenEnd += 1;
+          }
+        }
+      } else {
+        chosenEnd = workClips.length - 1;
+      }
+    }
+
+    const chunkClips = [];
+    for (let idx = startIdx; idx <= chosenEnd; idx += 1) {
+      chunkClips.push({
+        ...workClips[idx],
+        localStartFrame: workClips[idx].timelineStartFrame - chunkStartFrame,
+      });
+    }
+    const chunkTrans = [];
+    for (let idx = startIdx; idx < chosenEnd; idx += 1) {
+      chunkTrans.push(workTrans[idx]);
+    }
+    const lastC = workClips[chosenEnd];
+    const chunkEndFrame = lastC.timelineStartFrame + lastC.durationFrames;
+    chunks.push({
+      index: chunks.length,
+      clips: chunkClips,
+      junctionTransitions: chunkTrans,
+      startFrame: chunkStartFrame,
+      endFrame: chunkEndFrame,
+      durationFrames: Math.max(1, chunkEndFrame - chunkStartFrame),
+    });
+    startIdx = chosenEnd + 1;
+  }
+
+  return chunks;
+}
+
+function sliceAudioJobsForWindow(audioJobs, windowStartFrame, windowEndFrame) {
+  const chunkFrames = Math.max(1, windowEndFrame - windowStartFrame);
+  const samplesPerFrame = Math.floor(SAMPLE_RATE / FPS);
+  const sliced = [];
+  for (const aj of audioJobs) {
+    const rawSp = Number(aj.speed);
+    const sp = Number.isFinite(rawSp) && rawSp > 0 ? rawSp : 1;
+    const clipTotalSamples = Math.max(1, Math.round(((aj.outFrame - aj.inFrame) / (FPS * sp)) * SAMPLE_RATE));
+    const localStart = aj.timelineStartFrame - windowStartFrame;
+    if (localStart >= chunkFrames) continue;
+    if (localStart < 0) {
+      const skipSamples = (-localStart) * samplesPerFrame;
+      if (skipSamples >= clipTotalSamples) continue;
+    }
+
+    const localAj = { ...aj, localStartFrame: localStart };
+    if (aj.ffBounds && typeof aj.ffBounds === 'object') {
+      const mb = aj.ffBounds.muteBeforeFrame;
+      const ma = aj.ffBounds.muteAfterFrame;
+      const mbLoc = mb !== null && mb !== undefined ? mb - windowStartFrame : null;
+      const maLoc = ma !== null && ma !== undefined ? ma - windowStartFrame : null;
+      const newMb = mbLoc !== null && mbLoc > 0 ? mbLoc : null;
+      const newMa = maLoc !== null && maLoc < chunkFrames ? maLoc : null;
+      if (newMb !== null || newMa !== null) {
+        localAj.ffBounds = {
+          muteBeforeFrame: newMb !== null ? Math.max(0, Math.min(chunkFrames, newMb)) : null,
+          muteAfterFrame: newMa !== null ? Math.max(0, Math.min(chunkFrames, newMa)) : null,
+        };
+      } else {
+        localAj.ffBounds = null;
+      }
+    }
+    sliced.push(localAj);
+  }
+  return sliced;
+}
+
+function sliceFiltersForWindow(normFilters, windowStartFrame, windowEndFrame) {
+  const chunkFrames = Math.max(1, windowEndFrame - windowStartFrame);
+  const localFilters = [];
+  for (const flt of normFilters) {
+    const op = Number.isFinite(flt.opacity) ? flt.opacity : 100;
+    if (op <= 0) continue;
+    const sF = Math.max(0, flt.startFrame - windowStartFrame);
+    const eF = Math.min(chunkFrames, flt.startFrame + flt.durationFrames - windowStartFrame);
+    if (eF <= sF) continue;
+    localFilters.push({ type: flt.type, opacity: op, startFrame: sF, endFrame: eF });
+  }
+  return localFilters;
+}
+
+function computeExportChunkHash(encodingSig, chunkDurationFrames, chunkClips, chunkTransitions, localFilters, localAudioJobs) {
+  const videoSig = chunkClips.map((c) => {
+    const srcPath = c.source?.path || '';
+    return {
+      sourcePath: srcPath ? path.resolve(String(srcPath)) : '',
+      sourceStat: getFileStatSig(srcPath),
+      inFrame: c.inFrame,
+      outFrame: c.outFrame,
+      speed: Number(Number(c.speed).toFixed(6)),
+      reversed: Boolean(c.reversed),
+      mirrored: Boolean(c.mirrored),
+      exposure: clampColorGrade(c.exposure),
+      saturation: clampColorGrade(c.saturation),
+      contrast: clampColorGrade(c.contrast),
+      hue: clampHueGrade(c.hue),
+      red: clampColorGrade(c.red),
+      green: clampColorGrade(c.green),
+      blue: clampColorGrade(c.blue),
+      durationFrames: c.durationFrames,
+      origDurationFrames: c.origDurationFrames ?? null,
+      postTrimStart: c.postTrimStart ?? null,
+      postTrimEnd: c.postTrimEnd ?? null,
+      leftTransitionFrames: c.leftTransitionFrames || 0,
+      rightTransitionFrames: c.rightTransitionFrames || 0,
+      videoInputIs48: Boolean(c.videoInputIs48),
+      needsInlineMinterpolate: Boolean(c.needsInlineMinterpolate),
+    };
+  });
+
+  const transSig = chunkTransitions.map((t) => (t ? { type: t.type, rampFrames: t.rampFrames } : null));
+  const filtersSig = localFilters.map((f) => ({
+    type: f.type,
+    opacity: f.opacity,
+    startFrame: f.startFrame,
+    endFrame: f.endFrame,
+  }));
+  const audioSig = localAudioJobs.map((aj) => {
+    const srcPath = aj.source?.path || '';
+    return {
+      sourcePath: srcPath ? path.resolve(String(srcPath)) : '',
+      sourceStat: getFileStatSig(srcPath),
+      inFrame: aj.inFrame,
+      outFrame: aj.outFrame,
+      speed: Number(Number(aj.speed).toFixed(6)),
+      reversed: Boolean(aj.reversed),
+      mirrored: Boolean(aj.mirrored),
+      volume: Number(Number(aj.volume).toFixed(4)),
+      fadeInSec: Number(Number(aj.fadeInSec).toFixed(4)),
+      fadeOutSec: Number(Number(aj.fadeOutSec).toFixed(4)),
+      localStartFrame: aj.localStartFrame !== undefined ? aj.localStartFrame : aj.timelineStartFrame || 0,
+      ffBounds: aj.ffBounds || null,
+    };
+  });
+
+  const payload = {
+    encoding: encodingSig,
+    durationFrames: chunkDurationFrames,
+    clips: videoSig,
+    transitions: transSig,
+    filters: filtersSig,
+    audio: audioSig,
+  };
+  return crypto.createHash('sha256').update(canonicalJsonStringify(payload), 'utf8').digest('hex').slice(0, 24);
+}
+
+function buildSegmentFfmpegSpec({
+  chunkClips,
+  chunkTransitions,
+  localFilters,
+  localAudioJobs,
+  chunkDurationFrames,
+  projectHasAudio,
+  outW,
+  outH,
+  outFps,
+  fpsMult,
+  videoCodecArgs,
+  audioBitrate,
+  mode = 'final_mp4',
+}) {
+  const samplesPerFrame = Math.floor(SAMPLE_RATE / FPS);
+  const chunkSamples = Math.max(1, chunkDurationFrames * samplesPerFrame);
+  const chunkSeconds = chunkDurationFrames / FPS;
+
+  const uniqueInputPaths = [];
+  const inputIndexByKey = new Map();
+  const ensureInput = (sourceId, mediaPath) => {
+    const key = `${sourceId}::${mediaPath}`;
+    if (!inputIndexByKey.has(key)) {
+      inputIndexByKey.set(key, uniqueInputPaths.length);
+      uniqueInputPaths.push(mediaPath);
+    }
+    return inputIndexByKey.get(key);
+  };
+
+  const videoUseCount = new Map();
+  const audioUseCount = new Map();
+
+  const vEntries = chunkClips.map((item) => {
+    const copy = { ...item };
+    const idx = ensureInput(copy.source.id, copy.videoInputPath);
+    copy.videoInputIdx = idx;
+    videoUseCount.set(idx, (videoUseCount.get(idx) || 0) + 1);
+    return copy;
+  });
+
+  const aEntries = localAudioJobs.map((aj) => {
+    const copy = { ...aj };
+    const idx = ensureInput(copy.source.id, copy.source.path);
+    copy.audioInputIdx = idx;
+    audioUseCount.set(idx, (audioUseCount.get(idx) || 0) + 1);
+    return copy;
+  });
+
+  const filterLines = [];
+  const videoPadCursor = new Map();
+  const audioPadCursor = new Map();
+
+  for (const [idx, count] of videoUseCount.entries()) {
+    if (count > 1) {
+      const outs = Array.from({ length: count }, (_, k) => `[vin_${idx}_${k}]`).join('');
+      filterLines.push(`[${idx}:v]split=${count}${outs}`);
+      videoPadCursor.set(idx, 0);
+    }
+  }
+  for (const [idx, count] of audioUseCount.entries()) {
+    if (count > 1) {
+      const outs = Array.from({ length: count }, (_, k) => `[ain_${idx}_${k}]`).join('');
+      filterLines.push(`[${idx}:a]asplit=${count}${outs}`);
+      audioPadCursor.set(idx, 0);
+    }
+  }
+
+  const nextVideoPad = (idx) => {
+    if ((videoUseCount.get(idx) || 0) > 1) {
+      const k = videoPadCursor.get(idx);
+      videoPadCursor.set(idx, k + 1);
+      return `[vin_${idx}_${k}]`;
+    }
+    return `[${idx}:v]`;
+  };
+
+  const nextAudioPad = (idx) => {
+    if ((audioUseCount.get(idx) || 0) > 1) {
+      const k = audioPadCursor.get(idx);
+      audioPadCursor.set(idx, k + 1);
+      return `[ain_${idx}_${k}]`;
+    }
+    return `[${idx}:a]`;
+  };
+
+  vEntries.forEach((clip, i) => {
+    const idx = clip.videoInputIdx;
+    const inPad = nextVideoPad(idx);
+    const inFps = clip.videoInputIs48 ? 48 : FPS;
+    const inScale = clip.videoInputIs48 ? 2 : 1;
+    const parts = [
+      `fps=${inFps}`,
+      `trim=start_frame=${clip.inFrame * inScale}:end_frame=${clip.outFrame * inScale}`,
+      'setpts=PTS-STARTPTS',
+    ];
+    if (clip.reversed) {
+      parts.push('reverse', 'setpts=PTS-STARTPTS');
+    }
+    if (Math.abs(clip.speed - 1) > 1e-4) {
+      parts.push(`setpts=${(1 / clip.speed).toFixed(6)}*PTS`);
+    }
+    if (clip.mirrored) {
+      parts.push('hflip');
+    }
+    if (clip.needsInlineMinterpolate) {
+      parts.push(
+        'minterpolate=fps=48:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff:scd_threshold=10'
+      );
+    }
+    const exposure = clampColorGrade(clip.exposure);
+    const saturation = clampColorGrade(clip.saturation);
+    const contrast = clampColorGrade(clip.contrast);
+    const hue = clampHueGrade(clip.hue);
+    const red = clampColorGrade(clip.red);
+    const green = clampColorGrade(clip.green);
+    const blue = clampColorGrade(clip.blue);
+    if (exposure !== 0) {
+      const expFactor = (1 + exposure / 100).toFixed(3);
+      parts.push(
+        'format=yuv420p',
+        `lutyuv=y='clip(16+(val-16)*${expFactor},16,235)'`
+      );
+    }
+    if (contrast !== 0 || saturation !== 0) {
+      const conFactor = (1 + contrast / 100).toFixed(3);
+      const satFactor = (1 + saturation / 100).toFixed(3);
+      parts.push(`eq=contrast=${conFactor}:saturation=${satFactor}`);
+    }
+    if (hue !== 0) {
+      parts.push(`hue=h=${hue}`);
+    }
+    if (red !== 0 || green !== 0 || blue !== 0) {
+      const rGain = Math.max(0, 1 + red / 100);
+      const gGain = Math.max(0, 1 + green / 100);
+      const bGain = Math.max(0, 1 + blue / 100);
+      parts.push(
+        `colorchannelmixer=rr=${rGain.toFixed(3)}:gg=${gGain.toFixed(3)}:bb=${bGain.toFixed(3)}`,
+        'format=yuv420p'
+      );
+    }
+    const durOut = clip.durationFrames * fpsMult;
+    const origDur = clip.origDurationFrames || clip.durationFrames;
+    const fullDurOut = origDur * fpsMult;
+    const tailPad = (clip.speed < 1 ? Math.ceil(1 / clip.speed) + 1 : 1) * fpsMult;
+    parts.push(
+      `fps=${outFps}`,
+      `scale=${outW}:${outH}:flags=lanczos:force_original_aspect_ratio=decrease`,
+      `pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black`,
+      'setsar=1',
+      'format=yuv420p',
+      `tpad=stop_mode=clone:stop=${tailPad}`
+    );
+    if (clip.postTrimStart !== undefined && clip.postTrimStart !== null && clip.postTrimEnd !== undefined && clip.postTrimEnd !== null) {
+      const ptS = clip.postTrimStart * fpsMult;
+      const ptE = clip.postTrimEnd * fpsMult;
+      parts.push(
+        `trim=start_frame=0:end_frame=${fullDurOut}`,
+        'setpts=PTS-STARTPTS',
+        `trim=start_frame=${ptS}:end_frame=${ptE}`,
+        'setpts=PTS-STARTPTS'
+      );
+    } else {
+      parts.push(
+        `trim=start_frame=0:end_frame=${durOut}`,
+        'setpts=PTS-STARTPTS'
+      );
+    }
+
+    const leftOut = clip.leftTransitionFrames * fpsMult;
+    const rightOut = clip.rightTransitionFrames * fpsMult;
+    const hasLeft = leftOut > 0;
+    const hasRight = rightOut > 0;
+    const outTransI = i < chunkTransitions.length ? chunkTransitions[i] : null;
+    const hasFbRight = Boolean(outTransI && outTransI.type === 'fast_backward');
+    const sliceCount = (hasLeft ? 1 : 0) + 1 + (hasRight ? 1 : 0) + (hasFbRight ? 1 : 0);
+
+    if (sliceCount === 1) {
+      filterLines.push(`${inPad}${parts.join(',')}[v_body_${i}]`);
+      return;
+    }
+
+    const normPad = `[v_norm_${i}]`;
+    filterLines.push(`${inPad}${parts.join(',')}${normPad}`);
+
+    const splitPads = [];
+    if (hasLeft) splitPads.push(`[vsp_l_${i}]`);
+    splitPads.push(`[vsp_b_${i}]`);
+    if (hasRight) splitPads.push(`[vsp_r_${i}]`);
+    if (hasFbRight) splitPads.push(`[vsp_fb_${i}]`);
+    filterLines.push(`${normPad}split=${sliceCount}${splitPads.join('')}`);
+
+    const leftEnd = leftOut;
+    const rightStart = durOut - rightOut;
+
+    if (hasLeft) {
+      const inTrans = chunkTransitions[i - 1];
+      if (inTrans && FADE_TRANSITIONS.has(inTrans.type)) {
+        const fadeColor = inTrans.type === 'fade_white' ? 'white' : 'black';
+        const ramp = leftEnd;
+        filterLines.push(
+          `[vsp_l_${i}]trim=start_frame=0:end_frame=${ramp},setpts=PTS-STARTPTS,` +
+          `tpad=start=1:start_mode=clone,fade=t=in:start_frame=0:nb_frames=${ramp + 1}:color=${fadeColor},` +
+          `trim=start_frame=1:end_frame=${ramp + 1},setpts=PTS-STARTPTS[v_left_${i}]`
+        );
+      } else {
+        filterLines.push(`[vsp_l_${i}]trim=start_frame=0:end_frame=${leftEnd},setpts=PTS-STARTPTS[v_left_${i}]`);
+      }
+    }
+
+    filterLines.push(
+      `[vsp_b_${i}]trim=start_frame=${leftEnd}:end_frame=${rightStart},setpts=PTS-STARTPTS[v_body_${i}]`
+    );
+
+    if (hasRight) {
+      if (outTransI && FADE_TRANSITIONS.has(outTransI.type)) {
+        const fadeColor = outTransI.type === 'fade_white' ? 'white' : 'black';
+        const ramp = rightOut;
+        filterLines.push(
+          `[vsp_r_${i}]trim=start_frame=${rightStart}:end_frame=${durOut},setpts=PTS-STARTPTS,` +
+          `tpad=start=1:start_mode=clone,fade=t=out:start_frame=0:nb_frames=${ramp + 1}:color=${fadeColor},` +
+          `trim=start_frame=1:end_frame=${ramp + 1},setpts=PTS-STARTPTS[v_right_${i}]`
+        );
+      } else {
+        filterLines.push(
+          `[vsp_r_${i}]trim=start_frame=${rightStart}:end_frame=${durOut},setpts=PTS-STARTPTS[v_right_${i}]`
+        );
+      }
+    }
+
+    if (hasFbRight) {
+      const fbOut = outTransI.rampFrames * fpsMult;
+      const fbSrcSpan = 4 * fbOut;
+      const fbStart = Math.max(0, durOut - fbSrcSpan);
+      filterLines.push(
+        `[vsp_fb_${i}]trim=start_frame=${fbStart}:end_frame=${durOut},setpts=PTS-STARTPTS,` +
+        `reverse,setpts=PTS-STARTPTS,tmix=frames=3:weights='1 2 1',setpts=0.25*PTS,` +
+        `fps=${outFps},trim=start_frame=0:end_frame=${fbOut},setpts=PTS-STARTPTS[v_fb_${i}]`
+      );
+    }
+  });
+
+  const vConcatPads = [];
+  for (let i = 0; i < vEntries.length; i += 1) {
+    if (i > 0) {
+      const prevTrans = chunkTransitions[i - 1];
+      if (prevTrans && FADE_TRANSITIONS.has(prevTrans.type)) {
+        vConcatPads.push(`[v_left_${i}]`);
+      }
+    }
+    vConcatPads.push(`[v_body_${i}]`);
+    if (i < vEntries.length - 1) {
+      const nextTrans = chunkTransitions[i];
+      if (nextTrans && nextTrans.type === 'transform') {
+        filterLines.push(
+          `[v_right_${i}][v_left_${i + 1}]blend=all_expr='(A+B)/2',setpts=PTS-STARTPTS[vtrans_${i}]`
+        );
+        vConcatPads.push(`[vtrans_${i}]`);
+      } else if (nextTrans && FADE_TRANSITIONS.has(nextTrans.type)) {
+        const fadeColor = nextTrans.type === 'fade_white' ? 'white' : 'black';
+        filterLines.push(
+          `color=c=${fadeColor}:s=${outW}x${outH}:r=${outFps}:d=0.1,trim=start_frame=0:end_frame=${fpsMult},setpts=PTS-STARTPTS,setsar=1,format=yuv420p[vcenter_${i}]`
+        );
+        vConcatPads.push(`[v_right_${i}]`, `[vcenter_${i}]`);
+      } else if (nextTrans && SLIDE_TRANSITIONS.has(nextTrans.type)) {
+        const nFrames = nextTrans.rampFrames * fpsMult;
+        const d1 = nFrames + 1;
+        const easeExpr = `if(lt((n+1)/${d1},0.5),4*pow((n+1)/${d1},3),1-pow(-2*(n+1)/${d1}+2,3)/2)`;
+        if (nextTrans.type === 'slide_left') {
+          filterLines.push(
+            `[v_right_${i}][v_left_${i + 1}]hstack=inputs=2,crop=w=${outW}:h=${outH}:x='${outW}*(${easeExpr})':y=0,setpts=PTS-STARTPTS[vtrans_${i}]`
+          );
+        } else if (nextTrans.type === 'slide_right') {
+          filterLines.push(
+            `[v_left_${i + 1}][v_right_${i}]hstack=inputs=2,crop=w=${outW}:h=${outH}:x='${outW}*(1-(${easeExpr}))':y=0,setpts=PTS-STARTPTS[vtrans_${i}]`
+          );
+        } else if (nextTrans.type === 'slide_up') {
+          filterLines.push(
+            `[v_right_${i}][v_left_${i + 1}]vstack=inputs=2,crop=w=${outW}:h=${outH}:x=0:y='${outH}*(${easeExpr})',setpts=PTS-STARTPTS[vtrans_${i}]`
+          );
+        } else {
+          filterLines.push(
+            `[v_left_${i + 1}][v_right_${i}]vstack=inputs=2,crop=w=${outW}:h=${outH}:x=0:y='${outH}*(1-(${easeExpr}))',setpts=PTS-STARTPTS[vtrans_${i}]`
+          );
+        }
+        vConcatPads.push(`[vtrans_${i}]`);
+      } else if (nextTrans && nextTrans.type === 'fast_forward') {
+        const halfOut = nextTrans.rampFrames * fpsMult;
+        filterLines.push(
+          `[v_right_${i}]tmix=frames=3:weights='1 2 1',setpts=0.25*PTS,fps=${outFps},trim=start_frame=0:end_frame=${halfOut},setpts=PTS-STARTPTS[vff_a_${i}]`
+        );
+        filterLines.push(
+          `[v_left_${i + 1}]tmix=frames=3:weights='1 2 1',setpts=0.25*PTS,fps=${outFps},trim=start_frame=0:end_frame=${halfOut},setpts=PTS-STARTPTS[vff_b_${i}]`
+        );
+        vConcatPads.push(`[vff_a_${i}]`, `[vff_b_${i}]`);
+      } else if (nextTrans && nextTrans.type === 'fast_backward') {
+        vConcatPads.push(`[v_fb_${i}]`);
+      }
+    }
+  }
+
+  const filterByOp = { fog: new Map(), sepia: new Map(), bw: new Map() };
+  for (const flt of localFilters) {
+    const op = Number.isFinite(flt.opacity) ? flt.opacity : 100;
+    if (op <= 0) continue;
+    const sF = Math.max(0, flt.startFrame);
+    const eF = Math.min(chunkDurationFrames, flt.endFrame);
+    if (eF <= sF) continue;
+    const t0 = sF / FPS;
+    const t1 = Math.max(t0 + 0.001, (eF - 0.05) / FPS);
+    if (!filterByOp[flt.type].has(op)) filterByOp[flt.type].set(op, []);
+    filterByOp[flt.type].get(op).push(`between(t,${t0.toFixed(6)},${t1.toFixed(6)})`);
+  }
+  const sepiaByOp = filterByOp.sepia;
+  const bwByOp = filterByOp.bw;
+  const fogByOp = filterByOp.fog;
+  const hasAnyFilter = sepiaByOp.size > 0 || bwByOp.size > 0 || fogByOp.size > 0;
+  const vConcatOut = hasAnyFilter ? '[vout_raw]' : '[vout]';
+
+  if (vConcatPads.length === 1) {
+    filterLines.push(`${vConcatPads[0]}null${vConcatOut}`);
+  } else {
+    filterLines.push(`${vConcatPads.join('')}concat=n=${vConcatPads.length}:v=1:a=0${vConcatOut}`);
+  }
+
+  if (hasAnyFilter) {
+    const fxChain = [];
+    for (const [op, exprs] of sepiaByOp.entries()) {
+      const expr = exprs.join('+');
+      if (op === 100) {
+        fxChain.push(`colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131:0:enable='${expr}'`);
+      } else {
+        const p = op / 100;
+        const rr = (1 - p + 0.393 * p).toFixed(3);
+        const rg = (0.769 * p).toFixed(3);
+        const rb = (0.189 * p).toFixed(3);
+        const gr = (0.349 * p).toFixed(3);
+        const gg = (1 - p + 0.686 * p).toFixed(3);
+        const gb = (0.168 * p).toFixed(3);
+        const br = (0.272 * p).toFixed(3);
+        const bg = (0.534 * p).toFixed(3);
+        const bb = (1 - p + 0.131 * p).toFixed(3);
+        fxChain.push(`colorchannelmixer=${rr}:${rg}:${rb}:0:${gr}:${gg}:${gb}:0:${br}:${bg}:${bb}:0:enable='${expr}'`);
+      }
+    }
+    for (const [op, exprs] of bwByOp.entries()) {
+      const expr = exprs.join('+');
+      if (op === 100) {
+        fxChain.push(`hue=s=0:enable='${expr}'`);
+      } else {
+        fxChain.push(`hue=s=${Math.max(0, 1 - op / 100).toFixed(2)}:enable='${expr}'`);
+      }
+    }
+    for (const [op, exprs] of fogByOp.entries()) {
+      const expr = exprs.join('+');
+      const p = op / 100;
+      if (op === 100) {
+        fxChain.push(`eq=brightness=0.08:contrast=0.76:saturation=0.68:enable='${expr}'`);
+      } else {
+        fxChain.push(
+          `eq=brightness=${(0.08 * p).toFixed(4)}:contrast=${(1 - 0.24 * p).toFixed(4)}:saturation=${(1 - 0.32 * p).toFixed(4)}:enable='${expr}'`
+        );
+      }
+    }
+    if (fogByOp.size > 0) {
+      filterLines.push(`[vout_raw]${fxChain.join(',')},format=yuv420p[v_fog_base_0]`);
+      const fogItems = Array.from(fogByOp.entries());
+      fogItems.forEach(([op, exprs], k) => {
+        const expr = exprs.join('+');
+        const p = op / 100;
+        const veilPad = k === 0 ? 'v_fog_veil' : `v_fog_veil_${k}`;
+        const inPad = `v_fog_base_${k}`;
+        const outPad = k === fogItems.length - 1 ? 'vout' : `v_fog_base_${k + 1}`;
+        const alphaExpr =
+          op === 100
+            ? `clip(255*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,165)`
+            : `clip(255*${p.toFixed(4)}*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,${Math.max(1, Math.round(165 * p))})`;
+        filterLines.push(
+          `color=c=black@0.0:s=160x90:r=${outFps}:d=0.1,format=rgba,` +
+          `geq=r='220':g='232':b='244':a='${alphaExpr}',` +
+          `trim=start_frame=0:end_frame=1,scale=${outW}:${outH}:flags=bilinear[${veilPad}]`
+        );
+        filterLines.push(`[${inPad}][${veilPad}]overlay=0:0:repeatlast=1:enable='${expr}',format=yuv420p[${outPad}]`);
+      });
+    } else {
+      filterLines.push(`[vout_raw]${fxChain.join(',')},format=yuv420p[vout]`);
+    }
+  }
+
+  const aSegPads = [];
+  aEntries.forEach((aj, j) => {
+    const idx = aj.audioInputIdx;
+    const inPad = nextAudioPad(idx);
+    const outPad = `[aseg_${j}]`;
+
+    const startSample = Math.round((aj.inFrame / FPS) * SAMPLE_RATE);
+    const endSample = Math.max(startSample + 1, Math.round((aj.outFrame / FPS) * SAMPLE_RATE));
+    const speed = Number.isFinite(Number(aj.speed)) && Number(aj.speed) > 0 ? Number(aj.speed) : 1;
+    const clipDurSec = (aj.outFrame - aj.inFrame) / (FPS * speed);
+
+    const fadeIn = Math.min(aj.fadeInSec, clipDurSec);
+    const fadeOut = Math.min(aj.fadeOutSec, Math.max(0, clipDurSec - fadeIn));
+    const rawStartFrame = aj.localStartFrame !== undefined ? aj.localStartFrame : aj.timelineStartFrame || 0;
+
+    const parts = [
+      `aresample=${SAMPLE_RATE}`,
+      'aformat=sample_fmts=fltp:channel_layouts=stereo',
+      `atrim=start_sample=${startSample}:end_sample=${endSample}`,
+      'asetpts=PTS-STARTPTS',
+    ];
+    if (aj.mirrored) parts.push('pan=stereo|c0=c1|c1=c0');
+    if (aj.reversed) parts.push('areverse', 'asetpts=PTS-STARTPTS');
+    if (Math.abs(speed - 1) > 1e-4) {
+      const atempoChain = buildAtempoChain(speed);
+      if (atempoChain) parts.push(atempoChain);
+    }
+    if (Math.abs(aj.volume - 1) > 1e-4) {
+      parts.push(`volume=${aj.volume.toFixed(3)}`);
+    }
+    if (fadeIn > 0.001) {
+      parts.push(`afade=t=in:st=0:d=${fadeIn.toFixed(3)}`);
+    }
+    if (fadeOut > 0.001) {
+      const fadeOutStart = Math.max(0, clipDurSec - fadeOut);
+      parts.push(`afade=t=out:st=${fadeOutStart.toFixed(3)}:d=${fadeOut.toFixed(3)}`);
+    }
+    if (rawStartFrame < 0) {
+      const skipSamples = (-rawStartFrame) * samplesPerFrame;
+      parts.push(`atrim=start_sample=${skipSamples}`, 'asetpts=PTS-STARTPTS');
+    } else if (rawStartFrame > 0) {
+      if (mode === 'cache_chunk_mov') {
+        const delaySamples = rawStartFrame * samplesPerFrame;
+        if (delaySamples > 0) parts.push(`adelay=${delaySamples}S|${delaySamples}S`);
+      } else {
+        const delayMs = Math.max(0, Math.round((rawStartFrame / FPS) * 1000));
+        if (delayMs > 0) parts.push(`adelay=${delayMs}|${delayMs}`);
+      }
+    }
+    if (aj.ffBounds && typeof aj.ffBounds === 'object') {
+      const muteExprs = [];
+      const mbF = aj.ffBounds.muteBeforeFrame;
+      const maF = aj.ffBounds.muteAfterFrame;
+      if (mbF !== null && mbF !== undefined && mbF > 0) {
+        muteExprs.push(`lt(t,${Math.max(0, (mbF - 0.05) / FPS).toFixed(6)})`);
+      }
+      if (maF !== null && maF !== undefined) {
+        muteExprs.push(`gte(t,${Math.max(0, (maF - 0.05) / FPS).toFixed(6)})`);
+      }
+      if (muteExprs.length > 0) parts.push(`volume=0:enable='${muteExprs.join('+')}'`);
+    }
+    filterLines.push(`${inPad}${parts.join(',')}${outPad}`);
+    aSegPads.push(outPad);
+  });
+
+  let hasOutputAudio = false;
+  if (mode === 'cache_chunk_mov') {
+    if (projectHasAudio) {
+      hasOutputAudio = true;
+      if (aSegPads.length > 1) {
+        filterLines.push(
+          `${aSegPads.join('')}amix=inputs=${aSegPads.length}:duration=longest:dropout_transition=0:normalize=0,` +
+          `alimiter=limit=0.98:level=disabled,apad=whole_len=${chunkSamples},atrim=start_sample=0:end_sample=${chunkSamples},asetpts=PTS-STARTPTS[aout]`
+        );
+      } else if (aSegPads.length === 1) {
+        filterLines.push(
+          `${aSegPads[0]}alimiter=limit=0.98:level=disabled,apad=whole_len=${chunkSamples},atrim=start_sample=0:end_sample=${chunkSamples},asetpts=PTS-STARTPTS[aout]`
+        );
+      } else {
+        filterLines.push(
+          `anullsrc=r=${SAMPLE_RATE}:cl=stereo,atrim=start_sample=0:end_sample=${chunkSamples},asetpts=PTS-STARTPTS[aout]`
+        );
+      }
+    }
+  } else if (aSegPads.length > 1) {
+    hasOutputAudio = true;
+    filterLines.push(
+      `${aSegPads.join('')}amix=inputs=${aSegPads.length}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98:level=disabled,atrim=0:${chunkSeconds.toFixed(6)},asetpts=PTS-STARTPTS[aout]`
+    );
+  } else if (aSegPads.length === 1) {
+    hasOutputAudio = true;
+    filterLines.push(
+      `${aSegPads[0]}alimiter=limit=0.98:level=disabled,atrim=0:${chunkSeconds.toFixed(6)},asetpts=PTS-STARTPTS[aout]`
+    );
+  }
+
+  const filterComplex = filterLines.join(';');
+  const inputArgs = ['-y', '-hide_banner'];
+  for (const mediaPath of uniqueInputPaths) {
+    inputArgs.push('-i', mediaPath);
+  }
+
+  const tailArgs = ['-map', '[vout]'];
+  if (mode === 'cache_chunk_mov') {
+    if (hasOutputAudio) {
+      tailArgs.push('-map', '[aout]', '-c:a', 'pcm_s16le', '-ar', String(SAMPLE_RATE), '-ac', '2');
+    } else {
+      tailArgs.push('-an');
+    }
+    tailArgs.push(
+      ...videoCodecArgs,
+      '-pix_fmt', 'yuv420p',
+      '-r', String(outFps),
+      '-video_track_timescale', String(outFps * 1000),
+      '-t', chunkSeconds.toFixed(6)
+    );
+  } else {
+    if (hasOutputAudio) {
+      tailArgs.push('-map', '[aout]', '-c:a', 'aac', '-ar', String(SAMPLE_RATE), '-ac', '2', '-b:a', audioBitrate);
+    } else {
+      tailArgs.push('-an');
+    }
+    tailArgs.push(
+      ...videoCodecArgs,
+      '-pix_fmt', 'yuv420p',
+      '-r', String(outFps),
+      '-t', chunkSeconds.toFixed(6),
+      '-movflags', '+faststart'
+    );
+  }
+
+  return {
+    inputArgs,
+    filterComplex,
+    tailArgs,
+    hasOutputAudio,
+    durationSeconds: chunkSeconds,
+  };
+}
+
 function buildExportPipeline(project, pathsObj, options) {
   const RES_MAP = {
     '1920x1080': { w: 1920, h: 1080, tag: '1080p' },
@@ -4711,9 +5571,7 @@ function buildExportPipeline(project, pathsObj, options) {
   const fpsMult = targetFps === 48 ? 2 : 1;
   const outFps = targetFps;
 
-  const rifeTasks = [];
-  const rifeSeenIds = new Set();
-
+  const rifeNeededByClip = [];
   const t1Resolved = layoutClips.map((clip) => {
     const source = sourceMap.get(clip.sourceId);
     if (!source) throw new Error(`Missing source metadata for Track 1 clip (${clip.sourceId})`);
@@ -4723,6 +5581,7 @@ function buildExportPipeline(project, pathsObj, options) {
     let videoInputPath = source.path;
     let videoInputIs48 = false;
     let needsInlineMinterpolate = false;
+    let needsRife = false;
     if (targetFps === 48 && !isSourceNatively48fps(source)) {
       const cache48 = getSource48CachePath(pathsObj, source.id, interpEngine);
       const hasCached48 = fs.existsSync(cache48) && fs.statSync(cache48).size > 0;
@@ -4733,15 +5592,7 @@ function buildExportPipeline(project, pathsObj, options) {
             'Switch interpolation engine to FFmpeg Native or install RIFE.'
           );
         }
-        if (!rifeSeenIds.has(source.id)) {
-          rifeSeenIds.add(source.id);
-          rifeTasks.push({
-            sourceId: source.id,
-            sourcePath: source.path,
-            cachePath: cache48,
-            cacheFile: path.basename(cache48),
-          });
-        }
+        needsRife = true;
         videoInputPath = cache48;
         videoInputIs48 = true;
       } else if (hasCached48) {
@@ -4755,6 +5606,7 @@ function buildExportPipeline(project, pathsObj, options) {
       videoInputPath = source.path;
       videoInputIs48 = true;
     }
+    rifeNeededByClip.push(needsRife);
     return {
       ...clip,
       source,
@@ -4857,439 +5709,7 @@ function buildExportPipeline(project, pathsObj, options) {
     }
   }
 
-  // Deduplicate -i inputs across all used sources & resolved media paths
-  const uniqueInputPaths = [];
-  const inputIndexByKey = new Map();
-  const ensureInput = (sourceId, mediaPath) => {
-    const key = `${sourceId}::${mediaPath}`;
-    if (!inputIndexByKey.has(key)) {
-      inputIndexByKey.set(key, uniqueInputPaths.length);
-      uniqueInputPaths.push(mediaPath);
-    }
-    return inputIndexByKey.get(key);
-  };
-
-  const videoUseCount = new Map();
-  const audioUseCount = new Map();
-
-  for (const item of t1Resolved) {
-    const idx = ensureInput(item.source.id, item.videoInputPath);
-    item.videoInputIdx = idx;
-    videoUseCount.set(idx, (videoUseCount.get(idx) || 0) + 1);
-  }
-  for (const aj of audioJobs) {
-    const idx = ensureInput(aj.source.id, aj.source.path);
-    aj.audioInputIdx = idx;
-    audioUseCount.set(idx, (audioUseCount.get(idx) || 0) + 1);
-  }
-
-  const filterLines = [];
-  const videoPadCursor = new Map();
-  const audioPadCursor = new Map();
-
-  for (const [idx, count] of videoUseCount.entries()) {
-    if (count > 1) {
-      const outs = Array.from({ length: count }, (_, k) => `[vin_${idx}_${k}]`).join('');
-      filterLines.push(`[${idx}:v]split=${count}${outs}`);
-      videoPadCursor.set(idx, 0);
-    }
-  }
-  for (const [idx, count] of audioUseCount.entries()) {
-    if (count > 1) {
-      const outs = Array.from({ length: count }, (_, k) => `[ain_${idx}_${k}]`).join('');
-      filterLines.push(`[${idx}:a]asplit=${count}${outs}`);
-      audioPadCursor.set(idx, 0);
-    }
-  }
-
-  const nextVideoPad = (idx) => {
-    if ((videoUseCount.get(idx) || 0) > 1) {
-      const k = videoPadCursor.get(idx);
-      videoPadCursor.set(idx, k + 1);
-      return `[vin_${idx}_${k}]`;
-    }
-    return `[${idx}:v]`;
-  };
-
-  const nextAudioPad = (idx) => {
-    if ((audioUseCount.get(idx) || 0) > 1) {
-      const k = audioPadCursor.get(idx);
-      audioPadCursor.set(idx, k + 1);
-      return `[ain_${idx}_${k}]`;
-    }
-    return `[${idx}:a]`;
-  };
-
-  // Track 1 canonical video normalization & junction transitions graph
-  t1Resolved.forEach((clip, i) => {
-    const idx = clip.videoInputIdx;
-    const inPad = nextVideoPad(idx);
-    const inFps = clip.videoInputIs48 ? 48 : FPS;
-    const inScale = clip.videoInputIs48 ? 2 : 1;
-    const parts = [
-      `fps=${inFps}`,
-      `trim=start_frame=${clip.inFrame * inScale}:end_frame=${clip.outFrame * inScale}`,
-      'setpts=PTS-STARTPTS',
-    ];
-    if (clip.reversed) {
-      parts.push('reverse', 'setpts=PTS-STARTPTS');
-    }
-    if (Math.abs(clip.speed - 1) > 1e-4) {
-      parts.push(`setpts=${(1 / clip.speed).toFixed(6)}*PTS`);
-    }
-    if (clip.mirrored) {
-      parts.push('hflip');
-    }
-    if (clip.needsInlineMinterpolate) {
-      parts.push(
-        'minterpolate=fps=48:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff:scd_threshold=10'
-      );
-    }
-    const exposure = clampColorGrade(clip.exposure);
-    const saturation = clampColorGrade(clip.saturation);
-    const contrast = clampColorGrade(clip.contrast);
-    const hue = clampHueGrade(clip.hue);
-    const red = clampColorGrade(clip.red);
-    const green = clampColorGrade(clip.green);
-    const blue = clampColorGrade(clip.blue);
-    if (exposure !== 0) {
-      const expFactor = (1 + exposure / 100).toFixed(3);
-      parts.push(
-        'format=yuv420p',
-        `lutyuv=y='clip(16+(val-16)*${expFactor},16,235)'`
-      );
-    }
-    if (contrast !== 0 || saturation !== 0) {
-      const conFactor = (1 + contrast / 100).toFixed(3);
-      const satFactor = (1 + saturation / 100).toFixed(3);
-      parts.push(`eq=contrast=${conFactor}:saturation=${satFactor}`);
-    }
-    if (hue !== 0) {
-      parts.push(`hue=h=${hue}`);
-    }
-    if (red !== 0 || green !== 0 || blue !== 0) {
-      const rGain = Math.max(0, 1 + red / 100);
-      const gGain = Math.max(0, 1 + green / 100);
-      const bGain = Math.max(0, 1 + blue / 100);
-      parts.push(
-        `colorchannelmixer=rr=${rGain.toFixed(3)}:gg=${gGain.toFixed(3)}:bb=${bGain.toFixed(3)}`,
-        'format=yuv420p'
-      );
-    }
-    const durOut = clip.durationFrames * fpsMult;
-    const tailPad = (clip.speed < 1 ? Math.ceil(1 / clip.speed) + 1 : 1) * fpsMult;
-    parts.push(
-      `fps=${outFps}`,
-      `scale=${outW}:${outH}:flags=lanczos:force_original_aspect_ratio=decrease`,
-      `pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black`,
-      'setsar=1',
-      'format=yuv420p',
-      `tpad=stop_mode=clone:stop=${tailPad}`,
-      `trim=start_frame=0:end_frame=${durOut}`,
-      'setpts=PTS-STARTPTS'
-    );
-
-    const leftOut = clip.leftTransitionFrames * fpsMult;
-    const rightOut = clip.rightTransitionFrames * fpsMult;
-    const hasLeft = leftOut > 0;
-    const hasRight = rightOut > 0;
-    const outTransI = i < junctionTransitions.length ? junctionTransitions[i] : null;
-    const hasFbRight = Boolean(outTransI && outTransI.type === 'fast_backward');
-    const sliceCount = (hasLeft ? 1 : 0) + 1 + (hasRight ? 1 : 0) + (hasFbRight ? 1 : 0);
-
-    if (sliceCount === 1) {
-      filterLines.push(`${inPad}${parts.join(',')}[v_body_${i}]`);
-      return;
-    }
-
-    const normPad = `[v_norm_${i}]`;
-    filterLines.push(`${inPad}${parts.join(',')}${normPad}`);
-
-    const splitPads = [];
-    if (hasLeft) splitPads.push(`[vsp_l_${i}]`);
-    splitPads.push(`[vsp_b_${i}]`);
-    if (hasRight) splitPads.push(`[vsp_r_${i}]`);
-    if (hasFbRight) splitPads.push(`[vsp_fb_${i}]`);
-    filterLines.push(`${normPad}split=${sliceCount}${splitPads.join('')}`);
-
-    const leftEnd = leftOut;
-    const rightStart = durOut - rightOut;
-
-    if (hasLeft) {
-      const inTrans = junctionTransitions[i - 1];
-      if (inTrans && FADE_TRANSITIONS.has(inTrans.type)) {
-        const fadeColor = inTrans.type === 'fade_white' ? 'white' : 'black';
-        const ramp = leftEnd;
-        filterLines.push(
-          `[vsp_l_${i}]trim=start_frame=0:end_frame=${ramp},setpts=PTS-STARTPTS,` +
-          `tpad=start=1:start_mode=clone,fade=t=in:start_frame=0:nb_frames=${ramp + 1}:color=${fadeColor},` +
-          `trim=start_frame=1:end_frame=${ramp + 1},setpts=PTS-STARTPTS[v_left_${i}]`
-        );
-      } else {
-        filterLines.push(`[vsp_l_${i}]trim=start_frame=0:end_frame=${leftEnd},setpts=PTS-STARTPTS[v_left_${i}]`);
-      }
-    }
-
-    filterLines.push(
-      `[vsp_b_${i}]trim=start_frame=${leftEnd}:end_frame=${rightStart},setpts=PTS-STARTPTS[v_body_${i}]`
-    );
-
-    if (hasRight) {
-      if (outTransI && FADE_TRANSITIONS.has(outTransI.type)) {
-        const fadeColor = outTransI.type === 'fade_white' ? 'white' : 'black';
-        const ramp = rightOut;
-        filterLines.push(
-          `[vsp_r_${i}]trim=start_frame=${rightStart}:end_frame=${durOut},setpts=PTS-STARTPTS,` +
-          `tpad=start=1:start_mode=clone,fade=t=out:start_frame=0:nb_frames=${ramp + 1}:color=${fadeColor},` +
-          `trim=start_frame=1:end_frame=${ramp + 1},setpts=PTS-STARTPTS[v_right_${i}]`
-        );
-      } else {
-        filterLines.push(
-          `[vsp_r_${i}]trim=start_frame=${rightStart}:end_frame=${durOut},setpts=PTS-STARTPTS[v_right_${i}]`
-        );
-      }
-    }
-
-    if (hasFbRight) {
-      const fbOut = outTransI.rampFrames * fpsMult;
-      const fbSrcSpan = 4 * fbOut;
-      const fbStart = Math.max(0, durOut - fbSrcSpan);
-      filterLines.push(
-        `[vsp_fb_${i}]trim=start_frame=${fbStart}:end_frame=${durOut},setpts=PTS-STARTPTS,` +
-        `reverse,setpts=PTS-STARTPTS,tmix=frames=3:weights='1 2 1',setpts=0.25*PTS,` +
-        `fps=${outFps},trim=start_frame=0:end_frame=${fbOut},setpts=PTS-STARTPTS[v_fb_${i}]`
-      );
-    }
-  });
-
-  // Assemble ordered video segments across clips and junctions
-  const vConcatPads = [];
-  for (let i = 0; i < t1Resolved.length; i += 1) {
-    if (i > 0) {
-      const prevTrans = junctionTransitions[i - 1];
-      if (prevTrans && FADE_TRANSITIONS.has(prevTrans.type)) {
-        vConcatPads.push(`[v_left_${i}]`);
-      }
-    }
-    vConcatPads.push(`[v_body_${i}]`);
-    if (i < t1Resolved.length - 1) {
-      const nextTrans = junctionTransitions[i];
-      if (nextTrans && nextTrans.type === 'transform') {
-        filterLines.push(
-          `[v_right_${i}][v_left_${i + 1}]blend=all_expr='(A+B)/2',setpts=PTS-STARTPTS[vtrans_${i}]`
-        );
-        vConcatPads.push(`[vtrans_${i}]`);
-      } else if (nextTrans && FADE_TRANSITIONS.has(nextTrans.type)) {
-        const fadeColor = nextTrans.type === 'fade_white' ? 'white' : 'black';
-        filterLines.push(
-          `color=c=${fadeColor}:s=${outW}x${outH}:r=${outFps}:d=0.1,trim=start_frame=0:end_frame=${fpsMult},setpts=PTS-STARTPTS,setsar=1,format=yuv420p[vcenter_${i}]`
-        );
-        vConcatPads.push(`[v_right_${i}]`, `[vcenter_${i}]`);
-      } else if (nextTrans && SLIDE_TRANSITIONS.has(nextTrans.type)) {
-        const nFrames = nextTrans.rampFrames * fpsMult;
-        const d1 = nFrames + 1;
-        const easeExpr = `if(lt((n+1)/${d1},0.5),4*pow((n+1)/${d1},3),1-pow(-2*(n+1)/${d1}+2,3)/2)`;
-        if (nextTrans.type === 'slide_left') {
-          filterLines.push(
-            `[v_right_${i}][v_left_${i + 1}]hstack=inputs=2,crop=w=${outW}:h=${outH}:x='${outW}*(${easeExpr})':y=0,setpts=PTS-STARTPTS[vtrans_${i}]`
-          );
-        } else if (nextTrans.type === 'slide_right') {
-          filterLines.push(
-            `[v_left_${i + 1}][v_right_${i}]hstack=inputs=2,crop=w=${outW}:h=${outH}:x='${outW}*(1-(${easeExpr}))':y=0,setpts=PTS-STARTPTS[vtrans_${i}]`
-          );
-        } else if (nextTrans.type === 'slide_up') {
-          filterLines.push(
-            `[v_right_${i}][v_left_${i + 1}]vstack=inputs=2,crop=w=${outW}:h=${outH}:x=0:y='${outH}*(${easeExpr})',setpts=PTS-STARTPTS[vtrans_${i}]`
-          );
-        } else {
-          filterLines.push(
-            `[v_left_${i + 1}][v_right_${i}]vstack=inputs=2,crop=w=${outW}:h=${outH}:x=0:y='${outH}*(1-(${easeExpr}))',setpts=PTS-STARTPTS[vtrans_${i}]`
-          );
-        }
-        vConcatPads.push(`[vtrans_${i}]`);
-      } else if (nextTrans && nextTrans.type === 'fast_forward') {
-        const halfOut = nextTrans.rampFrames * fpsMult;
-        filterLines.push(
-          `[v_right_${i}]tmix=frames=3:weights='1 2 1',setpts=0.25*PTS,fps=${outFps},trim=start_frame=0:end_frame=${halfOut},setpts=PTS-STARTPTS[vff_a_${i}]`
-        );
-        filterLines.push(
-          `[v_left_${i + 1}]tmix=frames=3:weights='1 2 1',setpts=0.25*PTS,fps=${outFps},trim=start_frame=0:end_frame=${halfOut},setpts=PTS-STARTPTS[vff_b_${i}]`
-        );
-        vConcatPads.push(`[vff_a_${i}]`, `[vff_b_${i}]`);
-      } else if (nextTrans && nextTrans.type === 'fast_backward') {
-        vConcatPads.push(`[v_fb_${i}]`);
-      }
-    }
-  }
-
-  // Post-concat global Video Filters strip (Fog, Sepia, Black & White with 0-100% opacity)
   const normFilters = normalizeVideoFilters(project.filters);
-  const filterByOp = { fog: new Map(), sepia: new Map(), bw: new Map() };
-  for (const flt of normFilters) {
-    const op = Number.isFinite(flt.opacity) ? flt.opacity : 100;
-    if (op <= 0) continue;
-    const sF = Math.max(0, flt.startFrame);
-    const eF = Math.min(totalTrack1Frames, flt.startFrame + flt.durationFrames);
-    if (eF <= sF || totalTrack1Frames <= 0) continue;
-    const t0 = sF / FPS;
-    const t1 = Math.max(t0 + 0.001, (eF - 0.05) / FPS);
-    if (!filterByOp[flt.type].has(op)) filterByOp[flt.type].set(op, []);
-    filterByOp[flt.type].get(op).push(`between(t,${t0.toFixed(6)},${t1.toFixed(6)})`);
-  }
-  const sepiaByOp = filterByOp.sepia;
-  const bwByOp = filterByOp.bw;
-  const fogByOp = filterByOp.fog;
-  const hasAnyFilter = sepiaByOp.size > 0 || bwByOp.size > 0 || fogByOp.size > 0;
-  const vConcatOut = hasAnyFilter ? '[vout_raw]' : '[vout]';
-
-  if (vConcatPads.length === 1) {
-    filterLines.push(`${vConcatPads[0]}null${vConcatOut}`);
-  } else {
-    filterLines.push(`${vConcatPads.join('')}concat=n=${vConcatPads.length}:v=1:a=0${vConcatOut}`);
-  }
-
-  if (hasAnyFilter) {
-    const fxChain = [];
-    for (const [op, exprs] of sepiaByOp.entries()) {
-      const expr = exprs.join('+');
-      if (op === 100) {
-        fxChain.push(`colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131:0:enable='${expr}'`);
-      } else {
-        const p = op / 100;
-        const rr = (1 - p + 0.393 * p).toFixed(3);
-        const rg = (0.769 * p).toFixed(3);
-        const rb = (0.189 * p).toFixed(3);
-        const gr = (0.349 * p).toFixed(3);
-        const gg = (1 - p + 0.686 * p).toFixed(3);
-        const gb = (0.168 * p).toFixed(3);
-        const br = (0.272 * p).toFixed(3);
-        const bg = (0.534 * p).toFixed(3);
-        const bb = (1 - p + 0.131 * p).toFixed(3);
-        fxChain.push(`colorchannelmixer=${rr}:${rg}:${rb}:0:${gr}:${gg}:${gb}:0:${br}:${bg}:${bb}:0:enable='${expr}'`);
-      }
-    }
-    for (const [op, exprs] of bwByOp.entries()) {
-      const expr = exprs.join('+');
-      if (op === 100) {
-        fxChain.push(`hue=s=0:enable='${expr}'`);
-      } else {
-        fxChain.push(`hue=s=${Math.max(0, 1 - op / 100).toFixed(2)}:enable='${expr}'`);
-      }
-    }
-    for (const [op, exprs] of fogByOp.entries()) {
-      const expr = exprs.join('+');
-      const p = op / 100;
-      if (op === 100) {
-        fxChain.push(`eq=brightness=0.08:contrast=0.76:saturation=0.68:enable='${expr}'`);
-      } else {
-        fxChain.push(
-          `eq=brightness=${(0.08 * p).toFixed(4)}:contrast=${(1 - 0.24 * p).toFixed(4)}:saturation=${(1 - 0.32 * p).toFixed(4)}:enable='${expr}'`
-        );
-      }
-    }
-    if (fogByOp.size > 0) {
-      filterLines.push(`[vout_raw]${fxChain.join(',')},format=yuv420p[v_fog_base_0]`);
-      const fogItems = Array.from(fogByOp.entries());
-      fogItems.forEach(([op, exprs], k) => {
-        const expr = exprs.join('+');
-        const p = op / 100;
-        const veilPad = k === 0 ? 'v_fog_veil' : `v_fog_veil_${k}`;
-        const inPad = `v_fog_base_${k}`;
-        const outPad = k === fogItems.length - 1 ? 'vout' : `v_fog_base_${k + 1}`;
-        const alphaExpr =
-          op === 100
-            ? `clip(255*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,165)`
-            : `clip(255*${p.toFixed(4)}*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,${Math.max(1, Math.round(165 * p))})`;
-        filterLines.push(
-          `color=c=black@0.0:s=160x90:r=${outFps}:d=0.1,format=rgba,` +
-          `geq=r='220':g='232':b='244':a='${alphaExpr}',` +
-          `trim=start_frame=0:end_frame=1,scale=${outW}:${outH}:flags=bilinear[${veilPad}]`
-        );
-        filterLines.push(`[${inPad}][${veilPad}]overlay=0:0:repeatlast=1:enable='${expr}',format=yuv420p[${outPad}]`);
-      });
-    } else {
-      filterLines.push(`[vout_raw]${fxChain.join(',')},format=yuv420p[vout]`);
-    }
-  }
-
-  // Audio filter chains (48kHz stereo, exact sample trim, fades, adelay, amix + alimiter)
-  const aSegPads = [];
-  audioJobs.forEach((aj, j) => {
-    const idx = aj.audioInputIdx;
-    const inPad = nextAudioPad(idx);
-    const outPad = `[aseg_${j}]`;
-
-    const startSample = Math.round((aj.inFrame / FPS) * SAMPLE_RATE);
-    const endSample = Math.max(startSample + 1, Math.round((aj.outFrame / FPS) * SAMPLE_RATE));
-    const speed = Number.isFinite(Number(aj.speed)) && Number(aj.speed) > 0 ? Number(aj.speed) : 1;
-    const clipDurSec = (aj.outFrame - aj.inFrame) / (FPS * speed);
-
-    const fadeIn = Math.min(aj.fadeInSec, clipDurSec);
-    const fadeOut = Math.min(aj.fadeOutSec, Math.max(0, clipDurSec - fadeIn));
-    const rawStartFrame = aj.timelineStartFrame;
-
-    const parts = [
-      `aresample=${SAMPLE_RATE}`,
-      'aformat=sample_fmts=fltp:channel_layouts=stereo',
-      `atrim=start_sample=${startSample}:end_sample=${endSample}`,
-      'asetpts=PTS-STARTPTS',
-    ];
-    if (aj.mirrored) {
-      parts.push('pan=stereo|c0=c1|c1=c0');
-    }
-    if (aj.reversed) {
-      parts.push('areverse', 'asetpts=PTS-STARTPTS');
-    }
-    if (Math.abs(speed - 1) > 1e-4) {
-      const atempoChain = buildAtempoChain(speed);
-      if (atempoChain) parts.push(atempoChain);
-    }
-    if (Math.abs(aj.volume - 1) > 1e-4) {
-      parts.push(`volume=${aj.volume.toFixed(3)}`);
-    }
-    if (fadeIn > 0.001) {
-      parts.push(`afade=t=in:st=0:d=${fadeIn.toFixed(3)}`);
-    }
-    if (fadeOut > 0.001) {
-      const fadeOutStart = Math.max(0, clipDurSec - fadeOut);
-      parts.push(`afade=t=out:st=${fadeOutStart.toFixed(3)}:d=${fadeOut.toFixed(3)}`);
-    }
-    if (rawStartFrame < 0) {
-      const skipSec = (-rawStartFrame) / FPS;
-      parts.push(`atrim=start=${skipSec.toFixed(6)}`, 'asetpts=PTS-STARTPTS');
-    } else if (rawStartFrame > 0) {
-      const delayMs = Math.max(0, Math.round((rawStartFrame / FPS) * 1000));
-      if (delayMs > 0) {
-        parts.push(`adelay=${delayMs}|${delayMs}`);
-      }
-    }
-    if (aj.ffBounds && typeof aj.ffBounds === 'object') {
-      const muteExprs = [];
-      const mbF = aj.ffBounds.muteBeforeFrame;
-      const maF = aj.ffBounds.muteAfterFrame;
-      if (mbF !== null && mbF !== undefined && mbF > 0) {
-        muteExprs.push(`lt(t,${Math.max(0, (mbF - 0.05) / FPS).toFixed(6)})`);
-      }
-      if (maF !== null && maF !== undefined) {
-        muteExprs.push(`gte(t,${Math.max(0, (maF - 0.05) / FPS).toFixed(6)})`);
-      }
-      if (muteExprs.length > 0) {
-        parts.push(`volume=0:enable='${muteExprs.join('+')}'`);
-      }
-    }
-    filterLines.push(`${inPad}${parts.join(',')}${outPad}`);
-    aSegPads.push(outPad);
-  });
-
-  if (aSegPads.length > 1) {
-    filterLines.push(
-      `${aSegPads.join('')}amix=inputs=${aSegPads.length}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98:level=disabled,atrim=0:${totalVideoSeconds.toFixed(6)},asetpts=PTS-STARTPTS[aout]`
-    );
-  } else if (aSegPads.length === 1) {
-    filterLines.push(
-      `${aSegPads[0]}alimiter=limit=0.98:level=disabled,atrim=0:${totalVideoSeconds.toFixed(6)},asetpts=PTS-STARTPTS[aout]`
-    );
-  }
 
   const codec = options.codec === 'h265' ? 'h265' : 'h264';
   const encoderMode = options.encoderMode === 'software' ? 'software' : 'hardware';
@@ -5349,12 +5769,155 @@ function buildExportPipeline(project, pathsObj, options) {
   const outFilename = `${safeBaseName}_${timestamp}.mp4`;
   const outPath = path.join(pathsObj.exportsDir, outFilename);
 
-  const filterComplex = filterLines.join(';');
-  const ffmpegArgs = ['-y', '-hide_banner'];
-  for (const mediaPath of uniqueInputPaths) {
-    ffmpegArgs.push('-i', mediaPath);
+  const targetChunkSec = getExportChunkTargetSeconds();
+  const targetChunkFrames = Math.max(24, Math.round(targetChunkSec * FPS));
+  const graceChunkFrames = Math.max(24, Math.round(targetChunkFrames * 0.3));
+  const maxChunkClips = getExportChunkMaxClips();
+  const shouldChunk = totalTrack1Frames > targetChunkFrames || t1Resolved.length > maxChunkClips;
+
+  if (shouldChunk) {
+    const chunks = partitionTrack1IntoChunks(
+      t1Resolved,
+      junctionTransitions,
+      targetChunkFrames,
+      graceChunkFrames,
+      maxChunkClips
+    );
+    if (chunks.length >= 2) {
+      const projectHasAudio = audioJobs.length > 0;
+      const encodingSig = {
+        schema: EXPORT_CHUNK_CACHE_SCHEMA,
+        outW,
+        outH,
+        outFps,
+        interpEngine,
+        codec,
+        encoderUsed: videoCodecArgs[1],
+        videoCodecArgs,
+        projectHasAudio,
+      };
+      const chunkPlans = [];
+      const rifeTasks = [];
+      const rifeSeenIds = new Set();
+
+      for (const ch of chunks) {
+        const localFilters = sliceFiltersForWindow(normFilters, ch.startFrame, ch.endFrame);
+        const localAudio = sliceAudioJobsForWindow(audioJobs, ch.startFrame, ch.endFrame);
+        const chunkHash = computeExportChunkHash(
+          encodingSig,
+          ch.durationFrames,
+          ch.clips,
+          ch.junctionTransitions,
+          localFilters,
+          localAudio
+        );
+        const cachePath = path.join(pathsObj.exportChunksDir, `chunk_${chunkHash}.mov`);
+        const isCached = fs.existsSync(cachePath) && fs.statSync(cachePath).size > 0;
+
+        if (!isCached) {
+          for (const c of ch.clips) {
+            if (targetFps === 48 && interpEngine === 'rife' && !isSourceNatively48fps(c.source)) {
+              const sid = c.source.id;
+              const cache48 = c.videoInputPath;
+              if (!(fs.existsSync(cache48) && fs.statSync(cache48).size > 0) && !rifeSeenIds.has(sid)) {
+                rifeSeenIds.add(sid);
+                rifeTasks.push({
+                  sourceId: sid,
+                  sourcePath: c.source.path,
+                  cachePath: cache48,
+                  cacheFile: path.basename(cache48),
+                });
+              }
+            }
+          }
+        }
+
+        const segSpec = buildSegmentFfmpegSpec({
+          chunkClips: ch.clips,
+          chunkTransitions: ch.junctionTransitions,
+          localFilters,
+          localAudioJobs: localAudio,
+          chunkDurationFrames: ch.durationFrames,
+          projectHasAudio,
+          outW,
+          outH,
+          outFps,
+          fpsMult,
+          videoCodecArgs,
+          audioBitrate,
+          mode: 'cache_chunk_mov',
+        });
+
+        chunkPlans.push({
+          index: ch.index,
+          startFrame: ch.startFrame,
+          endFrame: ch.endFrame,
+          durationFrames: ch.durationFrames,
+          durationSeconds: segSpec.durationSeconds,
+          hash: chunkHash,
+          cachePath,
+          isCached,
+          inputArgs: segSpec.inputArgs,
+          filterComplex: segSpec.filterComplex,
+          tailArgs: segSpec.tailArgs,
+        });
+      }
+
+      return {
+        chunked: true,
+        chunkCount: chunkPlans.length,
+        chunks: chunkPlans,
+        projectHasAudio,
+        codec,
+        audioBitrate,
+        outFilename,
+        outPath,
+        totalVideoSeconds,
+        encoderUsed: videoCodecArgs[1],
+        targetFps,
+        interpolationEngine: interpEngine,
+        rifeTasks,
+        pathsObj,
+      };
+    }
   }
 
+  // Single-pass export for <= 5 min projects (or unsplittable single chunk)
+  const rifeTasks = [];
+  const rifeSeenIds = new Set();
+  t1Resolved.forEach((clip, idx) => {
+    if (rifeNeededByClip[idx] && !rifeSeenIds.has(clip.source.id)) {
+      rifeSeenIds.add(clip.source.id);
+      rifeTasks.push({
+        sourceId: clip.source.id,
+        sourcePath: clip.source.path,
+        cachePath: clip.videoInputPath,
+        cacheFile: path.basename(clip.videoInputPath),
+      });
+    }
+  });
+
+  const safeTotalFrames = Math.max(1, totalTrack1Frames);
+  const localFilters = sliceFiltersForWindow(normFilters, 0, safeTotalFrames);
+  const localAudio = sliceAudioJobsForWindow(audioJobs, 0, safeTotalFrames);
+  const segSpec = buildSegmentFfmpegSpec({
+    chunkClips: t1Resolved,
+    chunkTransitions: junctionTransitions,
+    localFilters,
+    localAudioJobs: localAudio,
+    chunkDurationFrames: safeTotalFrames,
+    projectHasAudio: audioJobs.length > 0,
+    outW,
+    outH,
+    outFps,
+    fpsMult,
+    videoCodecArgs,
+    audioBitrate,
+    mode: 'final_mp4',
+  });
+
+  const ffmpegArgs = [...segSpec.inputArgs];
+  const filterComplex = segSpec.filterComplex;
   let filterScriptPath = null;
   if (filterComplex.length > 24000) {
     fs.mkdirSync(pathsObj.exportsDir, { recursive: true });
@@ -5364,24 +5927,11 @@ function buildExportPipeline(project, pathsObj, options) {
   } else {
     ffmpegArgs.push('-filter_complex', filterComplex);
   }
-
-  ffmpegArgs.push('-map', '[vout]');
-  if (aSegPads.length > 0) {
-    ffmpegArgs.push('-map', '[aout]', '-c:a', 'aac', '-ar', String(SAMPLE_RATE), '-ac', '2', '-b:a', audioBitrate);
-  } else {
-    ffmpegArgs.push('-an');
-  }
-
-  ffmpegArgs.push(
-    ...videoCodecArgs,
-    '-pix_fmt', 'yuv420p',
-    '-r', String(outFps),
-    '-t', totalVideoSeconds.toFixed(6),
-    '-movflags', '+faststart',
-    outPath
-  );
+  ffmpegArgs.push(...segSpec.tailArgs, outPath);
 
   return {
+    chunked: false,
+    chunkCount: 0,
     ffmpegArgs,
     outFilename,
     outPath,
@@ -5421,6 +5971,10 @@ app.post('/api/projects/:id/export', (req, res) => {
       targetFps: plan.targetFps,
       interpolationEngine: plan.interpolationEngine,
       totalSeconds: plan.totalVideoSeconds,
+      chunked: Boolean(plan.chunked),
+      chunkCount: Number(plan.chunkCount) || 0,
+      currentChunk: 0,
+      reusedChunks: 0,
       error: null,
       logs: [],
       startedAt: new Date().toISOString(),
@@ -5431,10 +5985,20 @@ app.post('/api/projects/:id/export', (req, res) => {
 
     res.status(202).json({ job });
 
-    const markCancelledAndCleanup = () => {
+    const tempCleanupPaths = [];
+    const cleanupTempPaths = () => {
       if (plan.filterScriptPath && fs.existsSync(plan.filterScriptPath)) {
         try { fs.unlinkSync(plan.filterScriptPath); } catch {}
       }
+      for (const tp of tempCleanupPaths) {
+        if (tp && fs.existsSync(tp)) {
+          try { fs.unlinkSync(tp); } catch {}
+        }
+      }
+    };
+
+    const markCancelledAndCleanup = () => {
+      cleanupTempPaths();
       if (plan.outPath && fs.existsSync(plan.outPath)) {
         try { fs.unlinkSync(plan.outPath); } catch {}
       }
@@ -5445,6 +6009,55 @@ app.post('/api/projects/:id/export', (req, res) => {
       job.cancelledAt = new Date().toISOString();
     };
 
+    const runFfmpegMonitored = (args, onTimeCb) => new Promise((resolve, reject) => {
+      if (rt.cancelled) {
+        const err = new Error('Export cancelled by user');
+        err.isCancel = true;
+        return reject(err);
+      }
+      const child = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      rt.child = child;
+      if (rt.cancelled) {
+        terminateExportChildGracefully(child);
+      }
+      let stderrTail = '';
+      let carry = '';
+      child.stderr.on('data', (chunk) => {
+        const text = chunk.toString('utf8');
+        stderrTail = (stderrTail + text).slice(-6000);
+        const lines = (carry + text).split(/\r?\n|\r/);
+        carry = lines.pop() || '';
+        if (onTimeCb) {
+          for (const line of lines) {
+            const t = parseFfmpegTimeToSeconds(line);
+            if (t !== null) onTimeCb(t);
+          }
+        }
+      });
+      child.on('error', (err) => {
+        rt.child = null;
+        if (rt.cancelled) {
+          const ce = new Error('Export cancelled by user');
+          ce.isCancel = true;
+          return reject(ce);
+        }
+        return reject(err);
+      });
+      child.on('close', (code) => {
+        rt.child = null;
+        if (carry && onTimeCb) {
+          const t = parseFfmpegTimeToSeconds(carry);
+          if (t !== null) onTimeCb(t);
+        }
+        if (rt.cancelled) {
+          const ce = new Error('Export cancelled by user');
+          ce.isCancel = true;
+          return reject(ce);
+        }
+        return resolve({ code, stderrTail });
+      });
+    });
+
     (async () => {
       try {
         if (rt.cancelled) {
@@ -5452,11 +6065,10 @@ app.post('/api/projects/:id/export', (req, res) => {
           return;
         }
         const rifeTasks = plan.rifeTasks || [];
-        let ffmpegBasePct = 0;
-        let ffmpegSpanPct = 100;
+        const isChunked = Boolean(plan.chunked);
+        const ffmpegBasePct = rifeTasks.length > 0 ? (isChunked ? 55 : 60) : 0;
+
         if (rifeTasks.length > 0) {
-          ffmpegBasePct = 60;
-          ffmpegSpanPct = 40;
           const totalTasks = rifeTasks.length;
           for (let tIdx = 0; tIdx < totalTasks; tIdx += 1) {
             if (rt.cancelled) {
@@ -5467,7 +6079,7 @@ app.post('/api/projects/:id/export', (req, res) => {
             if (!(fs.existsSync(task.cachePath) && fs.statSync(task.cachePath).size > 0)) {
               await runSource48Generation(plan.pathsObj, plan.pathsObj.id, task.sourceId, 'rife', (subPct) => {
                 if (rt.cancelled || job.status !== 'running') return;
-                const overall = Math.min(59, Math.round(((tIdx + subPct / 100) / totalTasks) * 60));
+                const overall = Math.min(ffmpegBasePct - 1, Math.round(((tIdx + subPct / 100) / totalTasks) * ffmpegBasePct));
                 job.stage = 'rife';
                 job.percent = Math.max(job.percent, overall);
               });
@@ -5476,7 +6088,7 @@ app.post('/api/projects/:id/export', (req, res) => {
               markCancelledAndCleanup();
               return;
             }
-            const doneOverall = Math.min(60, Math.round(((tIdx + 1) / totalTasks) * 60));
+            const doneOverall = Math.min(ffmpegBasePct, Math.round(((tIdx + 1) / totalTasks) * ffmpegBasePct));
             if (job.status === 'running') {
               job.stage = 'rife';
               job.percent = Math.max(job.percent, doneOverall);
@@ -5488,76 +6100,180 @@ app.post('/api/projects/:id/export', (req, res) => {
           markCancelledAndCleanup();
           return;
         }
-        job.stage = 'encoding';
-        job.percent = Math.max(job.percent, ffmpegBasePct);
 
-        const child = spawn(ffmpegPath, plan.ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
-        rt.child = child;
-        if (rt.cancelled) {
-          terminateExportChildGracefully(child);
-        }
-        let stderrTail = '';
+        if (isChunked) {
+          const chunks = plan.chunks;
+          const chunksSpanPct = 94 - ffmpegBasePct;
+          const totalVideoSec = Math.max(0.001, plan.totalVideoSeconds);
+          let elapsedVideoSec = 0;
+          let reusedChunks = 0;
+          const chunksDir = plan.pathsObj.exportChunksDir;
+          const exportsDir = plan.pathsObj.exportsDir;
+          fs.mkdirSync(chunksDir, { recursive: true });
+          fs.mkdirSync(exportsDir, { recursive: true });
 
-        child.stderr.on('data', (chunk) => {
-          const text = chunk.toString('utf8');
-          stderrTail = (stderrTail + text).slice(-6000);
-          const lines = text.split(/\r?\n|\r/);
-          for (const line of lines) {
-            const t = parseFfmpegTimeToSeconds(line);
-            if (t !== null && plan.totalVideoSeconds > 0 && !rt.cancelled && job.status === 'running') {
-              const sub = Math.min(1, Math.max(0, t / plan.totalVideoSeconds));
-              const pct = Math.min(99, Math.round(ffmpegBasePct + sub * ffmpegSpanPct));
-              job.percent = Math.max(job.percent, pct);
+          for (let cIdx = 0; cIdx < chunks.length; cIdx += 1) {
+            if (rt.cancelled) {
+              markCancelledAndCleanup();
+              return;
+            }
+            const ch = chunks[cIdx];
+            const chunkSec = ch.durationSeconds;
+
+            if (fs.existsSync(ch.cachePath) && fs.statSync(ch.cachePath).size > 0) {
+              try {
+                const nowSec = new Date();
+                fs.utimesSync(ch.cachePath, nowSec, nowSec);
+              } catch {}
+              reusedChunks += 1;
+              elapsedVideoSec += chunkSec;
+              const pct = Math.min(94, Math.round(ffmpegBasePct + (Math.min(totalVideoSec, elapsedVideoSec) / totalVideoSec) * chunksSpanPct));
+              if (job.status === 'running') {
+                job.stage = 'encoding';
+                job.currentChunk = cIdx + 1;
+                job.reusedChunks = reusedChunks;
+                job.percent = Math.max(job.percent, pct);
+              }
+              continue;
+            }
+
+            if (job.status === 'running') {
+              job.stage = 'encoding';
+              job.currentChunk = cIdx + 1;
+              job.reusedChunks = reusedChunks;
+              job.percent = Math.max(job.percent, ffmpegBasePct);
+            }
+
+            const tmpChunkPath = path.join(chunksDir, `chunk_${ch.hash}.tmp.${jobId}.${cIdx}.mov`);
+            tempCleanupPaths.push(tmpChunkPath);
+
+            const chunkArgs = [...ch.inputArgs];
+            let chunkFilterPath = null;
+            if (ch.filterComplex.length > 24000) {
+              chunkFilterPath = path.join(exportsDir, `.filter_${jobId}_c${cIdx}.txt`);
+              fs.writeFileSync(chunkFilterPath, ch.filterComplex, 'utf8');
+              tempCleanupPaths.push(chunkFilterPath);
+              chunkArgs.push(getFfmpegFilterComplexFileFlag(), chunkFilterPath);
+            } else {
+              chunkArgs.push('-filter_complex', ch.filterComplex);
+            }
+            chunkArgs.push(...ch.tailArgs, tmpChunkPath);
+
+            const { code, stderrTail } = await runFfmpegMonitored(chunkArgs, (t) => {
+              if (!rt.cancelled && job.status === 'running') {
+                const curTotal = elapsedVideoSec + Math.min(chunkSec, Math.max(0, t));
+                const sub = Math.min(1, Math.max(0, curTotal / totalVideoSec));
+                const pct = Math.min(94, Math.round(ffmpegBasePct + sub * chunksSpanPct));
+                job.percent = Math.max(job.percent, pct);
+              }
+            });
+
+            if (chunkFilterPath && fs.existsSync(chunkFilterPath)) {
+              try { fs.unlinkSync(chunkFilterPath); } catch {}
+            }
+
+            if (code !== 0 || !fs.existsSync(tmpChunkPath) || fs.statSync(tmpChunkPath).size === 0) {
+              if (fs.existsSync(tmpChunkPath)) {
+                try { fs.unlinkSync(tmpChunkPath); } catch {}
+              }
+              const tailErr = stderrTail.trim().split(/\r?\n/).slice(-6).join('\n') || `FFmpeg exited with code ${code}`;
+              throw new Error(`Part ${cIdx + 1}/${chunks.length} failed: ${tailErr}`);
+            }
+
+            fs.renameSync(tmpChunkPath, ch.cachePath);
+            elapsedVideoSec += chunkSec;
+            const donePct = Math.min(94, Math.round(ffmpegBasePct + (Math.min(totalVideoSec, elapsedVideoSec) / totalVideoSec) * chunksSpanPct));
+            if (job.status === 'running') {
+              job.percent = Math.max(job.percent, donePct);
             }
           }
-        });
 
-        child.on('error', (err) => {
-          rt.child = null;
           if (rt.cancelled) {
             markCancelledAndCleanup();
             return;
           }
-          exportJobRuntime.delete(jobId);
-          if (plan.filterScriptPath && fs.existsSync(plan.filterScriptPath)) {
-            try { fs.unlinkSync(plan.filterScriptPath); } catch {}
-          }
-          job.status = 'failed';
-          job.stage = 'failed';
-          job.error = err.message;
-        });
 
-        child.on('close', (code) => {
-          rt.child = null;
-          if (rt.cancelled) {
-            markCancelledAndCleanup();
-            return;
+          if (job.status === 'running') {
+            job.stage = 'concat';
+            job.reusedChunks = reusedChunks;
+            job.percent = Math.max(job.percent, 94);
           }
+
+          const concatListPath = path.join(exportsDir, `.concat_${jobId}.txt`);
+          fs.writeFileSync(concatListPath, chunks.map((ch) => formatFfmpegConcatLine(ch.cachePath)).join(''), 'utf8');
+          tempCleanupPaths.push(concatListPath);
+
+          const concatArgs = [
+            '-y', '-hide_banner',
+            '-f', 'concat', '-safe', '0',
+            '-i', concatListPath,
+            '-map', '0:v:0',
+            '-c:v', 'copy',
+          ];
+          if (plan.codec === 'h265') concatArgs.push('-tag:v', 'hvc1');
+          if (plan.projectHasAudio) {
+            concatArgs.push('-map', '0:a:0', '-c:a', 'aac', '-ar', String(SAMPLE_RATE), '-ac', '2', '-b:a', plan.audioBitrate);
+          } else {
+            concatArgs.push('-an');
+          }
+          concatArgs.push('-movflags', '+faststart', plan.outPath);
+
+          const { code, stderrTail } = await runFfmpegMonitored(concatArgs, (t) => {
+            if (!rt.cancelled && job.status === 'running') {
+              const sub = Math.min(1, Math.max(0, t / totalVideoSec));
+              job.percent = Math.max(job.percent, Math.min(99, 94 + Math.round(sub * 5)));
+            }
+          });
+
+          cleanupTempPaths();
           exportJobRuntime.delete(jobId);
-          if (plan.filterScriptPath && fs.existsSync(plan.filterScriptPath)) {
-            try { fs.unlinkSync(plan.filterScriptPath); } catch {}
-          }
           if (code === 0 && fs.existsSync(plan.outPath)) {
             job.status = 'completed';
             job.stage = 'completed';
             job.percent = 100;
+            job.reusedChunks = reusedChunks;
             job.completedAt = new Date().toISOString();
           } else {
             job.status = 'failed';
             job.stage = 'failed';
-            job.error = stderrTail.trim().split(/\r?\n/).slice(-6).join('\n') || `FFmpeg exited with code ${code}`;
+            job.error = stderrTail.trim().split(/\r?\n/).slice(-6).join('\n') || `FFmpeg concat exited with code ${code}`;
+          }
+          return;
+        }
+
+        // Single-pass runner
+        const ffmpegSpanPct = 100 - ffmpegBasePct;
+        job.stage = 'encoding';
+        job.percent = Math.max(job.percent, ffmpegBasePct);
+
+        const { code, stderrTail } = await runFfmpegMonitored(plan.ffmpegArgs, (t) => {
+          if (plan.totalVideoSeconds > 0 && !rt.cancelled && job.status === 'running') {
+            const sub = Math.min(1, Math.max(0, t / plan.totalVideoSeconds));
+            const pct = Math.min(99, Math.round(ffmpegBasePct + sub * ffmpegSpanPct));
+            job.percent = Math.max(job.percent, pct);
           }
         });
+
+        cleanupTempPaths();
+        exportJobRuntime.delete(jobId);
+        if (code === 0 && fs.existsSync(plan.outPath)) {
+          job.status = 'completed';
+          job.stage = 'completed';
+          job.percent = 100;
+          job.completedAt = new Date().toISOString();
+        } else {
+          job.status = 'failed';
+          job.stage = 'failed';
+          job.error = stderrTail.trim().split(/\r?\n/).slice(-6).join('\n') || `FFmpeg exited with code ${code}`;
+        }
       } catch (err) {
         rt.child = null;
-        if (rt.cancelled) {
+        if (rt.cancelled || err?.isCancel) {
           markCancelledAndCleanup();
           return;
         }
+        cleanupTempPaths();
         exportJobRuntime.delete(jobId);
-        if (plan.filterScriptPath && fs.existsSync(plan.filterScriptPath)) {
-          try { fs.unlinkSync(plan.filterScriptPath); } catch {}
-        }
         job.status = 'failed';
         job.stage = 'failed';
         job.error = err.message || 'Export failed';
