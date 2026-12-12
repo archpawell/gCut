@@ -3802,6 +3802,19 @@ body.is-fullscreen .color-grading-panel {
   cursor: not-allowed;
 }
 
+.context-menu-btn-danger {
+  color: var(--accent-red);
+}
+
+.context-menu-btn-danger .material-symbols-rounded {
+  color: var(--accent-red);
+}
+
+.context-menu-btn-danger:hover:not(:disabled) {
+  background: var(--accent-red-soft);
+  border-color: var(--accent-red);
+}
+
 /* 48 fps Interpolation UI & Project Settings */
 .meta-badge.fps48-ready {
   background: var(--accent-cyan-soft);

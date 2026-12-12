@@ -1,11 +1,22 @@
 {
-  "version": "1.5.6",
+  "version": "1.5.7",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.7",
+      "type": "tiny",
+      "date": "2026-12-12",
+      "title": "Right-Click Delete Pop-Up for FX Filters & Narrow FX Bar Fix",
+      "changes": [
+        "Added a right-click context menu on FX filter segments in the timeline with a red Delete FX pop-up button (undoable, removes the filter and refreshes preview)",
+        "Updated deleteSelectedClip() to prioritize an active selected FX filter over stale clip selection so both Delete keys and the Delete button reliably delete FX segments",
+        "Clamped edge trim handles on zoomed-out narrow FX bars so the bar center remains selectable and draggable without fighting the trim handles"
+      ]
+    },
     {
       "version": "1.5.6",
       "type": "tiny",

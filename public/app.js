@@ -75,7 +75,7 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.5.6',
+      version: '1.5.7',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -88,7 +88,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.5.6',
+    appVersion: '1.5.7',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -204,6 +204,7 @@
     fxMenuOpen: false,
     fxMenuTargetFrame: 0,
     videoContextClipId: null,
+    fxContextFilterId: null,
     pngResults: [],
     pngConverting: false,
   };
@@ -510,6 +511,9 @@
     fxAddFogBtn: document.getElementById('fxAddFogBtn'),
     fxAddSepiaBtn: document.getElementById('fxAddSepiaBtn'),
     fxAddBwBtn: document.getElementById('fxAddBwBtn'),
+    fxClipContextMenu: document.getElementById('fxClipContextMenu'),
+    fxCtxHeader: document.getElementById('fxCtxHeader'),
+    fxCtxDeleteBtn: document.getElementById('fxCtxDeleteBtn'),
     videoClipContextMenu: document.getElementById('videoClipContextMenu'),
     ctxAddLinkA0Btn: document.getElementById('ctxAddLinkA0Btn'),
     ctxToggleA0MuteBtn: document.getElementById('ctxToggleA0MuteBtn'),
@@ -1600,6 +1604,7 @@
     normalizeProjectModel(state.project);
     closeTransitionPopover();
     closeFxMenuPopover();
+    closeFxClipContextMenu();
     repackTrack1();
     syncToolbarToggles();
     syncTrackMuteUI();
@@ -2094,6 +2099,7 @@
     state.selectedFilterId = null;
     closeTransitionPopover();
     closeFxMenuPopover();
+    closeFxClipContextMenu();
     state.playheadFrame = 0;
     state.sourcesFilterText = '';
     state.sourcesUsageFilter = 'all';
@@ -4249,7 +4255,7 @@
   }
 
   function deleteSelectedClip() {
-    if (!state.selectedClip && state.selectedFilterId) {
+    if (state.selectedFilterId) {
       deleteSelectedFilter();
       return;
     }
@@ -5713,6 +5719,7 @@
     }
     closeA0MenuPopover();
     closeVideoClipContextMenu();
+    closeFxClipContextMenu();
     closeTransitionPopover();
 
     state.fxMenuTargetFrame = Math.max(0, Math.round(targetFrame || 0));
@@ -5756,20 +5763,30 @@
     showToast(`Added ${getFilterDisplayLabel(type)} filter at frame ${safeStart} (${DEFAULT_FILTER_DURATION_FRAMES}f)`, 'success');
   }
 
-  function deleteSelectedFilter() {
-    if (!state.project || !state.selectedFilterId) return;
+  function deleteFilterById(filterId) {
+    if (!state.project || !filterId) return false;
     const list = state.project.filters || [];
-    const idx = list.findIndex((f) => f.id === state.selectedFilterId);
+    const idx = list.findIndex((f) => f.id === filterId);
     if (idx === -1) {
-      state.selectedFilterId = null;
-      return;
+      if (state.selectedFilterId === filterId) state.selectedFilterId = null;
+      closeFxClipContextMenu();
+      return false;
     }
+    const label = getFilterDisplayLabel(list[idx].type);
     pushUndoState();
     list.splice(idx, 1);
-    state.selectedFilterId = null;
+    closeFxClipContextMenu();
+    if (state.selectedFilterId === filterId) state.selectedFilterId = null;
     renderTimelineAndInspector();
     syncPreviewAtCurrentFrame();
     scheduleAutoSave();
+    showToast(`Deleted ${label} filter.`, 'info');
+    return true;
+  }
+
+  function deleteSelectedFilter() {
+    if (!state.project || !state.selectedFilterId) return;
+    deleteFilterById(state.selectedFilterId);
   }
 
   function startFilterDrag(downEvent, flt, fltEl) {
@@ -5783,6 +5800,7 @@
       if (Math.abs(dx) < 2 && !pushedUndo) return;
       if (!pushedUndo) {
         closeFxMenuPopover();
+        closeFxClipContextMenu();
         closeTransitionPopover();
         pushUndoState();
         pushedUndo = true;
@@ -5838,6 +5856,7 @@
       if (Math.abs(dx) < 2 && !pushedUndo) return;
       if (!pushedUndo) {
         closeFxMenuPopover();
+        closeFxClipContextMenu();
         closeTransitionPopover();
         pushUndoState();
         pushedUndo = true;
@@ -5895,7 +5914,7 @@
       fltEl.dataset.filterId = flt.id;
       fltEl.style.left = `${leftPx}px`;
       fltEl.style.width = `${widthPx}px`;
-      fltEl.title = `${getFilterDisplayLabel(flt.type)} (${op}%): ${startF}f → ${startF + durF}f (${durF}f / ${formatDurationShort(durF / FPS)}) — Drag to move, drag edges to resize`;
+      fltEl.title = `${getFilterDisplayLabel(flt.type)} (${op}%): ${startF}f → ${startF + durF}f (${durF}f / ${formatDurationShort(durF / FPS)}) — Drag to move, drag edges to resize, right-click to delete`;
 
       const bar = document.createElement('div');
       bar.className = `tl-filter-bar fx-${flt.type}`;
@@ -5904,6 +5923,11 @@
       leftHandle.className = 'fx-trim-handle left';
       const rightHandle = document.createElement('div');
       rightHandle.className = 'fx-trim-handle right';
+      if (widthPx < 22) {
+        const hw = `${Math.max(2, Math.min(7, Math.floor(widthPx / 4)))}px`;
+        leftHandle.style.width = hw;
+        rightHandle.style.width = hw;
+      }
       fltEl.append(bar, leftHandle, rightHandle);
 
       fltEl.addEventListener('mousedown', (e) => {
@@ -5918,6 +5942,17 @@
         if (e.button === 0) startFilterDrag(e, flt, fltEl);
       });
       fltEl.addEventListener('click', (e) => e.stopPropagation());
+      fltEl.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        state.selectedClip = null;
+        state.selectedFilterId = flt.id;
+        Array.from(document.querySelectorAll('.tl-clip.selected')).forEach((n) => n.classList.remove('selected'));
+        Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
+        fltEl.classList.add('selected');
+        renderInspector();
+        openFxClipContextMenu(e, flt);
+      });
 
       leftHandle.addEventListener('mousedown', (e) => {
         if (e.button !== 0) return;
@@ -6272,6 +6307,28 @@
     state.videoContextClipId = null;
   }
 
+  function closeFxClipContextMenu() {
+    if (el.fxClipContextMenu) el.fxClipContextMenu.classList.add('hidden');
+    state.fxContextFilterId = null;
+  }
+
+  function openFxClipContextMenu(e, flt) {
+    if (!el.fxClipContextMenu || !flt) return;
+    closeA0MenuPopover();
+    closeFxMenuPopover();
+    closeVideoClipContextMenu();
+    closeTransitionPopover();
+    state.fxContextFilterId = flt.id;
+    if (el.fxCtxHeader) {
+      el.fxCtxHeader.textContent = `${getFilterDisplayLabel(flt.type)} (${clampFilterOpacity(flt.opacity)}%)`;
+    }
+    el.fxClipContextMenu.classList.remove('hidden');
+    const menuW = el.fxClipContextMenu.offsetWidth || 220;
+    const menuH = el.fxClipContextMenu.offsetHeight || 80;
+    el.fxClipContextMenu.style.left = `${Math.max(8, Math.min(window.innerWidth - menuW - 8, e.clientX))}px`;
+    el.fxClipContextMenu.style.top = `${Math.max(8, Math.min(window.innerHeight - menuH - 8, e.clientY))}px`;
+  }
+
   function openA0MenuPopover() {
     if (!el.a0MenuPopover || !el.trackBtnA0) return;
     if (state.a0MenuOpen) {
@@ -6280,6 +6337,7 @@
     }
     closeFxMenuPopover();
     closeVideoClipContextMenu();
+    closeFxClipContextMenu();
     if (el.a0MenuMuteLabel) {
       el.a0MenuMuteLabel.textContent = state.project?.trackMuted?.track0 ? 'Unmute A0 Track' : 'Mute A0 Track';
     }
@@ -6295,6 +6353,7 @@
   function openVideoClipContextMenu(e, clip) {
     if (!el.videoClipContextMenu) return;
     closeA0MenuPopover();
+    closeFxClipContextMenu();
     state.videoContextClipId = clip.id;
     const src = getSourceById(clip.sourceId);
     const linkedA0 = getLinkedA0Clip(clip.id);
@@ -7948,7 +8007,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.5.6').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.5.7').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -10850,7 +10909,7 @@
           if (bar) bar.style.opacity = String((0.25 + 0.75 * (op / 100)).toFixed(2));
           const sf = flt.startFrame || 0;
           const df = Math.max(1, flt.durationFrames || 1);
-          fltEl.title = `${getFilterDisplayLabel(flt.type)} (${op}%): ${sf}f → ${sf + df}f (${df}f / ${formatDurationShort(df / FPS)}) — Drag to move, drag edges to resize`;
+          fltEl.title = `${getFilterDisplayLabel(flt.type)} (${op}%): ${sf}f → ${sf + df}f (${df}f / ${formatDurationShort(df / FPS)}) — Drag to move, drag edges to resize, right-click to delete`;
         }
         applyVideoFiltersOverlay(getActiveVideoFiltersAtFrame(state.playheadFrame));
       };
@@ -10882,6 +10941,13 @@
     if (el.fxAddFogBtn) el.fxAddFogBtn.onclick = () => addVideoFilter('fog', state.fxMenuTargetFrame);
     if (el.fxAddSepiaBtn) el.fxAddSepiaBtn.onclick = () => addVideoFilter('sepia', state.fxMenuTargetFrame);
     if (el.fxAddBwBtn) el.fxAddBwBtn.onclick = () => addVideoFilter('bw', state.fxMenuTargetFrame);
+    if (el.fxCtxDeleteBtn) {
+      el.fxCtxDeleteBtn.onclick = () => {
+        const fid = state.fxContextFilterId;
+        closeFxClipContextMenu();
+        if (fid) deleteFilterById(fid);
+      };
+    }
 
     const silenceClipAudio = (clipId) => {
       stopReversedAudioSource(clipId);
@@ -10960,6 +11026,9 @@
       }
       if (state.videoContextClipId && !el.videoClipContextMenu.contains(e.target)) {
         closeVideoClipContextMenu();
+      }
+      if (state.fxContextFilterId && el.fxClipContextMenu && !el.fxClipContextMenu.contains(e.target)) {
+        closeFxClipContextMenu();
       }
     });
 
@@ -11600,10 +11669,11 @@
         return; // Ignore timeline editing hotkeys while in full screen
       }
 
-      if (e.key === 'Escape' && (state.a0MenuOpen || state.fxMenuOpen || state.videoContextClipId)) {
+      if (e.key === 'Escape' && (state.a0MenuOpen || state.fxMenuOpen || state.videoContextClipId || state.fxContextFilterId)) {
         closeA0MenuPopover();
         closeFxMenuPopover();
         closeVideoClipContextMenu();
+        closeFxClipContextMenu();
         return;
       }
       if (e.key === 'Escape' && el.masterAudioModal && !el.masterAudioModal.classList.contains('hidden')) {

@@ -1,6 +1,6 @@
 {
   "name": "montage-studio-macos",
-  "version": "1.5.6",
+  "version": "1.5.7",
   "description": "Local-first macOS Multi-Project Non-Destructive Video Montage Web App",
   "main": "server.js",
   "scripts": {
