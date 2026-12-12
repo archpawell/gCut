@@ -95,7 +95,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.5.8',
+        'version': '1.5.9',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -104,7 +104,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.5.8').lstrip('vV').strip() or '1.5.8'
+                ver = str(data.get('version') or '1.5.9').lstrip('vV').strip() or '1.5.9'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -1436,6 +1436,63 @@ def probe_hardware_encoders():
 def get_hw_support_snapshot():
     with hw_lock:
         return dict(hw_support)
+
+
+_filter_complex_file_flag_cache = {'path': None, 'flag': None}
+
+
+def get_ffmpeg_filter_complex_file_flag():
+    with hw_lock:
+        bin_path = ffmpeg_path
+        if bin_path and _filter_complex_file_flag_cache['path'] == bin_path and _filter_complex_file_flag_cache['flag']:
+            return _filter_complex_file_flag_cache['flag']
+
+    if not bin_path:
+        return '-/filter_complex'
+
+    detected_flag = '-/filter_complex'
+    tmp_fd, tmp_script = tempfile.mkstemp(prefix='gcut_fc_probe_', suffix='.txt')
+    try:
+        with os.fdopen(tmp_fd, 'w', encoding='utf-8', newline='\n') as f:
+            f.write('[0:v]null[vout]')
+        for candidate_flag in ('-/filter_complex', '-filter_complex_script'):
+            args = [
+                bin_path,
+                '-hide_banner',
+                '-loglevel', 'error',
+                '-f', 'lavfi',
+                '-i', 'color=c=black:s=16x16:r=24:d=0.05',
+                candidate_flag, tmp_script,
+                '-map', '[vout]',
+                '-f', 'null',
+                '-',
+            ]
+            try:
+                res = subprocess.run(
+                    args,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    detected_flag = candidate_flag
+                    break
+            except Exception:
+                pass
+    finally:
+        try:
+            if os.path.exists(tmp_script):
+                os.unlink(tmp_script)
+        except Exception:
+            pass
+
+    with hw_lock:
+        if ffmpeg_path == bin_path:
+            _filter_complex_file_flag_cache['path'] = bin_path
+            _filter_complex_file_flag_cache['flag'] = detected_flag
+    return detected_flag
 
 
 # ---------------------------------------------------------------------------
@@ -3383,10 +3440,11 @@ def build_export_pipeline(project, paths_obj, options):
 
     filter_script_path = None
     if len(filter_complex) > 24000:
+        os.makedirs(paths_obj['exportsDir'], exist_ok=True)
         filter_script_path = os.path.join(paths_obj['exportsDir'], '.filter_{}.txt'.format(int(time.time() * 1000)))
         with open(filter_script_path, 'w', encoding='utf-8', newline='\n') as f:
             f.write(filter_complex)
-        ffmpeg_args.extend(['-filter_complex_script', filter_script_path])
+        ffmpeg_args.extend([get_ffmpeg_filter_complex_file_flag(), filter_script_path])
     else:
         ffmpeg_args.extend(['-filter_complex', filter_complex])
 

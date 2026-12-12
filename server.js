@@ -454,6 +454,58 @@ function refreshToolBinaries(reprobeHw = false) {
   rifeModelDir = findRifeModelDir(rifePath);
   if (reprobeHw && ffmpegPath && ffmpegPath !== prevFfmpeg) {
     probeHardwareEncoders();
+
+const filterComplexFileFlagCache = { path: null, flag: null };
+
+function getFfmpegFilterComplexFileFlag() {
+  const binPath = ffmpegPath;
+  if (binPath && filterComplexFileFlagCache.path === binPath && filterComplexFileFlagCache.flag) {
+    return filterComplexFileFlagCache.flag;
+  }
+  if (!binPath) return '-/filter_complex';
+
+  let detectedFlag = '-/filter_complex';
+  const tmpScript = path.join(os.tmpdir(), `gcut_fc_probe_${process.pid}_${Date.now()}.txt`);
+  try {
+    fs.writeFileSync(tmpScript, '[0:v]null[vout]', 'utf8');
+    for (const candidateFlag of ['-/filter_complex', '-filter_complex_script']) {
+      try {
+        execFileSync(
+          binPath,
+          [
+            '-hide_banner',
+            '-loglevel', 'error',
+            '-f', 'lavfi',
+            '-i', 'color=c=black:s=16x16:r=24:d=0.05',
+            candidateFlag, tmpScript,
+            '-map', '[vout]',
+            '-f', 'null',
+            '-',
+          ],
+          { stdio: 'ignore', timeout: 8000 }
+        );
+        detectedFlag = candidateFlag;
+        break;
+      } catch {
+        // Try next flag candidate
+      }
+    }
+  } catch {
+    // Keep default -/filter_complex
+  } finally {
+    try {
+      if (fs.existsSync(tmpScript)) fs.unlinkSync(tmpScript);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
+  if (ffmpegPath === binPath) {
+    filterComplexFileFlagCache.path = binPath;
+    filterComplexFileFlagCache.flag = detectedFlag;
+  }
+  return detectedFlag;
+}
   }
 }
 
@@ -1042,6 +1094,58 @@ async function probeHardwareEncoders() {
 }
 
 probeHardwareEncoders();
+
+const filterComplexFileFlagCache = { path: null, flag: null };
+
+function getFfmpegFilterComplexFileFlag() {
+  const binPath = ffmpegPath;
+  if (binPath && filterComplexFileFlagCache.path === binPath && filterComplexFileFlagCache.flag) {
+    return filterComplexFileFlagCache.flag;
+  }
+  if (!binPath) return '-/filter_complex';
+
+  let detectedFlag = '-/filter_complex';
+  const tmpScript = path.join(os.tmpdir(), `gcut_fc_probe_${process.pid}_${Date.now()}.txt`);
+  try {
+    fs.writeFileSync(tmpScript, '[0:v]null[vout]', 'utf8');
+    for (const candidateFlag of ['-/filter_complex', '-filter_complex_script']) {
+      try {
+        execFileSync(
+          binPath,
+          [
+            '-hide_banner',
+            '-loglevel', 'error',
+            '-f', 'lavfi',
+            '-i', 'color=c=black:s=16x16:r=24:d=0.05',
+            candidateFlag, tmpScript,
+            '-map', '[vout]',
+            '-f', 'null',
+            '-',
+          ],
+          { stdio: 'ignore', timeout: 8000 }
+        );
+        detectedFlag = candidateFlag;
+        break;
+      } catch {
+        // Try next flag candidate
+      }
+    }
+  } catch {
+    // Keep default -/filter_complex
+  } finally {
+    try {
+      if (fs.existsSync(tmpScript)) fs.unlinkSync(tmpScript);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
+  if (ffmpegPath === binPath) {
+    filterComplexFileFlagCache.path = binPath;
+    filterComplexFileFlagCache.flag = detectedFlag;
+  }
+  return detectedFlag;
+}
 
 // ---------------------------------------------------------------------------
 // Helpers & Project Persistence
@@ -1838,7 +1942,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.5.8',
+    version: '1.5.9',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -1846,7 +1950,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.5.8').replace(/^v/i, '').trim() || '1.5.8';
+        const version = String(data.version || '1.5.9').replace(/^v/i, '').trim() || '1.5.9';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -5235,9 +5339,10 @@ function buildExportPipeline(project, pathsObj, options) {
 
   let filterScriptPath = null;
   if (filterComplex.length > 24000) {
+    fs.mkdirSync(pathsObj.exportsDir, { recursive: true });
     filterScriptPath = path.join(pathsObj.exportsDir, `.filter_${Date.now()}.txt`);
     fs.writeFileSync(filterScriptPath, filterComplex, 'utf8');
-    ffmpegArgs.push('-filter_complex_script', filterScriptPath);
+    ffmpegArgs.push(getFfmpegFilterComplexFileFlag(), filterScriptPath);
   } else {
     ffmpegArgs.push('-filter_complex', filterComplex);
   }

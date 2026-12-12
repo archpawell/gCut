@@ -1,11 +1,21 @@
 {
-  "version": "1.5.8",
+  "version": "1.5.9",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.9",
+      "type": "tiny",
+      "date": "2026-12-12",
+      "title": "Fix FFmpeg 8 Export Failure on Large Timelines (-/filter_complex)",
+      "changes": [
+        "Fixed FFmpeg 8.x export failure (Unrecognized option 'filter_complex_script') when exporting large or complex timelines (>24,000-character filtergraphs)",
+        "Auto-detects FFmpeg 6/7/8+ support for -/filter_complex <file> (cached per binary) with automatic fallback to -filter_complex_script for legacy FFmpeg (< 6.0) in both server.py and server.js"
+      ]
+    },
     {
       "version": "1.5.8",
       "type": "tiny",
