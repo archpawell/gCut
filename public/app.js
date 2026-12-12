@@ -75,7 +75,7 @@
   // -------------------------------------------------------------------------
   const state = {
     systemStatus: {
-      version: '1.5.5',
+      version: '1.5.6',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -88,7 +88,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.5.5',
+    appVersion: '1.5.6',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -307,7 +307,9 @@
 
     clipInspector: document.getElementById('clipInspector'),
     inspectorEmpty: document.getElementById('inspectorEmpty'),
+    inspectorIdent: document.getElementById('inspectorIdent'),
     inspectorControls: document.getElementById('inspectorControls'),
+    inspectorActions: document.getElementById('inspectorActions'),
     inspectorTrackBadge: document.getElementById('inspectorTrackBadge'),
     inspectorClipName: document.getElementById('inspectorClipName'),
     inspectorClipRange: document.getElementById('inspectorClipRange'),
@@ -5948,7 +5950,9 @@
     if (selFilter) {
       el.clipInspector?.classList.remove('hidden');
       el.inspectorEmpty.classList.add('hidden');
+      el.inspectorIdent?.classList.remove('hidden');
       el.inspectorControls.classList.remove('hidden');
+      el.inspectorActions?.classList.remove('hidden');
       el.videoInspectorGroup.classList.add('hidden');
       el.audioInspectorGroup.classList.add('hidden');
       if (el.filterInspectorGroup) el.filterInspectorGroup.classList.remove('hidden');
@@ -5974,9 +5978,11 @@
     if (el.filterInspectorGroup) el.filterInspectorGroup.classList.add('hidden');
     const sel = getSelectedClipObj();
     if (!sel) {
-      el.clipInspector?.classList.add('hidden');
+      el.clipInspector?.classList.remove('hidden');
       el.inspectorEmpty.classList.remove('hidden');
+      el.inspectorIdent?.classList.add('hidden');
       el.inspectorControls.classList.add('hidden');
+      el.inspectorActions?.classList.add('hidden');
       renderColorGradingPanel();
       return;
     }
@@ -5984,7 +5990,9 @@
     const { trackKey, clip, source } = sel;
     el.clipInspector?.classList.remove('hidden');
     el.inspectorEmpty.classList.add('hidden');
+    el.inspectorIdent?.classList.remove('hidden');
     el.inspectorControls.classList.remove('hidden');
+    el.inspectorActions?.classList.remove('hidden');
 
     el.inspectorTrackBadge.className = `track-pill ${
       trackKey === 'track0'
@@ -7940,7 +7948,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.5.5').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.5.6').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -10466,7 +10474,7 @@
     el.splitBtn.onclick = splitAtPlayhead;
     el.trimRightBtn.onclick = trimRightAtPlayhead;
 
-    // Ruler Scrubbing (1-frame increments)
+    // Ruler & Unused Timeline Lane Scrubbing (1-frame precision)
     const scrubToClientX = (clientX) => {
       const rect = el.timelineRuler.getBoundingClientRect();
       const rawFrame = Math.max(0, Math.round((clientX - rect.left) / state.pxPerFrame));
@@ -10477,7 +10485,9 @@
       syncPreviewAtCurrentFrame();
     };
 
-    el.timelineRuler.addEventListener('mousedown', (e) => {
+    const startTimelineScrub = (e) => {
+      if (e.button !== 0) return;
+      exitSourcePreview({ restorePreview: false });
       stopPlayback();
       scrubToClientX(e.clientX);
       const onMove = (me) => scrubToClientX(me.clientX);
@@ -10488,6 +10498,24 @@
       };
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
+    };
+
+    el.timelineRuler.addEventListener('mousedown', startTimelineScrub);
+
+    [
+      el.filterLane,
+      el.track1Lane,
+      el.track0Lane,
+      el.track2Lane,
+      el.track3Lane,
+      el.track4Lane,
+    ].forEach((lane) => {
+      if (!lane) return;
+      lane.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        if (e.target && e.target.closest && e.target.closest('.tl-clip, .tl-junction-btn, .tl-filter-clip')) return;
+        startTimelineScrub(e);
+      });
     });
 
     // Drop from Sources Bin onto 4 Timeline Lanes (Video Track + Audio 1-3)
@@ -10842,8 +10870,10 @@
       };
     }
     if (el.filterLane) {
-      el.filterLane.addEventListener('click', (e) => {
-        if (e.target.closest && e.target.closest('.tl-filter-clip')) return;
+      el.filterLane.addEventListener('contextmenu', (e) => {
+        if (e.target && e.target.closest && e.target.closest('.tl-filter-clip')) return;
+        e.preventDefault();
+        e.stopPropagation();
         const rect = el.filterLane.getBoundingClientRect();
         const clickFrame = Math.max(0, Math.round((e.clientX - rect.left) / state.pxPerFrame));
         openFxMenuPopover(clickFrame, el.filterLane, e.clientX);
@@ -10924,7 +10954,7 @@
         el.fxMenuPopover &&
         !el.fxMenuPopover.contains(e.target) &&
         !(el.trackBtnFx && el.trackBtnFx.contains(e.target)) &&
-        !(el.filterLane && el.filterLane.contains(e.target))
+        !(e.button === 2 && el.filterLane && el.filterLane.contains(e.target))
       ) {
         closeFxMenuPopover();
       }

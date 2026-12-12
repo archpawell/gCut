@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261212a" />
+  <link rel="stylesheet" href="/styles.css?v=20261212b" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -29,7 +29,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.5</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.6</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -393,128 +393,131 @@
       </section>
     </section>
 
-    <!-- Selected Clip Inspector Bar -->
-    <section id="clipInspector" class="inspector-bar hidden">
-      <div class="inspector-controls hidden" id="inspectorControls">
-        <div class="inspector-ident">
-          <span id="inspectorTrackBadge" class="track-pill">V1</span>
-          <strong id="inspectorClipName" class="inspector-title">Clip</strong>
-          <span id="inspectorClipRange" class="inspector-sub">0f → 120f</span>
-        </div>
-
-        <!-- Video Speed & Reverse (Track 1 only) -->
-        <div id="videoInspectorGroup" class="inspector-group hidden">
-          <label class="ctrl-label">
-            <span>Speed</span>
-            <select id="speedPresetSelect" class="select-sm">
-              <option value="0.25">0.25x</option>
-              <option value="0.5">0.5x</option>
-              <option value="0.75">0.75x</option>
-              <option value="1">1.0x</option>
-              <option value="1.5">1.5x</option>
-              <option value="2">2.0x</option>
-              <option value="4">4.0x</option>
-              <option value="custom">Custom</option>
-            </select>
-          </label>
-          <input
-            id="speedFineInput"
-            type="number"
-            min="0.25"
-            max="4"
-            step="0.05"
-            value="1"
-            class="input-num-sm"
-            title="Fine playback speed (0.25x to 4.0x)"
-          />
-          <button id="reverseToggleBtn" class="btn btn-toggle btn-sm" title="Toggle Reverse Playback">
-            <span class="material-symbols-rounded">replay</span>
-            <span>Reverse</span>
-          </button>
-          <button id="mirrorToggleBtn" class="btn btn-toggle btn-sm" title="Mirror Horizontally (Left-Right Flip)">
-            <span class="material-symbols-rounded">flip</span>
-            <span>Mirror</span>
-          </button>
-        </div>
-
-        <!-- Audio Volume & Fades (A0 / A1 / A2 / A3, or Track 1 with unlinked embedded audio) -->
-        <div id="audioInspectorGroup" class="inspector-group hidden">
-          <button id="clipMuteToggleBtn" type="button" class="btn btn-toggle btn-sm" title="Mute / Unmute Selected Audio Clip">
-            <span id="clipMuteIcon" class="material-symbols-rounded">volume_up</span>
-            <span id="clipMuteLabel">Mute</span>
-          </button>
-          <label class="ctrl-label">
-            <span class="material-symbols-rounded">volume_up</span>
-            <input id="volumeRange" type="range" min="0" max="200" step="1" value="100" />
-            <span id="volumeLabel" class="val-readout">100%</span>
-          </label>
-          <label class="ctrl-label" title="Fade-In (0.1s step)">
-            <span>Fade In</span>
-            <input id="fadeInInput" type="number" min="0" max="60" step="0.1" value="0.0" class="input-num-sm" />
-            <span class="unit-label">s</span>
-          </label>
-          <label class="ctrl-label" title="Fade-Out (0.1s step)">
-            <span>Fade Out</span>
-            <input id="fadeOutInput" type="number" min="0" max="60" step="0.1" value="0.0" class="input-num-sm" />
-            <span class="unit-label">s</span>
-          </label>
-          <button id="inspectorMasterAudioBtn" type="button" class="btn btn-outlined btn-sm" title="Open Master Audio Studio for Selected Audio">
-            <span class="material-symbols-rounded">graphic_eq</span>
-            <span>Master</span>
-          </button>
-        </div>
-
-        <!-- Video Filter Segment Inspector (5px FX Strip) -->
-        <div id="filterInspectorGroup" class="inspector-group hidden">
-          <label class="ctrl-label">
-            <span>Filter Type</span>
-            <select id="filterTypeSelect" class="select-sm">
-              <option value="fog">Fog</option>
-              <option value="sepia">Sepia</option>
-              <option value="bw">Black &amp; White</option>
-            </select>
-          </label>
-          <label class="ctrl-label" title="Filter intensity / transparency (0% = off, 100% = full effect, 5% step)">
-            <span>Transparency</span>
-            <input id="filterOpacityRange" class="fx-opacity-range" type="range" min="0" max="100" step="5" value="100" />
-            <span id="filterOpacityLabel" class="val-readout">100%</span>
-          </label>
-          <span class="inspector-sub">Drag bar to move • Drag edges to resize</span>
-        </div>
-
-        <div class="inspector-actions">
-          <button id="deleteClipBtn" class="btn btn-danger btn-sm" title="Delete Selected Clip (Delete / Backspace)">
-            <span class="material-symbols-rounded">delete</span>
-            <span>Delete</span>
-          </button>
-        </div>
-      </div>
-    </section>
-
-    <!-- Bottom Workspace: 3-Track Timeline Editor -->
+    <!-- Bottom Workspace: Single-Row Timeline Toolbar + 5-Track Canvas -->
     <section class="timeline-section">
-      <div class="timeline-toolbar">
+      <div id="clipInspector" class="timeline-toolbar">
         <div class="timeline-toolbar-left">
-          <span class="material-symbols-rounded">view_timeline</span>
-          <span class="timeline-title">Timeline (24 fps Magnetic &amp; Audio Layers)</span>
+          <span class="timeline-brand">
+            <span class="material-symbols-rounded">view_timeline</span>
+            <span class="timeline-title">Timeline</span>
+          </span>
+
+          <div class="inspector-ident hidden" id="inspectorIdent">
+            <span id="inspectorTrackBadge" class="track-pill">V1</span>
+            <strong id="inspectorClipName" class="inspector-title">Clip</strong>
+            <span id="inspectorClipRange" class="inspector-sub">0f → 120f</span>
+          </div>
+
           <button id="trackBtnFx" type="button" class="btn btn-tonal btn-sm btn-add-fx" title="Add Video Filter (Fog, Sepia, Black &amp; White) at playhead">
             <span class="material-symbols-rounded">auto_fix_high</span>
             <span>Add FX</span>
           </button>
+
           <div class="inspector-empty timeline-selection-hint" id="inspectorEmpty">
             <span class="material-symbols-rounded">tune</span>
             <span>Select any clip on Video Track or Audio 1–3 to adjust speed, reverse, volume, or fades.</span>
           </div>
+
+          <div class="inspector-controls hidden" id="inspectorControls">
+            <!-- Video Speed & Reverse (Track 1 only) -->
+            <div id="videoInspectorGroup" class="inspector-group hidden">
+              <label class="ctrl-label">
+                <span>Speed</span>
+                <select id="speedPresetSelect" class="select-sm">
+                  <option value="0.25">0.25x</option>
+                  <option value="0.5">0.5x</option>
+                  <option value="0.75">0.75x</option>
+                  <option value="1">1.0x</option>
+                  <option value="1.5">1.5x</option>
+                  <option value="2">2.0x</option>
+                  <option value="4">4.0x</option>
+                  <option value="custom">Custom</option>
+                </select>
+              </label>
+              <input
+                id="speedFineInput"
+                type="number"
+                min="0.25"
+                max="4"
+                step="0.05"
+                value="1"
+                class="input-num-sm"
+                title="Fine playback speed (0.25x to 4.0x)"
+              />
+              <button id="reverseToggleBtn" class="btn btn-toggle btn-sm" title="Toggle Reverse Playback">
+                <span class="material-symbols-rounded">replay</span>
+                <span>Reverse</span>
+              </button>
+              <button id="mirrorToggleBtn" class="btn btn-toggle btn-sm" title="Mirror Horizontally (Left-Right Flip)">
+                <span class="material-symbols-rounded">flip</span>
+                <span>Mirror</span>
+              </button>
+            </div>
+
+            <!-- Audio Volume & Fades (A0 / A1 / A2 / A3, or Track 1 with unlinked embedded audio) -->
+            <div id="audioInspectorGroup" class="inspector-group hidden">
+              <button id="clipMuteToggleBtn" type="button" class="btn btn-toggle btn-sm" title="Mute / Unmute Selected Audio Clip">
+                <span id="clipMuteIcon" class="material-symbols-rounded">volume_up</span>
+                <span id="clipMuteLabel">Mute</span>
+              </button>
+              <label class="ctrl-label">
+                <span class="material-symbols-rounded">volume_up</span>
+                <input id="volumeRange" type="range" min="0" max="200" step="1" value="100" />
+                <span id="volumeLabel" class="val-readout">100%</span>
+              </label>
+              <label class="ctrl-label" title="Fade-In (0.1s step)">
+                <span>Fade In</span>
+                <input id="fadeInInput" type="number" min="0" max="60" step="0.1" value="0.0" class="input-num-sm" />
+                <span class="unit-label">s</span>
+              </label>
+              <label class="ctrl-label" title="Fade-Out (0.1s step)">
+                <span>Fade Out</span>
+                <input id="fadeOutInput" type="number" min="0" max="60" step="0.1" value="0.0" class="input-num-sm" />
+                <span class="unit-label">s</span>
+              </label>
+              <button id="inspectorMasterAudioBtn" type="button" class="btn btn-outlined btn-sm" title="Open Master Audio Studio for Selected Audio">
+                <span class="material-symbols-rounded">graphic_eq</span>
+                <span>Master</span>
+              </button>
+            </div>
+
+            <!-- Video Filter Segment Inspector (5px FX Strip) -->
+            <div id="filterInspectorGroup" class="inspector-group hidden" title="Drag bar to move • Drag edges to resize">
+              <label class="ctrl-label">
+                <span>Filter Type</span>
+                <select id="filterTypeSelect" class="select-sm">
+                  <option value="fog">Fog</option>
+                  <option value="sepia">Sepia</option>
+                  <option value="bw">Black &amp; White</option>
+                </select>
+              </label>
+              <label class="ctrl-label" title="Filter intensity / transparency (0% = off, 100% = full effect, 5% step)">
+                <span>Transparency</span>
+                <input id="filterOpacityRange" class="fx-opacity-range" type="range" min="0" max="100" step="5" value="100" />
+                <span id="filterOpacityLabel" class="val-readout">100%</span>
+              </label>
+            </div>
+          </div>
         </div>
+
         <div class="timeline-toolbar-right">
-          <button id="zoomFitBtn" class="btn btn-outlined btn-sm" title="Fit entire project in timeline">
-            <span class="material-symbols-rounded">fit_screen</span>
-            <span>Fit</span>
-          </button>
-          <span class="material-symbols-rounded zoom-icon">zoom_out</span>
-          <input id="zoomSlider" type="range" min="0" max="100" value="35" class="zoom-slider" title="Playhead-centered zoom (Cmd+Wheel)" />
-          <span class="material-symbols-rounded zoom-icon">zoom_in</span>
-          <span id="zoomScaleLabel" class="zoom-readout">4.0 px/f</span>
+          <div class="timeline-zoom-group">
+            <button id="zoomFitBtn" class="btn btn-outlined btn-sm" title="Fit entire project in timeline">
+              <span class="material-symbols-rounded">fit_screen</span>
+              <span>Fit</span>
+            </button>
+            <span class="material-symbols-rounded zoom-icon">zoom_out</span>
+            <input id="zoomSlider" type="range" min="0" max="100" value="35" class="zoom-slider" title="Playhead-centered zoom (Cmd+Wheel)" />
+            <span class="material-symbols-rounded zoom-icon">zoom_in</span>
+            <span id="zoomScaleLabel" class="zoom-readout">4.0 px/f</span>
+          </div>
+
+          <div class="inspector-actions hidden" id="inspectorActions">
+            <button id="deleteClipBtn" class="btn btn-danger btn-sm" title="Delete Selected Clip (Delete / Backspace)">
+              <span class="material-symbols-rounded">delete</span>
+              <span>Delete</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -545,7 +548,7 @@
           <div id="timelineInner" class="timeline-inner">
             <canvas id="timelineRuler" class="timeline-ruler" height="28"></canvas>
 
-            <div id="filterLane" class="track-lane track-lane-fx" data-track="filters" title="Video Filters Line — Click to add Fog, Sepia, or Black &amp; White">
+            <div id="filterLane" class="track-lane track-lane-fx" data-track="filters" title="Video Filters Line — Left-click to move playhead • Right-click to add Fog, Sepia, or Black &amp; White">
               <div class="fx-lane-rail"></div>
             </div>
             <div id="track1Lane" class="track-lane track-lane-v1" data-track="track1">
@@ -1744,6 +1747,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261212a"></script>
+  <script src="/app.js?v=20261212b"></script>
 </body>
 </html>

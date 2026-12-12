@@ -933,16 +933,6 @@ code {
   font-variant-numeric: tabular-nums;
 }
 
-/* Selected Clip Inspector Bar */
-.inspector-bar {
-  height: 46px;
-  background: var(--bg-surface);
-  border-bottom: 1px solid var(--border-subtle);
-  padding: 0 14px;
-  display: flex;
-  align-items: center;
-}
-
 .inspector-empty {
   display: flex;
   align-items: center;
@@ -952,18 +942,24 @@ code {
 }
 
 .inspector-controls {
-  width: 100%;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 14px;
+  gap: 10px;
+  flex-shrink: 0;
 }
 
 .inspector-ident {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
   min-width: 0;
+}
+
+.inspector-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
 }
 
 .track-pill {
@@ -1002,7 +998,8 @@ code {
 
 .inspector-title {
   font-size: 13px;
-  max-width: 180px;
+  max-width: 140px;
+  min-width: 48px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1012,12 +1009,15 @@ code {
   font-size: 11.5px;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .inspector-group {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .ctrl-label {
@@ -1042,7 +1042,11 @@ code {
 }
 
 .input-num-sm {
-  width: 64px;
+  width: 56px;
+}
+
+#volumeRange {
+  width: 84px;
 }
 
 .val-readout {
@@ -1059,21 +1063,28 @@ code {
 
 /* 5-Track Timeline Section + 5px Video Filters Strip */
 .timeline-section {
-  height: 318px;
-  min-height: 308px;
+  height: 324px;
+  min-height: 314px;
   background: var(--bg-surface);
   display: flex;
   flex-direction: column;
 }
 
 .timeline-toolbar {
-  height: 36px;
-  padding: 0 14px;
+  height: 42px;
+  min-height: 42px;
+  padding: 0 12px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.timeline-toolbar::-webkit-scrollbar {
+  display: none;
 }
 
 .timeline-toolbar-left,
@@ -1085,10 +1096,24 @@ code {
 
 .timeline-toolbar-left {
   min-width: 0;
-  flex: 1;
+  flex: 1 1 auto;
 }
 
 .timeline-toolbar-right {
+  flex-shrink: 0;
+}
+
+.timeline-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.timeline-zoom-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   flex-shrink: 0;
 }
 
@@ -1150,7 +1175,7 @@ code {
 }
 
 .zoom-slider {
-  width: 130px;
+  width: 96px;
   accent-color: var(--accent-blue);
 }
 
@@ -1353,8 +1378,8 @@ code {
   right: 0;
   top: 4px;
   height: 5px;
-  background: var(--bg-elevated);
-  opacity: 0.45;
+  background: #999999;
+  opacity: 0.25;
   pointer-events: none;
 }
 

@@ -1,11 +1,23 @@
 {
-  "version": "1.5.5",
+  "version": "1.5.6",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.6",
+      "type": "tiny",
+      "date": "2026-12-12",
+      "title": "Unused-Space Timeline Seek, Right-Click FX Menu, Gray FX Rail & Single-Row Timeline Toolbar",
+      "changes": [
+        "Left-clicking empty space on the Video Filters (FX) line, Video Track, or Audio A0–A3 lanes now moves the playhead directly to that frame while preserving clip selection, drag, trim, and junction interactions",
+        "Changed the Video Filters (FX) line menu trigger from left-click to right-click only so left-click seeks smoothly without popping open the Add Filter menu",
+        "Updated the FX lane rail background to #999999 at 75% transparency (opacity 0.25)",
+        "Removed the separate second timeline header row and consolidated Timeline, active clip metadata, Add FX, clip/filter inspector controls, Fit, Zoom slider, and Delete into one compact single-row toolbar"
+      ]
+    },
     {
       "version": "1.5.5",
       "type": "tiny",
