@@ -1,11 +1,22 @@
 {
-  "version": "1.5.14",
+  "version": "1.5.15",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.15",
+      "type": "tiny",
+      "date": "2026-12-13",
+      "title": "Audio Beat Detection, Beat Magnet Dots & MagSnap Snapping",
+      "changes": [
+        "Added CapCut-style on-demand audio beat detection via right-click menu on A0 and A1–A3 audio clips (Detect Beats Main / Detailed / Clear Beat Dots), powered by a two-band onset + dynamic programming beat tracker with per-source disk caching in both server.py and server.js",
+        "Rendered a 2px golden beat rail with 5×5px square beat dots across beat-enabled audio clips (supporting trimming, speed, reverse, locked audio groups, and direct click-to-jump playhead navigation)",
+        "Integrated beat dots as magnetic connectors across MagSnap: Video Track left/right trims, audio/locked-group drags and trims, FX drags/trims, and ruler/empty-lane playhead clicks snap directly onto beat dots"
+      ]
+    },
     {
       "version": "1.5.14",
       "type": "tiny",

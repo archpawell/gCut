@@ -109,7 +109,7 @@
 
   const state = {
     systemStatus: {
-      version: '1.5.14',
+      version: '1.5.15',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -122,7 +122,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.5.14',
+    appVersion: '1.5.15',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -168,6 +168,8 @@
     pxPerFrame: 4.0,
 
     peaksCache: new Map(), // sourceId -> number[]
+    beatsCache: new Map(), // sourceId -> { beats1, beats2, bpm, durationSec }
+    detectingBeatsClipIds: new Set(),
 
     // Audio / Master Clock
     audioCtx: null,
@@ -577,6 +579,14 @@
     ctxLockAudioGroupLabel: document.getElementById('ctxLockAudioGroupLabel'),
     ctxUnlockAudioGroupBtn: document.getElementById('ctxUnlockAudioGroupBtn'),
     ctxUnlockAudioGroupLabel: document.getElementById('ctxUnlockAudioGroupLabel'),
+    ctxAudioManualDivider: document.getElementById('ctxAudioManualDivider'),
+    ctxDetectBeats1Btn: document.getElementById('ctxDetectBeats1Btn'),
+    ctxDetectBeats1Label: document.getElementById('ctxDetectBeats1Label'),
+    ctxDetectBeats2Btn: document.getElementById('ctxDetectBeats2Btn'),
+    ctxDetectBeats2Label: document.getElementById('ctxDetectBeats2Label'),
+    ctxClearBeatsBtn: document.getElementById('ctxClearBeatsBtn'),
+    ctxClearBeatsLabel: document.getElementById('ctxClearBeatsLabel'),
+    ctxAudioBeatsDivider: document.getElementById('ctxAudioBeatsDivider'),
     ctxToggleAudioMuteBtn: document.getElementById('ctxToggleAudioMuteBtn'),
     ctxToggleAudioMuteLabel: document.getElementById('ctxToggleAudioMuteLabel'),
     ctxDeleteAudioBtn: document.getElementById('ctxDeleteAudioBtn'),
@@ -969,16 +979,53 @@
         })
       : [];
     sanitizeTrack1LockGroups(project.tracks.track1);
+
+    const normalizeClipBeatFields = (clip) => {
+      if (!clip || typeof clip !== 'object') return;
+      const cleanMode = clip.beatMode === 'beats1' || clip.beatMode === 'beats2' ? clip.beatMode : null;
+      const rawTimes = cleanMode && Array.isArray(clip.beatTimesSec) ? clip.beatTimesSec : null;
+      const cleanTimes = [];
+      if (cleanMode && rawTimes) {
+        const seen = new Set();
+        for (const v of rawTimes) {
+          const num = Number(v);
+          if (Number.isFinite(num) && num >= 0) {
+            const r = Number(num.toFixed(4));
+            if (!seen.has(r)) {
+              seen.add(r);
+              cleanTimes.push(r);
+              if (cleanTimes.length >= 20000) break;
+            }
+          }
+        }
+        cleanTimes.sort((a, b) => a - b);
+      }
+      if (cleanMode && cleanTimes.length > 0) {
+        clip.beatMode = cleanMode;
+        clip.beatTimesSec = cleanTimes;
+        const bpm = Number(clip.beatBpm);
+        if (Number.isFinite(bpm) && bpm > 0) clip.beatBpm = Number(bpm.toFixed(1));
+        else delete clip.beatBpm;
+      } else {
+        delete clip.beatMode;
+        delete clip.beatTimesSec;
+        delete clip.beatBpm;
+      }
+    };
+
     project.tracks.track0 = Array.isArray(project.tracks.track0)
       ? project.tracks.track0.map((c) => {
           const sp = Number(c && c.speed);
-          return {
+          const next = {
             ...c,
             speed: Number.isFinite(sp) && sp > 0 ? sp : 1,
             reversed: Boolean(c && c.reversed),
             mirrored: Boolean(c && c.mirrored),
             muted: Boolean(c && c.muted),
           };
+          delete next.lockGroupId;
+          normalizeClipBeatFields(next);
+          return next;
         })
       : [];
     for (const tk of MANUAL_AUDIO_TRACK_KEYS) {
@@ -989,6 +1036,7 @@
             const gid = typeof c.lockGroupId === 'string' ? c.lockGroupId.trim() : '';
             if (gid) next.lockGroupId = gid;
             else delete next.lockGroupId;
+            normalizeClipBeatFields(next);
             return next;
           })
         : [];
@@ -1463,10 +1511,57 @@
     return new Set([excludeClipIdOrSet]);
   }
 
-  function getSnapTargets(excludeClipId = null) {
+  function getClipBeatTimelineFrames(clip, trackKey) {
+    if (
+      !clip ||
+      !AUDIO_TRACK_KEYS.includes(trackKey) ||
+      !Array.isArray(clip.beatTimesSec) ||
+      clip.beatTimesSec.length === 0
+    ) {
+      return [];
+    }
+    const clipStart = clip.timelineStartFrame || 0;
+    const clipDur = getClipDurationFrames(clip, trackKey);
+    const clipEnd = clipStart + clipDur;
+    const speed = Number(clip.speed) > 0 ? Number(clip.speed) : 1;
+    const inSec = (clip.inFrame || 0) / FPS;
+    const outSec = (clip.outFrame || 0) / FPS;
+    const reversed = Boolean(clip.reversed);
+    const epsSec = 1e-4;
+    const seenFrames = new Set();
+    const dots = [];
+    for (const rawT of clip.beatTimesSec) {
+      const tSec = Number(rawT);
+      if (!Number.isFinite(tSec) || tSec < inSec - epsSec || tSec > outSec + epsSec) continue;
+      const relSec = reversed ? (outSec - tSec) / speed : (tSec - inSec) / speed;
+      const frame = Math.max(clipStart, Math.min(clipEnd, Math.round(clipStart + relSec * FPS)));
+      if (seenFrames.has(frame)) continue;
+      seenFrames.add(frame);
+      dots.push({ sourceSec: tSec, frame });
+    }
+    dots.sort((a, b) => a.frame - b.frame);
+    return dots;
+  }
+
+  function getActiveBeatSnapFrames(excludeSet = null) {
+    if (!state.project) return [];
+    const frames = new Set();
+    for (const tk of AUDIO_TRACK_KEYS) {
+      for (const c of state.project.tracks?.[tk] || []) {
+        if (!c || (excludeSet && excludeSet.has(c.id))) continue;
+        if (!Array.isArray(c.beatTimesSec) || c.beatTimesSec.length === 0) continue;
+        for (const dot of getClipBeatTimelineFrames(c, tk)) {
+          frames.add(dot.frame);
+        }
+      }
+    }
+    return Array.from(frames);
+  }
+
+  function getSnapTargets(excludeClipId = null, { includePlayhead = true } = {}) {
     if (!state.project) return [];
     const excludeSet = buildSnapExcludeSet(excludeClipId);
-    const targets = new Set([0, state.playheadFrame]);
+    const targets = new Set(includePlayhead ? [0, state.playheadFrame] : [0]);
     for (const tk of ALL_TRACK_KEYS) {
       for (const c of state.project.tracks?.[tk] || []) {
         if (excludeSet && excludeSet.has(c.id)) continue;
@@ -1483,16 +1578,19 @@
       targets.add(start);
       targets.add(end);
     }
+    for (const beatFrame of getActiveBeatSnapFrames(excludeSet)) {
+      targets.add(beatFrame);
+    }
     return Array.from(targets);
   }
 
-  function snapFrameIfEnabled(rawFrame, excludeClipId = null) {
+  function snapFrameIfEnabled(rawFrame, excludeClipId = null, opts = {}) {
     const rounded = Math.max(0, Math.round(rawFrame));
     if (!state.project?.snapEnabled) {
       return { frame: rounded, snappedTo: null };
     }
     const frameThreshold = SNAP_PX_THRESHOLD / state.pxPerFrame;
-    const targets = getSnapTargets(excludeClipId);
+    const targets = getSnapTargets(excludeClipId, opts);
     let bestFrame = rounded;
     let bestDist = Infinity;
     let snappedTo = null;
@@ -1509,12 +1607,18 @@
   }
 
   function showSnapGuide(snappedFrame) {
+    Array.from(document.querySelectorAll('.tl-beat-dot.snap-active')).forEach((dotEl) => {
+      dotEl.classList.remove('snap-active');
+    });
     if (snappedFrame === null || snappedFrame === undefined) {
       el.snapGuideLine.classList.add('hidden');
       return;
     }
     el.snapGuideLine.style.left = `${snappedFrame * state.pxPerFrame}px`;
     el.snapGuideLine.classList.remove('hidden');
+    Array.from(document.querySelectorAll(`.tl-beat-dot[data-beat-frame="${snappedFrame}"]`)).forEach((dotEl) => {
+      dotEl.classList.add('snap-active');
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -2375,6 +2479,8 @@
     releaseAllMediaBuffers();
 
     const { project } = await apiJson(`/api/projects/${projectId}`);
+    state.beatsCache.clear();
+    state.detectingBeatsClipIds.clear();
     state.project = normalizeProjectModel(project);
     state.selectedClip = null;
     state.selectedTrack1ClipIds = [];
@@ -4723,6 +4829,7 @@
       }
       const clone = {
         ...it.clip,
+        ...(Array.isArray(it.clip.beatTimesSec) ? { beatTimesSec: it.clip.beatTimesSec.slice() } : {}),
         id: makeClipId(),
         timelineStartFrame: Math.max(0, Math.round((it.clip.timelineStartFrame || 0) + spanLen)),
       };
@@ -5089,6 +5196,7 @@
       if (origA0) {
         state.project.tracks.track0.push({
           ...origA0,
+          ...(Array.isArray(origA0.beatTimesSec) ? { beatTimesSec: origA0.beatTimesSec.slice() } : {}),
           id: makeClipId(),
           linkedVideoClipId: oldToNewId.get(orig.id),
         });
@@ -5671,6 +5779,7 @@
       return {
         leftSeg: {
           ...clip,
+          ...(Array.isArray(clip.beatTimesSec) ? { beatTimesSec: clip.beatTimesSec.slice() } : {}),
           ...baseGrades,
           inFrame: splitSourceFrame,
           outFrame: clip.outFrame,
@@ -5678,6 +5787,7 @@
         },
         rightSeg: {
           ...clip,
+          ...(Array.isArray(clip.beatTimesSec) ? { beatTimesSec: clip.beatTimesSec.slice() } : {}),
           ...baseGrades,
           id: makeClipId(),
           inFrame: clip.inFrame,
@@ -5691,6 +5801,7 @@
     return {
       leftSeg: {
         ...clip,
+        ...(Array.isArray(clip.beatTimesSec) ? { beatTimesSec: clip.beatTimesSec.slice() } : {}),
         ...baseGrades,
         inFrame: clip.inFrame,
         outFrame: splitSourceFrame,
@@ -5698,6 +5809,7 @@
       },
       rightSeg: {
         ...clip,
+        ...(Array.isArray(clip.beatTimesSec) ? { beatTimesSec: clip.beatTimesSec.slice() } : {}),
         ...baseGrades,
         id: makeClipId(),
         inFrame: splitSourceFrame,
@@ -5762,6 +5874,7 @@
       if (linkedA0) {
         const rightA0 = {
           ...linkedA0,
+          ...(Array.isArray(linkedA0.beatTimesSec) ? { beatTimesSec: linkedA0.beatTimesSec.slice() } : {}),
           id: makeClipId(),
           linkedVideoClipId: segs.rightSeg.id,
           fadeInSec: 0,
@@ -6351,9 +6464,12 @@
             : isManualAudioLane
               ? isSelected && audioMultiUnlocked && !isAudioLocked
               : false;
+        const beatDots = AUDIO_TRACK_KEYS.includes(lane.key) ? getClipBeatTimelineFrames(clip, lane.key) : [];
 
         const clipEl = document.createElement('div');
-        clipEl.className = `tl-clip ${lane.cls}${linkedA0 ? ' has-linked-a0' : ''}${clip.muted ? ' clip-muted' : ''}${
+        clipEl.className = `tl-clip ${lane.cls}${linkedA0 ? ' has-linked-a0' : ''}${
+          beatDots.length > 0 ? ' has-beats' : ''
+        }${clip.muted ? ' clip-muted' : ''}${
           isSelected ? ' selected' : ''
         }${isMultiUnlocked ? ' multi-selected' : ''}${
           isLocked ? ' locked-member' : ''
@@ -6671,6 +6787,13 @@
             renderInspector();
             openAudioClipContextMenu(e, clip, lane.key);
           });
+        } else if (lane.key === 'track0') {
+          clipEl.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            selectAudioClipOrGroup(lane.key, clip.id);
+            openAudioClipContextMenu(e, clip, lane.key);
+          });
         }
 
         // Trim Left / Right Edge (1-frame precision; disabled on auto A0 and interior locked edges)
@@ -6721,6 +6844,41 @@
         }
 
         lane.el.appendChild(clipEl);
+        if (beatDots.length > 0) {
+          const beatOverlay = document.createElement('div');
+          beatOverlay.className = 'tl-beat-overlay';
+          beatOverlay.dataset.clipId = clip.id;
+          beatOverlay.style.left = `${leftPx}px`;
+          beatOverlay.style.width = `${widthPx}px`;
+          const beatLine = document.createElement('div');
+          beatLine.className = 'tl-beat-line';
+          beatOverlay.appendChild(beatLine);
+
+          let lastRenderedDotPx = -Infinity;
+          for (const dot of beatDots) {
+            const relLeftPx = (dot.frame - visStart) * state.pxPerFrame;
+            if (relLeftPx < -1 || relLeftPx > widthPx + 1) continue;
+            if (relLeftPx - lastRenderedDotPx < 6) continue;
+            lastRenderedDotPx = relLeftPx;
+            const dotEl = document.createElement('div');
+            dotEl.className = 'tl-beat-dot';
+            dotEl.dataset.beatFrame = String(dot.frame);
+            dotEl.dataset.clipId = clip.id;
+            dotEl.style.left = `${relLeftPx}px`;
+            dotEl.title = `Beat (${framesToTimecode(dot.frame)} • f${dot.frame}) — Click to jump playhead`;
+            dotEl.addEventListener('mousedown', (e) => {
+              if (e.button !== 0) return;
+              e.stopPropagation();
+              exitSourcePreview({ restorePreview: false });
+              stopPlayback();
+              state.playheadFrame = dot.frame;
+              updatePlayheadUI();
+              syncPreviewAtCurrentFrame();
+            });
+            beatOverlay.appendChild(dotEl);
+          }
+          lane.el.appendChild(beatOverlay);
+        }
         if (lane.key === 'track1' && clipEl.classList.contains('has-thumb')) {
           layoutClipEndFrame(clipEl, src, clip, widthPx);
         }
@@ -7227,6 +7385,8 @@
           if (activeLaneEl) {
             const node = activeLaneEl.querySelector(`.tl-clip[data-clip-id="${it.clip.id}"]`);
             if (node) node.style.left = `${nextStart * state.pxPerFrame}px`;
+            const beatOv = activeLaneEl.querySelector(`.tl-beat-overlay[data-clip-id="${it.clip.id}"]`);
+            if (beatOv) beatOv.style.left = `${nextStart * state.pxPerFrame}px`;
           } else if (clipEl && it.clip.id === clip.id) {
             clipEl.style.left = `${nextStart * state.pxPerFrame}px`;
           }
@@ -7286,6 +7446,23 @@
       if (side === 'right' && edges.uniqueRightId !== clip.id) return;
     }
     const audioExcludeSnap = audioGrp.length >= 2 ? new Set(audioGrp.map((it) => it.clip.id)) : clip.id;
+    let track1TrimExcludeSet = clip.id;
+    if (trackKey === 'track1') {
+      const ex = new Set([clip.id]);
+      const t1List = state.project?.tracks?.track1 || [];
+      const clipIdx = t1List.findIndex((c) => c.id === clip.id);
+      if (clipIdx !== -1) {
+        const linkedStartIdx = side === 'left' ? clipIdx : clipIdx + 1;
+        for (let k = clipIdx + 1; k < t1List.length; k += 1) {
+          ex.add(t1List[k].id);
+        }
+        for (let k = linkedStartIdx; k < t1List.length; k += 1) {
+          const a0 = getLinkedA0Clip(t1List[k].id);
+          if (a0) ex.add(a0.id);
+        }
+      }
+      track1TrimExcludeSet = ex;
+    }
     const src = getSourceById(clip.sourceId);
     const maxSourceFrames = Math.max(2, src?.totalFrames || clip.outFrame);
     const speed = Number(clip.speed) > 0 ? Number(clip.speed) : 1;
@@ -7317,22 +7494,55 @@
       }
 
       const rawDeltaTimelineFrames = Math.round(dx / state.pxPerFrame);
+      let trimSnapGuide = null;
 
       if (trackKey === 'track1') {
-        const deltaSrc = Math.round(rawDeltaTimelineFrames * speed);
+        let deltaSrc = Math.round(rawDeltaTimelineFrames * speed);
         let nextIn = clip.inFrame;
         let nextOut = clip.outFrame;
+
         if (side === 'left') {
+          const targetCursorRaw = Math.max(0, origTlStart + rawDeltaTimelineFrames);
+          const snap = snapFrameIfEnabled(targetCursorRaw, track1TrimExcludeSet);
+          if (snap.snappedTo !== null) {
+            deltaSrc = Math.round((snap.frame - origTlStart) * speed);
+          }
           if (clip.reversed) {
             nextOut = Math.min(maxSourceFrames, Math.max(clip.inFrame + minSrcSpan, origOut - deltaSrc));
           } else {
             nextIn = Math.max(0, Math.min(clip.outFrame - minSrcSpan, origIn + deltaSrc));
           }
+          const actualDeltaTimeline = clip.reversed
+            ? Math.round((origOut - nextOut) / speed)
+            : Math.round((nextIn - origIn) / speed);
+          if (snap.snappedTo !== null && origTlStart + actualDeltaTimeline === snap.frame) {
+            trimSnapGuide = snap.snappedTo;
+          }
         } else {
+          const targetEndRaw = Math.max(
+            origTlStart + minAllowedFrames,
+            origTlStart + origTlDur + rawDeltaTimelineFrames
+          );
+          const snap = snapFrameIfEnabled(targetEndRaw, track1TrimExcludeSet);
+          if (snap.snappedTo !== null) {
+            const desiredTlDur = Math.max(minAllowedFrames, snap.frame - origTlStart);
+            let targetSrcSpan = Math.max(minSrcSpan, Math.round(desiredTlDur * speed));
+            while (targetSrcSpan > minSrcSpan && Math.floor((targetSrcSpan - 1) / speed) >= desiredTlDur) {
+              targetSrcSpan -= 1;
+            }
+            while (Math.floor(targetSrcSpan / speed) < desiredTlDur) {
+              targetSrcSpan += 1;
+            }
+            deltaSrc = targetSrcSpan - (origOut - origIn);
+          }
           if (clip.reversed) {
             nextIn = Math.max(0, Math.min(clip.outFrame - minSrcSpan, origIn - deltaSrc));
           } else {
             nextOut = Math.min(maxSourceFrames, Math.max(clip.inFrame + minSrcSpan, origOut + deltaSrc));
+          }
+          const actualTlDur = Math.max(1, Math.floor((nextOut - nextIn) / speed));
+          if (snap.snappedTo !== null && origTlStart + actualTlDur === snap.frame) {
+            trimSnapGuide = snap.snappedTo;
           }
         }
         const hitMinClamp =
@@ -7357,17 +7567,22 @@
           const clampedShift = Math.max(-origIn, Math.min(maxShift, snap.frame - origTlStart));
           clip.inFrame = origIn + clampedShift;
           clip.timelineStartFrame = Math.max(0, origTlStart + clampedShift);
-          showSnapGuide(snap.snappedTo);
+          if (snap.snappedTo !== null && clip.timelineStartFrame === snap.frame) {
+            trimSnapGuide = snap.snappedTo;
+          }
         } else {
           const targetEndRaw = origTlStart + origTlDur + rawDeltaTimelineFrames;
           const snap = snapFrameIfEnabled(targetEndRaw, audioExcludeSnap);
           const desiredDur = Math.max(1, snap.frame - origTlStart);
           clip.outFrame = Math.max(clip.inFrame + 1, Math.min(maxSourceFrames, origIn + Math.round(desiredDur * speed)));
-          showSnapGuide(snap.snappedTo);
+          if (snap.snappedTo !== null && origTlStart + getClipDurationFrames(clip, trackKey) === snap.frame) {
+            trimSnapGuide = snap.snappedTo;
+          }
         }
       }
       renderAllTimelineClips();
       renderInspector();
+      showSnapGuide(trimSnapGuide);
     };
 
     const onUp = () => {
@@ -8305,7 +8520,7 @@
   }
 
   function openAudioClipContextMenu(e, clip, trackKey) {
-    if (!el.audioClipContextMenu || !clip || !MANUAL_AUDIO_TRACK_KEYS.includes(trackKey)) return;
+    if (!el.audioClipContextMenu || !clip || !AUDIO_TRACK_KEYS.includes(trackKey)) return;
     closeA0MenuPopover();
     closeFxMenuPopover();
     closeFxClipContextMenu();
@@ -8314,17 +8529,26 @@
 
     state.audioContextClipId = clip.id;
     state.audioContextTrackKey = trackKey;
+    const isA0 = trackKey === 'track0';
     const src = getSourceById(clip.sourceId);
-    const groupItems = getAudioClipLockGroup(clip);
+    const groupItems = isA0 ? [] : getAudioClipLockGroup(clip);
     const isLockedGroup = groupItems.length >= 2;
-    const selInfo = getAudioSelectionInfo(getSelectedAudioClipIds());
-    const isMulti = selInfo.items.length >= 2;
-    const useGroup = isLockedGroup && (!isMulti || selInfo.singleLockGroupId === clip.lockGroupId);
-    const useMulti = !useGroup && isMulti && selInfo.items.some((it) => it.clip.id === clip.id);
-    const targetItems = useGroup ? groupItems : useMulti ? selInfo.items : [{ trackKey, clip }];
+    const selInfo = isA0 ? { items: [], singleLockGroupId: null, canLock: false } : getAudioSelectionInfo(getSelectedAudioClipIds());
+    const isMulti = !isA0 && selInfo.items.length >= 2;
+    const useGroup = !isA0 && isLockedGroup && (!isMulti || selInfo.singleLockGroupId === clip.lockGroupId);
+    const useMulti = !isA0 && !useGroup && isMulti && selInfo.items.some((it) => it.clip.id === clip.id);
+    const targetItems = isA0
+      ? [{ trackKey: 'track0', clip }]
+      : useGroup
+        ? groupItems
+        : useMulti
+          ? selInfo.items
+          : [{ trackKey, clip }];
 
     if (el.audioCtxHeader) {
-      if (useGroup) {
+      if (isA0) {
+        el.audioCtxHeader.textContent = src ? `A0 • ${src.name}` : 'A0 Linked Audio';
+      } else if (useGroup) {
         el.audioCtxHeader.textContent = `Locked Audio Group (${groupItems.length} clips)`;
       } else if (useMulti) {
         el.audioCtxHeader.textContent = `${selInfo.items.length} Audio Clips Selected`;
@@ -8334,8 +8558,9 @@
     }
 
     if (el.ctxDuplicateAudioBtn) {
+      el.ctxDuplicateAudioBtn.classList.toggle('hidden', isA0);
       el.ctxDuplicateAudioBtn.disabled = false;
-      if (el.ctxDuplicateAudioLabel) {
+      if (el.ctxDuplicateAudioLabel && !isA0) {
         if (useGroup) {
           el.ctxDuplicateAudioLabel.textContent = `Duplicate Locked Group (${groupItems.length} clips)`;
         } else if (useMulti) {
@@ -8347,7 +8572,7 @@
     }
 
     if (el.ctxLockAudioGroupBtn) {
-      const showLock = isMulti && !selInfo.singleLockGroupId;
+      const showLock = !isA0 && isMulti && !selInfo.singleLockGroupId;
       el.ctxLockAudioGroupBtn.classList.toggle('hidden', !showLock);
       el.ctxLockAudioGroupBtn.disabled = !selInfo.canLock;
       if (el.ctxLockAudioGroupLabel && showLock) {
@@ -8356,9 +8581,53 @@
     }
 
     if (el.ctxUnlockAudioGroupBtn) {
-      el.ctxUnlockAudioGroupBtn.classList.toggle('hidden', !isLockedGroup);
-      if (el.ctxUnlockAudioGroupLabel && isLockedGroup) {
+      el.ctxUnlockAudioGroupBtn.classList.toggle('hidden', isA0 || !isLockedGroup);
+      if (el.ctxUnlockAudioGroupLabel && !isA0 && isLockedGroup) {
         el.ctxUnlockAudioGroupLabel.textContent = `Unlock Audio Group (${groupItems.length} clips)`;
+      }
+    }
+
+    if (el.ctxAudioManualDivider) {
+      el.ctxAudioManualDivider.classList.toggle('hidden', isA0);
+    }
+
+    const hasValidAudio = targetItems.some((it) => {
+      const s = getSourceById(it.clip.sourceId);
+      return Boolean(s && !s.missing && s.hasAudio);
+    });
+    const isDetecting = targetItems.some((it) => state.detectingBeatsClipIds.has(it.clip.id));
+    const allBeats1 =
+      targetItems.length > 0 &&
+      targetItems.every((it) => it.clip.beatMode === 'beats1' && Array.isArray(it.clip.beatTimesSec) && it.clip.beatTimesSec.length > 0);
+    const allBeats2 =
+      targetItems.length > 0 &&
+      targetItems.every((it) => it.clip.beatMode === 'beats2' && Array.isArray(it.clip.beatTimesSec) && it.clip.beatTimesSec.length > 0);
+    const hasAnyBeats = targetItems.some((it) => Array.isArray(it.clip.beatTimesSec) && it.clip.beatTimesSec.length > 0);
+
+    if (el.ctxDetectBeats1Btn) {
+      el.ctxDetectBeats1Btn.disabled = !hasValidAudio || isDetecting;
+      if (el.ctxDetectBeats1Label) {
+        el.ctxDetectBeats1Label.textContent = isDetecting
+          ? 'Detecting Beats…'
+          : allBeats1
+            ? 'Detect Beats (Main) ✓'
+            : 'Detect Beats (Main)';
+      }
+    }
+    if (el.ctxDetectBeats2Btn) {
+      el.ctxDetectBeats2Btn.disabled = !hasValidAudio || isDetecting;
+      if (el.ctxDetectBeats2Label) {
+        el.ctxDetectBeats2Label.textContent = isDetecting
+          ? 'Detecting Beats…'
+          : allBeats2
+            ? 'Detect Beats (Detailed) ✓'
+            : 'Detect Beats (Detailed)';
+      }
+    }
+    if (el.ctxClearBeatsBtn) {
+      el.ctxClearBeatsBtn.classList.toggle('hidden', !hasAnyBeats);
+      if (el.ctxClearBeatsLabel) {
+        el.ctxClearBeatsLabel.textContent = targetItems.length > 1 ? 'Clear Beat Dots (Group)' : 'Clear Beat Dots';
       }
     }
 
@@ -8367,7 +8636,9 @@
       const iconEl = el.ctxToggleAudioMuteBtn.querySelector('.material-symbols-rounded');
       if (iconEl) iconEl.textContent = allMuted ? 'volume_up' : 'volume_off';
       if (el.ctxToggleAudioMuteLabel) {
-        if (useGroup) {
+        if (isA0) {
+          el.ctxToggleAudioMuteLabel.textContent = allMuted ? 'Unmute Linked A0 Audio' : 'Mute Linked A0 Audio';
+        } else if (useGroup) {
           el.ctxToggleAudioMuteLabel.textContent = allMuted ? 'Unmute Group Audio' : 'Mute Group Audio';
         } else if (targetItems.length > 1) {
           el.ctxToggleAudioMuteLabel.textContent = allMuted ? 'Unmute Selected Audio' : 'Mute Selected Audio';
@@ -8377,7 +8648,10 @@
       }
     }
 
-    if (el.ctxDeleteAudioLabel) {
+    if (el.ctxDeleteAudioBtn) {
+      el.ctxDeleteAudioBtn.classList.toggle('hidden', isA0);
+    }
+    if (el.ctxDeleteAudioLabel && !isA0) {
       if (useGroup) {
         el.ctxDeleteAudioLabel.textContent = `Delete Locked Group (${groupItems.length})`;
       } else if (targetItems.length > 1) {
@@ -8392,6 +8666,119 @@
     const menuH = el.audioClipContextMenu.offsetHeight || 160;
     el.audioClipContextMenu.style.left = `${Math.max(8, Math.min(window.innerWidth - menuW - 8, e.clientX))}px`;
     el.audioClipContextMenu.style.top = `${Math.max(8, Math.min(window.innerHeight - menuH - 8, e.clientY))}px`;
+  }
+
+  async function detectBeatsForAudioClips(targetItems, mode = 'beats1') {
+    if (!state.project || !Array.isArray(targetItems) || targetItems.length === 0) return null;
+    const cleanMode = mode === 'beats2' ? 'beats2' : 'beats1';
+    const validItems = targetItems.filter((it) => {
+      if (!it || !it.clip) return false;
+      const src = getSourceById(it.clip.sourceId);
+      return Boolean(src && !src.missing && src.hasAudio);
+    });
+    if (validItems.length === 0) {
+      showToast('Selected audio clip has no available audio stream for beat detection.', 'warn');
+      return null;
+    }
+    for (const it of validItems) {
+      state.detectingBeatsClipIds.add(it.clip.id);
+    }
+    try {
+      const sourceIds = Array.from(new Set(validItems.map((it) => it.clip.sourceId)));
+      const resultsBySource = new Map();
+      for (const sid of sourceIds) {
+        let cached = state.beatsCache.get(sid);
+        if (!cached) {
+          const res = await apiJson(
+            `/api/projects/${encodeURIComponent(state.project.id)}/sources/${encodeURIComponent(sid)}/detect-beats`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ force: false }),
+            }
+          );
+          cached = {
+            beats1: Array.isArray(res.beats1) ? res.beats1 : [],
+            beats2: Array.isArray(res.beats2) ? res.beats2 : [],
+            bpm: Number(res.bpm) || 0,
+            durationSec: Number(res.durationSec) || 0,
+          };
+          state.beatsCache.set(sid, cached);
+        }
+        resultsBySource.set(sid, cached);
+      }
+
+      pushUndoState();
+      let updatedCount = 0;
+      let totalBeatsShown = 0;
+      let lastBpm = 0;
+      for (const it of validItems) {
+        const res = resultsBySource.get(it.clip.sourceId);
+        if (!res) continue;
+        const times = (cleanMode === 'beats2' ? res.beats2 : res.beats1).slice();
+        if (times.length === 0) {
+          delete it.clip.beatMode;
+          delete it.clip.beatTimesSec;
+          delete it.clip.beatBpm;
+        } else {
+          it.clip.beatMode = cleanMode;
+          it.clip.beatTimesSec = times;
+          if (res.bpm > 0) {
+            it.clip.beatBpm = res.bpm;
+            lastBpm = res.bpm;
+          } else {
+            delete it.clip.beatBpm;
+          }
+          updatedCount += 1;
+        }
+        totalBeatsShown += getClipBeatTimelineFrames(it.clip, it.trackKey).length;
+      }
+
+      renderTimelineAndInspector();
+      scheduleAutoSave();
+
+      if (updatedCount === 0) {
+        showToast('No distinct rhythm beats were found in the selected audio.', 'warn');
+      } else {
+        const bpmNote = lastBpm > 0 ? ` • ${lastBpm} BPM` : '';
+        const modeLabel = cleanMode === 'beats2' ? 'Detailed' : 'Main';
+        showToast(
+          `Detected ${totalBeatsShown} beat dot${totalBeatsShown === 1 ? '' : 's'} (${modeLabel}${bpmNote}).`,
+          'success'
+        );
+      }
+      return { updatedCount, totalBeatsShown, bpm: lastBpm };
+    } catch (err) {
+      showToast(`Beat detection failed: ${err.message}`, 'error');
+      return null;
+    } finally {
+      for (const it of validItems) {
+        state.detectingBeatsClipIds.delete(it.clip.id);
+      }
+    }
+  }
+
+  function clearBeatsForAudioClips(targetItems) {
+    if (!state.project || !Array.isArray(targetItems) || targetItems.length === 0) return false;
+    const withBeats = targetItems.filter(
+      (it) => it && it.clip && (it.clip.beatMode || (Array.isArray(it.clip.beatTimesSec) && it.clip.beatTimesSec.length > 0))
+    );
+    if (withBeats.length === 0) return false;
+    pushUndoState();
+    for (const it of withBeats) {
+      delete it.clip.beatMode;
+      delete it.clip.beatTimesSec;
+      delete it.clip.beatBpm;
+    }
+    renderTimelineAndInspector();
+    scheduleAutoSave();
+    showToast(
+      withBeats.length > 1
+        ? `Cleared beat dots on ${withBeats.length} audio clips.`
+        : 'Cleared beat dots.',
+      'info'
+    );
+    return true;
   }
 
   function stopReversedAudioSource(clipId) {
@@ -10028,7 +10415,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.5.14').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.5.15').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -12708,11 +13095,11 @@
     el.splitBtn.onclick = splitAtPlayhead;
     el.trimRightBtn.onclick = trimRightAtPlayhead;
 
-    // Ruler & Unused Timeline Lane Scrubbing (1-frame precision)
+    // Ruler & Unused Timeline Lane Scrubbing (1-frame precision; snaps to beat dots & clip edges)
     const scrubToClientX = (clientX) => {
       const rect = el.timelineRuler.getBoundingClientRect();
       const rawFrame = Math.max(0, Math.round((clientX - rect.left) / state.pxPerFrame));
-      const snap = snapFrameIfEnabled(rawFrame);
+      const snap = snapFrameIfEnabled(rawFrame, null, { includePlayhead: false });
       state.playheadFrame = snap.frame;
       showSnapGuide(snap.snappedTo);
       updatePlayheadUI();
@@ -12747,7 +13134,7 @@
       if (!lane) return;
       lane.addEventListener('mousedown', (e) => {
         if (e.button !== 0) return;
-        if (e.target && e.target.closest && e.target.closest('.tl-clip, .tl-junction-btn, .tl-filter-clip')) return;
+        if (e.target && e.target.closest && e.target.closest('.tl-clip, .tl-junction-btn, .tl-filter-clip, .tl-beat-dot')) return;
         startTimelineScrub(e);
       });
     });
@@ -13366,6 +13753,17 @@
       return [found.clip.id];
     };
 
+    const resolveAudioContextTargetItems = () => {
+      const clipId = state.audioContextClipId;
+      if (!clipId) return [];
+      if (state.audioContextTrackKey === 'track0') {
+        const a0Clip = (state.project?.tracks?.track0 || []).find((c) => c && c.id === clipId);
+        return a0Clip ? [{ trackKey: 'track0', clip: a0Clip }] : [];
+      }
+      const ids = resolveAudioContextTargetIds();
+      return getAudioSelectionInfo(ids).items;
+    };
+
     if (el.ctxDuplicateAudioBtn) {
       el.ctxDuplicateAudioBtn.onclick = () => {
         const targetIds = resolveAudioContextTargetIds();
@@ -13390,15 +13788,35 @@
         }
       };
     }
+    if (el.ctxDetectBeats1Btn) {
+      el.ctxDetectBeats1Btn.onclick = () => {
+        const targetItems = resolveAudioContextTargetItems();
+        closeAudioClipContextMenu();
+        if (targetItems.length > 0) detectBeatsForAudioClips(targetItems, 'beats1');
+      };
+    }
+    if (el.ctxDetectBeats2Btn) {
+      el.ctxDetectBeats2Btn.onclick = () => {
+        const targetItems = resolveAudioContextTargetItems();
+        closeAudioClipContextMenu();
+        if (targetItems.length > 0) detectBeatsForAudioClips(targetItems, 'beats2');
+      };
+    }
+    if (el.ctxClearBeatsBtn) {
+      el.ctxClearBeatsBtn.onclick = () => {
+        const targetItems = resolveAudioContextTargetItems();
+        closeAudioClipContextMenu();
+        if (targetItems.length > 0) clearBeatsForAudioClips(targetItems);
+      };
+    }
     if (el.ctxToggleAudioMuteBtn) {
       el.ctxToggleAudioMuteBtn.onclick = () => {
-        const targetIds = resolveAudioContextTargetIds();
+        const targetItems = resolveAudioContextTargetItems();
         closeAudioClipContextMenu();
-        const info = getAudioSelectionInfo(targetIds);
-        if (info.items.length === 0) return;
-        const nextMuted = !info.items.every((it) => Boolean(it.clip.muted));
+        if (targetItems.length === 0) return;
+        const nextMuted = !targetItems.every((it) => Boolean(it.clip.muted));
         pushUndoState();
-        for (const it of info.items) {
+        for (const it of targetItems) {
           it.clip.muted = nextMuted;
           if (it.clip.muted) silenceClipAudio(it.clip.id);
         }

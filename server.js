@@ -1663,6 +1663,40 @@ function normalizeProjectData(project) {
       })
     : [];
   sanitizeTrack1LockGroups(project.tracks.track1);
+
+  const normalizeClipBeatFields = (clip) => {
+    if (!clip || typeof clip !== 'object') return;
+    const cleanMode = clip.beatMode === 'beats1' || clip.beatMode === 'beats2' ? clip.beatMode : null;
+    const rawTimes = cleanMode && Array.isArray(clip.beatTimesSec) ? clip.beatTimesSec : null;
+    let cleanTimes = [];
+    if (cleanMode && rawTimes) {
+      const seen = new Set();
+      for (const v of rawTimes) {
+        const num = Number(v);
+        if (Number.isFinite(num) && num >= 0) {
+          const r = Number(num.toFixed(4));
+          if (!seen.has(r)) {
+            seen.add(r);
+            cleanTimes.push(r);
+            if (cleanTimes.length >= 20000) break;
+          }
+        }
+      }
+      cleanTimes.sort((a, b) => a - b);
+    }
+    if (cleanMode && cleanTimes.length > 0) {
+      clip.beatMode = cleanMode;
+      clip.beatTimesSec = cleanTimes;
+      const bpm = Number(clip.beatBpm);
+      if (Number.isFinite(bpm) && bpm > 0) clip.beatBpm = Number(bpm.toFixed(1));
+      else delete clip.beatBpm;
+    } else {
+      delete clip.beatMode;
+      delete clip.beatTimesSec;
+      delete clip.beatBpm;
+    }
+  };
+
   project.tracks.track0 = Array.isArray(project.tracks.track0)
     ? project.tracks.track0.map((c) => {
         const sp = Number(c && c.speed);
@@ -1674,6 +1708,7 @@ function normalizeProjectData(project) {
           muted: Boolean(c && c.muted),
         };
         delete next.lockGroupId;
+        normalizeClipBeatFields(next);
         return next;
       })
     : [];
@@ -1692,6 +1727,7 @@ function normalizeProjectData(project) {
           const gid = typeof next.lockGroupId === 'string' ? next.lockGroupId.trim() : '';
           if (gid) next.lockGroupId = gid;
           else delete next.lockGroupId;
+          normalizeClipBeatFields(next);
           return next;
         })
       : [];
@@ -1949,6 +1985,344 @@ function generateWaveformPeaks(filePath, outJsonPath, targetBins = 800) {
   });
 }
 
+function analyzePcmBeats(pcmBuffer, sampleRate = 11025) {
+  const totalSamples = Math.floor((pcmBuffer ? pcmBuffer.length : 0) / 2);
+  const durationSec = totalSamples / sampleRate;
+  if (totalSamples < Math.floor(sampleRate * 0.4)) {
+    return { beats1: [], beats2: [], bpm: 0, durationSec: Number(durationSec.toFixed(4)) };
+  }
+
+  const hop = 128;
+  const hopRate = sampleRate / hop;
+  const nFrames = Math.floor(totalSamples / hop);
+  if (nFrames < 16) {
+    return { beats1: [], beats2: [], bpm: 0, durationSec: Number(durationSec.toFixed(4)) };
+  }
+
+  const alpha = (2 * Math.PI * 180) / (sampleRate + 2 * Math.PI * 180);
+  let lpState = 0;
+  const rmsLow = new Float64Array(nFrames);
+  const rmsHigh = new Float64Array(nFrames);
+  const localRms = new Float64Array(nFrames);
+  let globalMaxRms = 0;
+  const inv32768 = 1 / 32768;
+  const invHop = 1 / hop;
+
+  for (let f = 0; f < nFrames; f += 1) {
+    const base = f * hop;
+    let sumL2 = 0;
+    let sumH2 = 0;
+    let sumX2 = 0;
+    for (let k = 0; k < hop; k += 1) {
+      const x = pcmBuffer.readInt16LE((base + k) * 2) * inv32768;
+      lpState += alpha * (x - lpState);
+      const low = lpState;
+      const high = x - low;
+      sumL2 += low * low;
+      sumH2 += high * high;
+      sumX2 += x * x;
+    }
+    rmsLow[f] = Math.sqrt(sumL2 * invHop);
+    rmsHigh[f] = Math.sqrt(sumH2 * invHop);
+    const frameRms = Math.sqrt(sumX2 * invHop);
+    localRms[f] = frameRms;
+    if (frameRms > globalMaxRms) globalMaxRms = frameRms;
+  }
+
+  if (globalMaxRms < 0.002) {
+    return { beats1: [], beats2: [], bpm: 0, durationSec: Number(durationSec.toFixed(4)) };
+  }
+
+  const flux = new Float64Array(nFrames);
+  let prevEl = 0;
+  let prevEh = 0;
+  for (let f = 0; f < nFrames; f += 1) {
+    const elVal = Math.log1p(50 * rmsLow[f]);
+    const ehVal = Math.log1p(50 * rmsHigh[f]);
+    const dl = elVal - prevEl;
+    const dh = ehVal - prevEh;
+    flux[f] = (dl > 0 ? 1.35 * dl : 0) + (dh > 0 ? 0.85 * dh : 0);
+    prevEl = elVal;
+    prevEh = ehVal;
+  }
+
+  const pref = new Float64Array(nFrames + 1);
+  for (let f = 0; f < nFrames; f += 1) {
+    pref[f + 1] = pref[f] + flux[f];
+  }
+
+  const winHalf = 30;
+  const onset = new Float64Array(nFrames);
+  let maxOnset = 0;
+  for (let f = 0; f < nFrames; f += 1) {
+    const lo = f - winHalf < 0 ? 0 : f - winHalf;
+    const hi = f + winHalf >= nFrames ? nFrames - 1 : f + winHalf;
+    const localMean = (pref[hi + 1] - pref[lo]) / (hi - lo + 1);
+    const val = flux[f] - localMean;
+    if (val > 0) {
+      onset[f] = val;
+      if (val > maxOnset) maxOnset = val;
+    }
+  }
+
+  if (maxOnset < 1e-6) {
+    return { beats1: [], beats2: [], bpm: 0, durationSec: Number(durationSec.toFixed(4)) };
+  }
+
+  const sortedOnset = Array.from(onset).sort((a, b) => a - b);
+  const p98 = sortedOnset[Math.floor(0.98 * (nFrames - 1))];
+  const normScale = Math.max(p98, 0.25 * maxOnset, 1e-6);
+  const invScale = 1 / normScale;
+  const nonzeroIdx = [];
+  for (let f = 0; f < nFrames; f += 1) {
+    const scaled = onset[f] * invScale;
+    onset[f] = scaled > 3 ? 3 : scaled;
+    if (onset[f] > 0) nonzeroIdx.push(f);
+  }
+
+  const lagMin = Math.max(1, Math.round((60 / 180) * hopRate));
+  const lagMax = Math.min(nFrames - 2, Math.round((60 / 60) * hopRate));
+  let bestPeriod = Math.max(1, Math.round(0.5 * hopRate));
+  let bestAc = -1;
+  if (lagMax >= lagMin) {
+    for (let lag = lagMin; lag <= lagMax; lag += 1) {
+      const bpmCand = (60 * hopRate) / lag;
+      const logRatio = Math.log2(bpmCand / 120) / 0.55;
+      const prior = Math.exp(-0.5 * logRatio * logRatio);
+      let s = 0;
+      for (let idx = 0; idx < nonzeroIdx.length; idx += 1) {
+        const f = nonzeroIdx[idx];
+        if (f >= lag) s += onset[f] * onset[f - lag];
+      }
+      const acScore = (prior * s) / Math.max(1, nFrames - lag);
+      if (acScore > bestAc) {
+        bestAc = acScore;
+        bestPeriod = lag;
+      }
+    }
+  }
+
+  if (bestAc <= 0) {
+    return { beats1: [], beats2: [], bpm: 0, durationSec: Number(durationSec.toFixed(4)) };
+  }
+
+  const bpm = Number(((60 * hopRate) / bestPeriod).toFixed(1));
+  const period = bestPeriod;
+
+  const dMin = Math.max(1, Math.round(0.5 * period));
+  const dMax = Math.max(dMin + 1, Math.round(1.5 * period));
+  const lam = 8.0;
+  const penalties = new Float64Array(dMax - dMin + 1);
+  for (let d = dMin; d <= dMax; d += 1) {
+    const r = Math.log(d / period);
+    penalties[d - dMin] = lam * r * r;
+  }
+
+  const score = new Float64Array(nFrames);
+  const backptr = new Int32Array(nFrames);
+  for (let t = 0; t < nFrames; t += 1) {
+    let bestPrevScore = 0;
+    let bestPrevIdx = -1;
+    for (let d = dMin; d <= dMax; d += 1) {
+      const prevT = t - d;
+      if (prevT < 0) break;
+      const cand = score[prevT] - penalties[d - dMin];
+      if (cand > bestPrevScore) {
+        bestPrevScore = cand;
+        bestPrevIdx = prevT;
+      }
+    }
+    score[t] = onset[t] + bestPrevScore;
+    backptr[t] = bestPrevIdx;
+  }
+
+  const tailStart = Math.max(0, nFrames - Math.round(1.5 * period));
+  let endT = tailStart;
+  let bestEndVal = -1;
+  for (let t = tailStart; t < nFrames; t += 1) {
+    const v = score[t] + 1e-4 * onset[t];
+    if (v > bestEndVal) {
+      bestEndVal = v;
+      endT = t;
+    }
+  }
+
+  const rawFrames = [];
+  let cur = endT;
+  while (cur >= 0) {
+    rawFrames.push(cur);
+    cur = backptr[cur];
+  }
+  rawFrames.reverse();
+
+  const rmsSilenceThresh = Math.max(0.003, 0.04 * globalMaxRms);
+  const refinedBeats = [];
+  const minGapSec = 0.22;
+  for (const t of rawFrames) {
+    let bestF = t;
+    let bestO = onset[t];
+    for (let j = Math.max(0, t - 2); j < Math.min(nFrames, t + 3); j += 1) {
+      if (onset[j] > bestO) {
+        bestO = onset[j];
+        bestF = j;
+      }
+    }
+    let nearRms = 0;
+    for (let j = Math.max(0, bestF - 2); j < Math.min(nFrames, bestF + 3); j += 1) {
+      if (localRms[j] > nearRms) nearRms = localRms[j];
+    }
+    if (nearRms < rmsSilenceThresh) continue;
+    const tSec = Number(((bestF * hop) / sampleRate).toFixed(4));
+    if (refinedBeats.length > 0 && tSec - refinedBeats[refinedBeats.length - 1][0] < minGapSec) {
+      if (bestO > refinedBeats[refinedBeats.length - 1][1]) {
+        refinedBeats[refinedBeats.length - 1] = [tSec, bestO];
+      }
+    } else {
+      refinedBeats.push([tSec, bestO]);
+    }
+  }
+
+  const beats1 = refinedBeats.map((x) => x[0]);
+
+  let onsetSum = 0;
+  let peakOnset = 0;
+  for (let f = 0; f < nFrames; f += 1) {
+    onsetSum += onset[f];
+    if (onset[f] > peakOnset) peakOnset = onset[f];
+  }
+  const meanAll = nFrames > 0 ? onsetSum / nFrames : 0;
+  const accentThresh = Math.max(0.28 * Math.min(1.5, peakOnset), 1.5 * meanAll);
+  const accentRmsThresh = Math.max(0.005, 0.06 * globalMaxRms);
+
+  const beats2 = beats1.slice();
+  const minDetailGap = 0.14;
+  for (let k = 0; k < nFrames; k += 1) {
+    const ok = onset[k];
+    if (ok < accentThresh) continue;
+    let isPeak = true;
+    for (let j = Math.max(0, k - 4); j < Math.min(nFrames, k + 5); j += 1) {
+      if (onset[j] > ok) {
+        isPeak = false;
+        break;
+      }
+    }
+    if (!isPeak) continue;
+    if (k > 0 && onset[k - 1] === ok) continue;
+    let nearRms = 0;
+    for (let j = Math.max(0, k - 2); j < Math.min(nFrames, k + 3); j += 1) {
+      if (localRms[j] > nearRms) nearRms = localRms[j];
+    }
+    if (nearRms < accentRmsThresh) continue;
+    const tSec = Number(((k * hop) / sampleRate).toFixed(4));
+    if (beats2.every((existing) => Math.abs(tSec - existing) >= minDetailGap)) {
+      beats2.push(tSec);
+    }
+  }
+
+  const beats2Unique = Array.from(new Set(beats2)).sort((a, b) => a - b);
+  return {
+    beats1,
+    beats2: beats2Unique,
+    bpm,
+    durationSec: Number(durationSec.toFixed(4)),
+  };
+}
+
+function detectAudioBeats(filePath, cacheJsonPath, force = false) {
+  return new Promise((resolve) => {
+    if (!ffmpegPath || !filePath || !fs.existsSync(filePath)) return resolve(null);
+    let st;
+    try {
+      st = fs.statSync(filePath);
+    } catch {
+      return resolve(null);
+    }
+    const mtimeMs = Number(st.mtimeMs.toFixed(2));
+    const fsize = Number(st.size);
+
+    if (!force && cacheJsonPath && fs.existsSync(cacheJsonPath)) {
+      try {
+        const cachedData = JSON.parse(fs.readFileSync(cacheJsonPath, 'utf8'));
+        if (
+          cachedData &&
+          typeof cachedData === 'object' &&
+          cachedData.version === 1 &&
+          cachedData.mtimeMs === mtimeMs &&
+          cachedData.size === fsize &&
+          Array.isArray(cachedData.beats1) &&
+          Array.isArray(cachedData.beats2)
+        ) {
+          return resolve({
+            beats1: cachedData.beats1,
+            beats2: cachedData.beats2,
+            bpm: Number(cachedData.bpm) || 0,
+            durationSec: Number(cachedData.durationSec) || 0,
+            cached: true,
+          });
+        }
+      } catch {
+        // Recompute on corrupt cache
+      }
+    }
+
+    const args = [
+      '-hide_banner',
+      '-loglevel', 'error',
+      '-i', filePath,
+      '-vn',
+      '-ac', '1',
+      '-ar', '11025',
+      '-f', 's16le',
+      'pipe:1',
+    ];
+    const child = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const chunks = [];
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill('SIGKILL'); } catch {}
+    }, 90000);
+
+    child.stdout.on('data', (chunk) => chunks.push(chunk));
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (timedOut || code !== 0) return resolve(null);
+      const buffer = Buffer.concat(chunks);
+      const analyzed = analyzePcmBeats(buffer, 11025);
+      const payload = {
+        version: 1,
+        mtimeMs,
+        size: fsize,
+        beats1: analyzed.beats1,
+        beats2: analyzed.beats2,
+        bpm: analyzed.bpm,
+        durationSec: analyzed.durationSec,
+      };
+      if (cacheJsonPath) {
+        try {
+          fs.mkdirSync(path.dirname(cacheJsonPath), { recursive: true });
+          const tmpPath = `${cacheJsonPath}.tmp`;
+          fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
+          fs.renameSync(tmpPath, cacheJsonPath);
+        } catch {
+          // Ignore non-fatal cache write error
+        }
+      }
+      resolve({
+        beats1: analyzed.beats1,
+        beats2: analyzed.beats2,
+        bpm: analyzed.bpm,
+        durationSec: analyzed.durationSec,
+        cached: false,
+      });
+    });
+  });
+}
+
 async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName, storageType, existingSourceId = null) {
   const probe = await runFfprobe(filePath);
   const streams = Array.isArray(probe.streams) ? probe.streams : [];
@@ -2026,7 +2400,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.5.14',
+    version: '1.5.15',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -2034,7 +2408,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.5.14').replace(/^v/i, '').trim() || '1.5.14';
+        const version = String(data.version || '1.5.15').replace(/^v/i, '').trim() || '1.5.15';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -3943,6 +4317,45 @@ app.get('/api/projects/:id/extract-audio/:jobId', (req, res) => {
     return res.status(404).json({ error: 'Audio extraction job not found' });
   }
   res.json({ job });
+});
+
+app.post('/api/projects/:id/sources/:sourceId/detect-beats', async (req, res) => {
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj) return res.status(400).json({ error: 'Invalid project id' });
+
+  try {
+    const force = Boolean(req.body && req.body.force);
+    const project = readProjectJson(pathsObj);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    const sourcesList = Array.isArray(project.sources) ? project.sources : [];
+    const source = sourcesList.find((s) => s.id === req.params.sourceId);
+    if (!source) return res.status(404).json({ error: 'Source not found in project' });
+    if (!source.hasAudio) return res.status(400).json({ error: 'Selected clip has no audio stream' });
+    if (!source.path || !fs.existsSync(source.path)) {
+      return res.status(404).json({ error: 'Source audio file is missing on disk' });
+    }
+    if (!ffmpegPath) {
+      return res.status(400).json({ error: 'FFmpeg not found. Install via: brew install ffmpeg' });
+    }
+
+    ensureProjectDirs(pathsObj);
+    const cacheJsonPath = path.join(pathsObj.cacheDir, `beats_${req.params.sourceId}.json`);
+    const result = await detectAudioBeats(source.path, cacheJsonPath, force);
+    if (!result) {
+      return res.status(500).json({ error: 'Beat detection failed while decoding audio' });
+    }
+    res.json({
+      ok: true,
+      sourceId: req.params.sourceId,
+      beats1: result.beats1,
+      beats2: result.beats2,
+      bpm: result.bpm,
+      durationSec: result.durationSec,
+      cached: result.cached,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // ---------------------------------------------------------------------------

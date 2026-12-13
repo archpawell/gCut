@@ -99,7 +99,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.5.14',
+        'version': '1.5.15',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -108,7 +108,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.5.14').lstrip('vV').strip() or '1.5.14'
+                ver = str(data.get('version') or '1.5.15').lstrip('vV').strip() or '1.5.15'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -2068,6 +2068,38 @@ def normalize_project_data(project):
     sanitize_track1_lock_groups(norm_t1)
     tracks['track1'] = norm_t1
 
+    def normalize_clip_beat_fields(clip):
+        if not isinstance(clip, dict):
+            return
+        mode = clip.get('beatMode')
+        clean_mode = mode if mode in ('beats1', 'beats2') else None
+        raw_times = clip.get('beatTimesSec') if clean_mode else None
+        clean_times = []
+        if clean_mode and isinstance(raw_times, list):
+            seen = set()
+            for v in raw_times:
+                num = to_number(v, -1.0)
+                if num >= 0 and math.isfinite(num):
+                    r = round(num, 4)
+                    if r not in seen:
+                        seen.add(r)
+                        clean_times.append(r)
+                        if len(clean_times) >= 20000:
+                            break
+            clean_times.sort()
+        if clean_mode and clean_times:
+            clip['beatMode'] = clean_mode
+            clip['beatTimesSec'] = clean_times
+            bpm = to_number(clip.get('beatBpm'), 0.0)
+            if bpm > 0 and math.isfinite(bpm):
+                clip['beatBpm'] = round(bpm, 1)
+            else:
+                clip.pop('beatBpm', None)
+        else:
+            clip.pop('beatMode', None)
+            clip.pop('beatTimesSec', None)
+            clip.pop('beatBpm', None)
+
     raw_t0 = tracks.get('track0')
     norm_t0 = []
     if isinstance(raw_t0, list):
@@ -2081,6 +2113,7 @@ def normalize_project_data(project):
                 'muted': bool(clip.get('muted')),
             })
             clip.pop('lockGroupId', None)
+            normalize_clip_beat_fields(clip)
             norm_t0.append(clip)
     tracks['track0'] = norm_t0
 
@@ -2104,6 +2137,7 @@ def normalize_project_data(project):
                     clip['lockGroupId'] = gid.strip()
                 else:
                     clip.pop('lockGroupId', None)
+                normalize_clip_beat_fields(clip)
                 norm_tk.append(clip)
         tracks[tk] = norm_tk
     sanitize_audio_lock_groups(tracks)
@@ -2620,6 +2654,300 @@ def generate_waveform_peaks(file_path, out_json_path, target_bins=800):
         return True
     except Exception:
         return False
+
+
+def analyze_pcm_beats(samples, sample_rate=11025):
+    total_samples = len(samples)
+    duration_sec = total_samples / float(sample_rate)
+    if total_samples < int(sample_rate * 0.4):
+        return {'beats1': [], 'beats2': [], 'bpm': 0.0, 'durationSec': round(duration_sec, 4)}
+
+    hop = 128
+    hop_rate = sample_rate / float(hop)
+    n_frames = total_samples // hop
+    if n_frames < 16:
+        return {'beats1': [], 'beats2': [], 'bpm': 0.0, 'durationSec': round(duration_sec, 4)}
+
+    alpha = (2.0 * math.pi * 180.0) / (sample_rate + 2.0 * math.pi * 180.0)
+    lp_state = 0.0
+    rms_low = [0.0] * n_frames
+    rms_high = [0.0] * n_frames
+    local_rms = [0.0] * n_frames
+    global_max_rms = 0.0
+    inv_32768 = 1.0 / 32768.0
+    inv_hop = 1.0 / hop
+
+    for f in range(n_frames):
+        base = f * hop
+        sum_l2 = 0.0
+        sum_h2 = 0.0
+        sum_x2 = 0.0
+        for k in range(hop):
+            x = samples[base + k] * inv_32768
+            lp_state += alpha * (x - lp_state)
+            low = lp_state
+            high = x - low
+            sum_l2 += low * low
+            sum_h2 += high * high
+            sum_x2 += x * x
+        rms_low[f] = math.sqrt(sum_l2 * inv_hop)
+        rms_high[f] = math.sqrt(sum_h2 * inv_hop)
+        frame_rms = math.sqrt(sum_x2 * inv_hop)
+        local_rms[f] = frame_rms
+        if frame_rms > global_max_rms:
+            global_max_rms = frame_rms
+
+    if global_max_rms < 0.002:
+        return {'beats1': [], 'beats2': [], 'bpm': 0.0, 'durationSec': round(duration_sec, 4)}
+
+    flux = [0.0] * n_frames
+    prev_el = 0.0
+    prev_eh = 0.0
+    for f in range(n_frames):
+        el_val = math.log1p(50.0 * rms_low[f])
+        eh_val = math.log1p(50.0 * rms_high[f])
+        dl = el_val - prev_el
+        dh = eh_val - prev_eh
+        flux[f] = (1.35 * dl if dl > 0.0 else 0.0) + (0.85 * dh if dh > 0.0 else 0.0)
+        prev_el = el_val
+        prev_eh = eh_val
+
+    pref = [0.0] * (n_frames + 1)
+    for f in range(n_frames):
+        pref[f + 1] = pref[f] + flux[f]
+
+    win_half = 30
+    onset = [0.0] * n_frames
+    max_onset = 0.0
+    for f in range(n_frames):
+        lo = 0 if f - win_half < 0 else f - win_half
+        hi = n_frames - 1 if f + win_half >= n_frames else f + win_half
+        local_mean = (pref[hi + 1] - pref[lo]) / float(hi - lo + 1)
+        val = flux[f] - local_mean
+        if val > 0.0:
+            onset[f] = val
+            if val > max_onset:
+                max_onset = val
+
+    if max_onset < 1e-6:
+        return {'beats1': [], 'beats2': [], 'bpm': 0.0, 'durationSec': round(duration_sec, 4)}
+
+    sorted_onset = sorted(onset)
+    p98 = sorted_onset[int(0.98 * (n_frames - 1))]
+    norm_scale = max(p98, 0.25 * max_onset, 1e-6)
+    inv_scale = 1.0 / norm_scale
+    for f in range(n_frames):
+        scaled = onset[f] * inv_scale
+        onset[f] = 3.0 if scaled > 3.0 else scaled
+
+    # Autocorrelation tempo estimation (60..180 BPM with Gaussian log-tempo prior at 120 BPM)
+    lag_min = max(1, int(round((60.0 / 180.0) * hop_rate)))
+    lag_max = min(n_frames - 2, int(round((60.0 / 60.0) * hop_rate)))
+    best_period = max(1, int(round(0.5 * hop_rate)))
+    best_ac = -1.0
+    nonzero_idx = [f for f in range(n_frames) if onset[f] > 0.0]
+    if lag_max >= lag_min:
+        for lag in range(lag_min, lag_max + 1):
+            bpm_cand = (60.0 * hop_rate) / float(lag)
+            log_ratio = math.log2(bpm_cand / 120.0) / 0.55
+            prior = math.exp(-0.5 * log_ratio * log_ratio)
+            s = 0.0
+            for f in nonzero_idx:
+                if f >= lag:
+                    s += onset[f] * onset[f - lag]
+            ac_score = (prior * s) / float(max(1, n_frames - lag))
+            if ac_score > best_ac:
+                best_ac = ac_score
+                best_period = lag
+
+    if best_ac <= 0.0:
+        return {'beats1': [], 'beats2': [], 'bpm': 0.0, 'durationSec': round(duration_sec, 4)}
+
+    bpm = round((60.0 * hop_rate) / float(best_period), 1)
+    period = float(best_period)
+
+    # Dynamic programming beat tracker (Ellis-style)
+    d_min = max(1, int(round(0.5 * period)))
+    d_max = max(d_min + 1, int(round(1.5 * period)))
+    lam = 8.0
+    penalties = [lam * (math.log(float(d) / period) ** 2) for d in range(d_min, d_max + 1)]
+    score = [0.0] * n_frames
+    backptr = [-1] * n_frames
+
+    for t in range(n_frames):
+        best_prev_score = 0.0
+        best_prev_idx = -1
+        for offset_idx, d in enumerate(range(d_min, d_max + 1)):
+            prev_t = t - d
+            if prev_t < 0:
+                break
+            cand = score[prev_t] - penalties[offset_idx]
+            if cand > best_prev_score:
+                best_prev_score = cand
+                best_prev_idx = prev_t
+        score[t] = onset[t] + best_prev_score
+        backptr[t] = best_prev_idx
+
+    tail_start = max(0, n_frames - int(round(1.5 * period)))
+    end_t = tail_start
+    best_end_val = -1.0
+    for t in range(tail_start, n_frames):
+        v = score[t] + 1e-4 * onset[t]
+        if v > best_end_val:
+            best_end_val = v
+            end_t = t
+
+    raw_frames = []
+    cur = end_t
+    while cur >= 0:
+        raw_frames.append(cur)
+        cur = backptr[cur]
+    raw_frames.reverse()
+
+    rms_silence_thresh = max(0.003, 0.04 * global_max_rms)
+    refined_beats = []
+    min_gap_sec = 0.22
+    for t in raw_frames:
+        best_f = t
+        best_o = onset[t]
+        for j in range(max(0, t - 2), min(n_frames, t + 3)):
+            if onset[j] > best_o:
+                best_o = onset[j]
+                best_f = j
+        near_rms = max(local_rms[j] for j in range(max(0, best_f - 2), min(n_frames, best_f + 3)))
+        if near_rms < rms_silence_thresh:
+            continue
+        t_sec = round((best_f * hop) / float(sample_rate), 4)
+        if refined_beats and (t_sec - refined_beats[-1][0]) < min_gap_sec:
+            if best_o > refined_beats[-1][1]:
+                refined_beats[-1] = (t_sec, best_o)
+        else:
+            refined_beats.append((t_sec, best_o))
+
+    beats1 = [item[0] for item in refined_beats]
+
+    # Beats 2: Main beats + strong accents/half-beats
+    mean_all = (sum(onset) / float(len(onset))) if onset else 0.0
+    peak_onset = max(onset)
+    accent_thresh = max(0.28 * min(1.5, peak_onset), 1.5 * mean_all)
+    accent_rms_thresh = max(0.005, 0.06 * global_max_rms)
+
+    beats2 = list(beats1)
+    min_detail_gap = 0.14
+    for k in range(n_frames):
+        ok = onset[k]
+        if ok < accent_thresh:
+            continue
+        is_peak = True
+        for j in range(max(0, k - 4), min(n_frames, k + 5)):
+            if onset[j] > ok:
+                is_peak = False
+                break
+        if not is_peak:
+            continue
+        if k > 0 and onset[k - 1] == ok:
+            continue
+        near_rms = max(local_rms[j] for j in range(max(0, k - 2), min(n_frames, k + 3)))
+        if near_rms < accent_rms_thresh:
+            continue
+        t_sec = round((k * hop) / float(sample_rate), 4)
+        if all(abs(t_sec - existing) >= min_detail_gap for existing in beats2):
+            beats2.append(t_sec)
+
+    beats2 = sorted(set(beats2))
+    return {
+        'beats1': beats1,
+        'beats2': beats2,
+        'bpm': bpm,
+        'durationSec': round(duration_sec, 4),
+    }
+
+
+def detect_audio_beats(file_path, cache_json_path, force=False):
+    if not ffmpeg_path or not file_path or not os.path.isfile(file_path):
+        return None
+    st = os.stat(file_path)
+    mtime_ms = round(st.st_mtime * 1000.0, 2)
+    fsize = int(st.st_size)
+
+    if not force and cache_json_path and os.path.isfile(cache_json_path):
+        try:
+            with open(cache_json_path, 'r', encoding='utf-8') as f:
+                cached_data = json.load(f)
+            if (
+                isinstance(cached_data, dict)
+                and cached_data.get('version') == 1
+                and cached_data.get('mtimeMs') == mtime_ms
+                and cached_data.get('size') == fsize
+                and isinstance(cached_data.get('beats1'), list)
+                and isinstance(cached_data.get('beats2'), list)
+            ):
+                return {
+                    'beats1': cached_data['beats1'],
+                    'beats2': cached_data['beats2'],
+                    'bpm': float(cached_data.get('bpm') or 0.0),
+                    'durationSec': float(cached_data.get('durationSec') or 0.0),
+                    'cached': True,
+                }
+        except Exception:
+            pass
+
+    args = [
+        ffmpeg_path,
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-i', file_path,
+        '-vn',
+        '-ac', '1',
+        '-ar', '11025',
+        '-f', 's16le',
+        'pipe:1',
+    ]
+    res = subprocess.run(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=90,
+        check=False,
+    )
+    raw = res.stdout or b''
+    if res.returncode != 0:
+        return None
+
+    usable_len = (len(raw) // 2) * 2
+    samples = array.array('h')
+    if usable_len > 0:
+        samples.frombytes(raw[:usable_len])
+        if sys.byteorder != 'little':
+            samples.byteswap()
+
+    analyzed = analyze_pcm_beats(samples, sample_rate=11025)
+    payload = {
+        'version': 1,
+        'mtimeMs': mtime_ms,
+        'size': fsize,
+        'beats1': analyzed['beats1'],
+        'beats2': analyzed['beats2'],
+        'bpm': analyzed['bpm'],
+        'durationSec': analyzed['durationSec'],
+    }
+    if cache_json_path:
+        try:
+            os.makedirs(os.path.dirname(cache_json_path), exist_ok=True)
+            tmp_path = cache_json_path + '.tmp'
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(payload, f)
+            os.replace(tmp_path, cache_json_path)
+        except Exception:
+            pass
+    return {
+        'beats1': analyzed['beats1'],
+        'beats2': analyzed['beats2'],
+        'bpm': analyzed['bpm'],
+        'durationSec': analyzed['durationSec'],
+        'cached': False,
+    }
 
 
 def inspect_and_cache_source(paths_obj, project_id, file_path, original_name, storage_type, existing_source_id=None):
@@ -5683,6 +6011,7 @@ RE_PROJECT_VERIFY_SOURCES = re.compile(r'^/api/projects/([^/]+)/verify-sources$'
 RE_PROJECT_RELINK = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/relink$')
 RE_PROJECT_EXTRACT_AUDIO = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/extract-audio$')
 RE_PROJECT_EXTRACT_AUDIO_JOB = re.compile(r'^/api/projects/([^/]+)/extract-audio/([^/]+)$')
+RE_PROJECT_DETECT_BEATS = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/detect-beats$')
 RE_PROJECT_INTERPOLATE = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/interpolate$')
 RE_PROJECT_INTERPOLATE_IN_USE = re.compile(r'^/api/projects/([^/]+)/interpolate-in-use$')
 RE_PROJECT_INTERPOLATE_LIST = re.compile(r'^/api/projects/([^/]+)/interpolate$')
@@ -6075,6 +6404,13 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         m = RE_PROJECT_EXTRACT_AUDIO.match(req_path)
         if m:
             return self._handle_extract_audio(
+                urllib.parse.unquote(m.group(1)),
+                urllib.parse.unquote(m.group(2)),
+            )
+
+        m = RE_PROJECT_DETECT_BEATS.match(req_path)
+        if m:
+            return self._handle_detect_beats(
                 urllib.parse.unquote(m.group(1)),
                 urllib.parse.unquote(m.group(2)),
             )
@@ -8343,6 +8679,47 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             )
             t.start()
             return self.send_json(202, {'job': job_copy})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_detect_beats(self, proj_id, source_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+
+        try:
+            body = self.read_json_body()
+            force = bool(isinstance(body, dict) and body.get('force'))
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+            sources_list = project.get('sources') if isinstance(project.get('sources'), list) else []
+            source = next((s for s in sources_list if s.get('id') == source_id), None)
+            if not source:
+                return self.send_json(404, {'error': 'Source not found in project'})
+            if not source.get('hasAudio'):
+                return self.send_json(400, {'error': 'Selected clip has no audio stream'})
+            src_path = source.get('path')
+            if not src_path or not os.path.isfile(str(src_path)):
+                return self.send_json(404, {'error': 'Source audio file is missing on disk'})
+            if not ffmpeg_path:
+                return self.send_json(400, {'error': 'FFmpeg not found. Install via: brew install ffmpeg'})
+
+            ensure_project_dirs(paths_obj)
+            cache_json_path = os.path.join(paths_obj['cacheDir'], f'beats_{source_id}.json')
+            result = detect_audio_beats(str(src_path), cache_json_path, force=force)
+            if result is None:
+                return self.send_json(500, {'error': 'Beat detection failed while decoding audio'})
+            return self.send_json(200, {
+                'ok': True,
+                'sourceId': source_id,
+                'beats1': result['beats1'],
+                'beats2': result['beats2'],
+                'bpm': result['bpm'],
+                'durationSec': result['durationSec'],
+                'cached': result['cached'],
+            })
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
 
