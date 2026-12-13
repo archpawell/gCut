@@ -1,11 +1,22 @@
 {
-  "version": "1.5.15",
+  "version": "1.5.16",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.16",
+      "type": "tiny",
+      "date": "2026-12-13",
+      "title": "Preserve Trim Settings & Connectors on Video Replacement",
+      "changes": [
+        "Replacing a timeline video clip now preserves existing trim bounds (inFrame, outFrame), playback speed, reverse/mirror state, and incoming/outgoing junction connectors",
+        "Shows a warning when the replacement video has a different total length than the original source while keeping the exact start trim and trimmed frame count",
+        "Blocks replacement when the new video has fewer total frames than required to keep the clip's start trim and frame count (disabling Replace in the modal and rejecting direct calls cleanly)"
+      ]
+    },
     {
       "version": "1.5.15",
       "type": "tiny",

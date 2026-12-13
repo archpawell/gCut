@@ -109,7 +109,7 @@
 
   const state = {
     systemStatus: {
-      version: '1.5.15',
+      version: '1.5.16',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -122,7 +122,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.5.15',
+    appVersion: '1.5.16',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -4130,6 +4130,35 @@
     }
   }
 
+  function computeVideoReplacementSpec(oldClip, oldSrc, newSrc) {
+    const oldIn = Math.max(0, Math.round(oldClip?.inFrame || 0));
+    const oldOut = Math.max(oldIn + 1, Math.round(oldClip?.outFrame || oldIn + 1));
+    const oldSpan = oldOut - oldIn;
+    const oldSpeed = Number(oldClip?.speed) > 0 ? Number(oldClip.speed) : 1;
+    const oldTimelineFrames = getClipDurationFrames(oldClip, 'track1');
+    const oldSourceTotalFrames = Math.max(oldOut, Math.round(oldSrc?.totalFrames || oldOut));
+    const newSourceTotalFrames = Math.max(1, Math.round(newSrc?.totalFrames || 0));
+    const requiredTotalFrames = oldOut;
+    const hasEnoughFrames = newSourceTotalFrames >= requiredTotalFrames;
+    const missingFrames = Math.max(0, requiredTotalFrames - newSourceTotalFrames);
+    const isDifferentLength = newSourceTotalFrames !== oldSourceTotalFrames;
+    const isLockedGroup = getTrack1ClipLockGroup(oldClip).length >= 2;
+    return {
+      oldIn,
+      oldOut,
+      oldSpan,
+      oldSpeed,
+      oldTimelineFrames,
+      oldSourceTotalFrames,
+      newSourceTotalFrames,
+      requiredTotalFrames,
+      hasEnoughFrames,
+      missingFrames,
+      isDifferentLength,
+      isLockedGroup,
+    };
+  }
+
   function openDropActionModal(sourceId, targetClipId) {
     if (!state.project || !el.dropActionModal) return;
     const t1 = state.project.tracks?.track1 || [];
@@ -4139,8 +4168,7 @@
 
     const targetClip = t1[targetIdx];
     const oldSrc = getSourceById(targetClip.sourceId);
-    const oldFrames = getClipDurationFrames(targetClip, 'track1');
-    const newFrames = Math.max(1, newSrc.totalFrames || 24);
+    const spec = computeVideoReplacementSpec(targetClip, oldSrc, newSrc);
     const prevClip = targetIdx > 0 ? t1[targetIdx - 1] : null;
     const nextClip = targetIdx < t1.length - 1 ? t1[targetIdx + 1] : null;
     const leftTrans = prevClip ? getAdjacentTransition(prevClip.id, targetClip.id) : null;
@@ -4148,64 +4176,92 @@
 
     if (el.dropActionSummary) {
       el.dropActionSummary.innerHTML =
-        `Dropped <strong>${escapeHtml(newSrc.name)}</strong> (${formatDurationShort(newFrames / FPS)}, ${newFrames}f) over ` +
-        `<strong>${escapeHtml(oldSrc ? oldSrc.name : 'Track 1 Clip')}</strong> (${formatDurationShort(oldFrames / FPS)}, ${oldFrames}f).`;
+        `Dropped <strong>${escapeHtml(newSrc.name)}</strong> (${formatDurationShort(spec.newSourceTotalFrames / FPS)}, ${spec.newSourceTotalFrames}f) over ` +
+        `<strong>${escapeHtml(oldSrc ? oldSrc.name : 'Track 1 Clip')}</strong> (trim ${spec.oldIn}f → ${spec.oldOut}f, ${spec.oldSpan}f / ${formatDurationShort(spec.oldTimelineFrames / FPS)}).`;
+    }
+
+    if (el.dropReplaceBtn) {
+      el.dropReplaceBtn.disabled = spec.isLockedGroup || !spec.hasEnoughFrames;
+    }
+    if (el.dropReplaceHint) {
+      if (spec.isLockedGroup) {
+        el.dropReplaceHint.textContent = 'Blocked: unlock the video group first to replace an individual clip.';
+      } else if (!spec.hasEnoughFrames) {
+        el.dropReplaceHint.textContent =
+          `Blocked: requires ${spec.requiredTotalFrames}f (${spec.oldIn}f start trim + ${spec.oldSpan}f clip); new video has ${spec.newSourceTotalFrames}f.`;
+      } else {
+        el.dropReplaceHint.textContent =
+          `Keeps trim (${spec.oldIn}f → ${spec.oldOut}f, ${spec.oldSpan}f) and existing junction connectors.`;
+      }
     }
 
     if (el.dropActionDurationWarn && el.dropActionDurationWarnText) {
-      if (newFrames !== oldFrames) {
-        const diffFrames = newFrames - oldFrames;
+      if (spec.isLockedGroup) {
+        el.dropActionDurationWarn.classList.add('is-error');
+        el.dropActionDurationWarnText.textContent =
+          'Target clip belongs to a locked video group. Unlock the group first before replacing, or use Insert Before / Insert After.';
+        el.dropActionDurationWarn.classList.remove('hidden');
+      } else if (!spec.hasEnoughFrames) {
+        el.dropActionDurationWarn.classList.add('is-error');
+        el.dropActionDurationWarnText.textContent =
+          `Not enough frames to replace: new video has ${spec.newSourceTotalFrames}f (${spec.missingFrames}f short). Keeping start trim ${spec.oldIn}f and ${spec.oldSpan}f requires at least ${spec.requiredTotalFrames}f. Insert Before and Insert After remain available.`;
+        el.dropActionDurationWarn.classList.remove('hidden');
+      } else if (spec.isDifferentLength) {
+        el.dropActionDurationWarn.classList.remove('is-error');
+        const diffFrames = spec.newSourceTotalFrames - spec.oldSourceTotalFrames;
         const absFrames = Math.abs(diffFrames);
         const relWord = diffFrames < 0 ? 'shorter' : 'longer';
         el.dropActionDurationWarnText.textContent =
-          `Duration mismatch: new video is ${formatDurationShort(absFrames / FPS)} (${absFrames}f) ${relWord} than the existing timeline clip (${oldFrames}f → ${newFrames}f). Replacement is allowed and downstream timeline/audio will ripple automatically.`;
+          `Source length differs: new video is ${formatDurationShort(absFrames / FPS)} (${absFrames}f) ${relWord} than original (${spec.oldSourceTotalFrames}f → ${spec.newSourceTotalFrames}f). Replacement will keep the same start trim (${spec.oldIn}f) and frame count (${spec.oldSpan}f).`;
         el.dropActionDurationWarn.classList.remove('hidden');
       } else {
+        el.dropActionDurationWarn.classList.remove('is-error');
         el.dropActionDurationWarn.classList.add('hidden');
       }
     }
 
     if (el.dropActionTransitionNote && el.dropActionTransitionNoteText) {
-      if (leftTrans || rightTrans) {
+      if (!spec.isLockedGroup && spec.hasEnoughFrames && (leftTrans || rightTrans)) {
+        const preservedFrames = spec.oldTimelineFrames;
         const notices = [];
         if (leftTrans) {
           const prevFrames = getClipDurationFrames(prevClip, 'track1');
           const prevLeftReserved = getClipTransitionInfo(prevClip.id).leftTransitionFrames;
-          const rawAvail = Math.max(0, Math.min(prevFrames - 1 - prevLeftReserved, newFrames - 1));
+          const rawAvail = Math.max(0, Math.min(prevFrames - 1 - prevLeftReserved, preservedFrames - 1));
           const maxR =
             leftTrans.type === 'transform'
-              ? (newFrames >= 3 && prevFrames >= 3 ? 1 : 0)
+              ? (preservedFrames >= 3 && prevFrames >= 3 ? 1 : 0)
               : isSlideTransition(leftTrans.type)
                 ? Math.min(48, rawAvail)
                 : leftTrans.type === 'fast_forward'
                   ? Math.min(12, Math.floor(rawAvail / 4))
                   : leftTrans.type === 'fast_backward'
-                    ? (newFrames >= 1 ? Math.min(16, Math.floor(prevFrames / 4)) : 0)
+                    ? (preservedFrames >= 1 ? Math.min(16, Math.floor(prevFrames / 4)) : 0)
                     : rawAvail;
-          const ok = canUseTransitionType(leftTrans.type, prevFrames, newFrames, maxR);
+          const ok = canUseTransitionType(leftTrans.type, prevFrames, preservedFrames, maxR);
           const lbl = getTransitionDisplayLabel(leftTrans.type);
-          notices.push(ok ? `Incoming ${lbl} will apply` : `Incoming ${lbl} will be removed (clip too short)`);
+          notices.push(ok ? `Incoming ${lbl} preserved` : `Incoming ${lbl} will be removed (clip too short)`);
         }
         if (rightTrans) {
           const nextFrames = getClipDurationFrames(nextClip, 'track1');
           const nextRightReserved = getClipTransitionInfo(nextClip.id).rightTransitionFrames;
-          const rawAvail = Math.max(0, Math.min(newFrames - 1, nextFrames - 1 - nextRightReserved));
+          const rawAvail = Math.max(0, Math.min(preservedFrames - 1, nextFrames - 1 - nextRightReserved));
           const maxR =
             rightTrans.type === 'transform'
-              ? (newFrames >= 3 && nextFrames >= 3 ? 1 : 0)
+              ? (preservedFrames >= 3 && nextFrames >= 3 ? 1 : 0)
               : isSlideTransition(rightTrans.type)
                 ? Math.min(48, rawAvail)
                 : rightTrans.type === 'fast_forward'
                   ? Math.min(12, Math.floor(rawAvail / 4))
                   : rightTrans.type === 'fast_backward'
-                    ? (nextFrames >= 1 ? Math.min(16, Math.floor(newFrames / 4)) : 0)
+                    ? (nextFrames >= 1 ? Math.min(16, Math.floor(preservedFrames / 4)) : 0)
                     : rawAvail;
-          const ok = canUseTransitionType(rightTrans.type, newFrames, nextFrames, maxR);
+          const ok = canUseTransitionType(rightTrans.type, preservedFrames, nextFrames, maxR);
           const lbl = getTransitionDisplayLabel(rightTrans.type);
-          notices.push(ok ? `Outgoing ${lbl} will apply` : `Outgoing ${lbl} will be removed (clip too short)`);
+          notices.push(ok ? `Outgoing ${lbl} preserved` : `Outgoing ${lbl} will be removed (clip too short)`);
         }
         el.dropActionTransitionNoteText.textContent =
-          `Junction Transitions: ${notices.join('; ')}. Old clip trims will be ignored on replacement.`;
+          `Junction Connectors: ${notices.join('; ')}. Existing trim (${spec.oldIn}f → ${spec.oldOut}f) will be preserved.`;
         el.dropActionTransitionNote.classList.remove('hidden');
       } else {
         el.dropActionTransitionNote.classList.add('hidden');
@@ -4291,22 +4347,32 @@
   }
 
   function replaceTrack1ClipWithSource(targetClipId, sourceId) {
-    if (!state.project) return;
+    if (!state.project) return false;
     const t1 = state.project.tracks?.track1 || [];
     const targetIdx = t1.findIndex((c) => c.id === targetClipId);
     const newSrc = getSourceById(sourceId);
-    if (targetIdx === -1 || !newSrc || newSrc.missing || newSrc.mediaType !== 'video') return;
+    if (targetIdx === -1 || !newSrc || newSrc.missing || newSrc.mediaType !== 'video') return false;
 
     const oldClip = t1[targetIdx];
-    if (getTrack1ClipLockGroup(oldClip).length >= 2) {
+    const oldSrc = getSourceById(oldClip.sourceId);
+    const spec = computeVideoReplacementSpec(oldClip, oldSrc, newSrc);
+    if (spec.isLockedGroup) {
       closeDropActionModal();
       showToast('Unlock the group first to replace an individual clip.', 'warn');
-      return;
+      return false;
+    }
+    if (!spec.hasEnoughFrames) {
+      closeDropActionModal();
+      showToast(
+        `Cannot replace: "${newSrc.name}" has ${spec.newSourceTotalFrames}f, but keeping trim (${spec.oldIn}f → ${spec.oldOut}f) requires at least ${spec.requiredTotalFrames}f.`,
+        'error'
+      );
+      return false;
     }
     const prevClip = targetIdx > 0 ? t1[targetIdx - 1] : null;
     const nextClip = targetIdx < t1.length - 1 ? t1[targetIdx + 1] : null;
     const oldStart = oldClip.timelineStartFrame || 0;
-    const oldDur = getClipDurationFrames(oldClip, 'track1');
+    const oldDur = spec.oldTimelineFrames;
     const oldRightBoundary = nextClip ? (nextClip.timelineStartFrame || 0) : (oldStart + oldDur);
 
     const oldLeftTrans = prevClip ? getAdjacentTransition(prevClip.id, oldClip.id) : null;
@@ -4317,7 +4383,7 @@
     closeDropActionModal();
     pushUndoState();
 
-    // Remove transitions and linked A0 audio bound to the old clip and replace with full untrimmed clip
+    // Remove transitions and linked A0 audio bound to the old clip and replace keeping trim & timing settings
     state.project.transitions = (state.project.transitions || []).filter(
       (t) => t.fromClipId !== oldClip.id && t.toClipId !== oldClip.id
     );
@@ -4325,7 +4391,14 @@
       (c) => c.linkedVideoClipId !== oldClip.id
     );
 
-    const newClip = makeFreshTrack1Clip(newSrc, oldStart);
+    const newClip = {
+      ...makeFreshTrack1Clip(newSrc, oldStart),
+      inFrame: spec.oldIn,
+      outFrame: spec.oldOut,
+      speed: spec.oldSpeed,
+      reversed: Boolean(oldClip.reversed),
+      mirrored: Boolean(oldClip.mirrored),
+    };
     t1.splice(targetIdx, 1, newClip);
 
     // Apply existing Junction Transition rules onto the replacement clip
@@ -4430,9 +4503,12 @@
     syncPreviewAtCurrentFrame();
     scheduleAutoSave();
 
-    const lenNote = newDur !== oldDur ? ` (${oldDur}f → ${newDur}f)` : '';
+    const lenNote = spec.isDifferentLength
+      ? ` (source length changed ${spec.oldSourceTotalFrames}f → ${spec.newSourceTotalFrames}f; kept trim ${spec.oldIn}f → ${spec.oldOut}f, ${spec.oldSpan}f)`
+      : ` (kept trim ${spec.oldIn}f → ${spec.oldOut}f)`;
     const transNote = transAlerts.length > 0 ? ` • ${transAlerts.join(', ')}` : '';
-    showToast(`Replaced with "${newSrc.name}"${lenNote}${transNote}`, transAlerts.length > 0 ? 'warn' : 'success');
+    const toastKind = spec.isDifferentLength || transAlerts.length > 0 ? 'warn' : 'success';
+    showToast(`Replaced with "${newSrc.name}"${lenNote}${transNote}`, toastKind);
 
     if (newSrc.hasAudio) {
       ensureAndLinkA0ForVideoClip(newClip);
@@ -4440,6 +4516,7 @@
     if (getProjectTargetFps() === 48) {
       ensureSourceInterpolated48(newSrc.id);
     }
+    return true;
   }
 
   function getSelectedClipObj() {
@@ -10415,7 +10492,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.5.15').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.5.16').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;

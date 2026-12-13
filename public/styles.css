@@ -3281,6 +3281,12 @@ body.is-fullscreen .color-grading-panel {
   margin-top: 1px;
 }
 
+.drop-action-warn.is-error {
+  background: var(--accent-red-soft);
+  border-color: var(--accent-red);
+  color: var(--accent-red);
+}
+
 .drop-action-note {
   display: flex;
   align-items: flex-start;
@@ -3330,6 +3336,22 @@ body.is-fullscreen .color-grading-panel {
 }
 
 .drop-choice-btn.primary {
+  border-color: var(--accent-blue);
+  background: var(--accent-blue-soft);
+}
+
+.drop-choice-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+  filter: grayscale(0.45);
+}
+
+.drop-choice-btn:disabled:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.drop-choice-btn.primary:disabled:hover {
   border-color: var(--accent-blue);
   background: var(--accent-blue-soft);
 }
