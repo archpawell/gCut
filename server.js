@@ -36,6 +36,7 @@ const ALLOWED_TRACK_TRANSITIONS = new Set([
 const ALLOWED_VIDEO_FILTERS = new Set(['fog', 'sepia', 'bw']);
 const ALLOWED_TARGET_FPS = new Set([24, 48]);
 const ALLOWED_INTERP_ENGINES = new Set(['ffmpeg', 'rife']);
+const ALLOWED_FORCED_48_MODES = new Set(['ffmpeg', 'rife', 'keep24']);
 const DEFAULT_RIFE_CHUNK_FRAMES = 72;
 const EXPORT_CHUNK_CACHE_SCHEMA = 1;
 const DEFAULT_EXPORT_CHUNK_SECONDS = 300;
@@ -1207,7 +1208,91 @@ function normalizeInterpolationEngine(val) {
 function normalizeForced48Engine(val) {
   if (typeof val !== 'string') return null;
   const clean = val.trim().toLowerCase();
-  return ALLOWED_INTERP_ENGINES.has(clean) ? clean : null;
+  return ALLOWED_FORCED_48_MODES.has(clean) ? clean : null;
+}
+
+function checkProject48ExportReadiness(project, pathsObj) {
+  if (normalizeTargetFps(project?.targetFps) !== 48) {
+    return {
+      ready: true,
+      convertingCount: 0,
+      unconvertedCount: 0,
+      keep24Count: 0,
+      code: null,
+      error: null,
+    };
+  }
+  const projEngine = normalizeInterpolationEngine(project?.interpolationEngine);
+  const projId = pathsObj?.id;
+  const activeKeys = new Set();
+  for (const j of interpJobs.values()) {
+    if (!j || j.projectId !== projId) continue;
+    if (j.status === 'queued' || j.status === 'running') {
+      if (j.sourceId) activeKeys.add(`${j.sourceId}::${normalizeInterpolationEngine(j.engine)}`);
+    }
+  }
+
+  const sourceMap = new Map((project.sources || []).filter((s) => s && s.id).map((s) => [s.id, s]));
+  const t1 = Array.isArray(project.tracks?.track1) ? project.tracks.track1 : [];
+  const convertingPairs = new Set();
+  const unconvertedPairs = new Set();
+  let keep24Count = 0;
+
+  for (const clip of t1) {
+    if (!clip || !clip.sourceId) continue;
+    const src = sourceMap.get(clip.sourceId);
+    if (!src || src.mediaType !== 'video') continue;
+    if (!src.path || !fs.existsSync(src.path)) continue;
+    const clipForced = normalizeForced48Engine(clip.forced48Engine);
+    if (clipForced === 'keep24') {
+      keep24Count += 1;
+      continue;
+    }
+    if (isSourceNatively48fps(src)) continue;
+    const clipEng = clipForced || projEngine;
+    const pairKey = `${clip.sourceId}::${clipEng}`;
+    if (activeKeys.has(pairKey)) {
+      convertingPairs.add(pairKey);
+    } else {
+      const cache48 = getSource48CachePath(pathsObj, clip.sourceId, clipEng);
+      if (!(fs.existsSync(cache48) && fs.statSync(cache48).size > 0)) {
+        unconvertedPairs.add(pairKey);
+      }
+    }
+  }
+
+  if (convertingPairs.size > 0) {
+    return {
+      ready: false,
+      convertingCount: convertingPairs.size,
+      unconvertedCount: unconvertedPairs.size,
+      keep24Count,
+      code: 'INTERP_IN_PROGRESS',
+      error:
+        `Cannot start 48 fps export while ${convertingPairs.size} in-use video(s) are still converting to 48 fps. ` +
+        'Wait for conversion to finish or set clips to "Keep 24p".',
+    };
+  }
+  if (unconvertedPairs.size > 0) {
+    return {
+      ready: false,
+      convertingCount: 0,
+      unconvertedCount: unconvertedPairs.size,
+      keep24Count,
+      code: 'UNCONVERTED_48_CLIPS',
+      error:
+        `Cannot start 48 fps export: ${unconvertedPairs.size} in-use video(s) are still 24 fps. ` +
+        'Click "Convert In-Use Videos to 48 fps" first or set clips to "Keep 24p".',
+    };
+  }
+  return {
+    ready: true,
+    convertingCount: 0,
+    unconvertedCount: 0,
+    keep24Count,
+    code: null,
+    error: null,
+  };
 }
 
 function getSource48CacheFilename(sourceId, engine) {
@@ -2498,7 +2583,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.5.18',
+    version: '1.5.19',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -2506,7 +2591,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.5.18').replace(/^v/i, '').trim() || '1.5.18';
+        const version = String(data.version || '1.5.19').replace(/^v/i, '').trim() || '1.5.19';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -4977,6 +5062,11 @@ app.post('/api/projects/:id/interpolate-in-use', async (req, res) => {
     const setTarget = Object.prototype.hasOwnProperty.call(body, 'setProjectTargetFps')
       ? Boolean(body.setProjectTargetFps)
       : true;
+    if (!setTarget && normalizeTargetFps(project.targetFps) !== 48) {
+      return res.status(400).json({
+        error: 'Switch project to 48 fps first before converting in-use videos to 48 fps.',
+      });
+    }
 
     const sourceMap = new Map((project.sources || []).filter((s) => s && s.id).map((s) => [s.id, s]));
     const t1 = Array.isArray(project.tracks?.track1) ? project.tracks.track1 : [];
@@ -4986,7 +5076,9 @@ app.post('/api/projects/:id/interpolate-in-use', async (req, res) => {
       if (!clip || !clip.sourceId) continue;
       const src = sourceMap.get(clip.sourceId);
       if (src && src.mediaType === 'video') {
-        const clipEng = normalizeForced48Engine(clip.forced48Engine) || eng;
+        const clipForced = normalizeForced48Engine(clip.forced48Engine);
+        if (clipForced === 'keep24') continue;
+        const clipEng = clipForced || eng;
         const pairKey = `${clip.sourceId}::${clipEng}`;
         if (!seenPairs.has(pairKey)) {
           seenPairs.add(pairKey);
@@ -6226,14 +6318,9 @@ function buildExportPipeline(project, pathsObj, options) {
   const { clips: layoutClips, junctionTransitions, totalFrames: totalTrack1Frames } =
     resolveTrack1LayoutAndTransitions(track1, project.transitions || []);
 
-  const targetFps = normalizeTargetFps(
-    Object.prototype.hasOwnProperty.call(options, 'targetFps') ? options.targetFps : project.targetFps
-  );
-  const interpEngine = normalizeInterpolationEngine(
-    Object.prototype.hasOwnProperty.call(options, 'interpolationEngine')
-      ? options.interpolationEngine
-      : project.interpolationEngine
-  );
+  // Export always uses the project's configured targetFps and interpolationEngine
+  const targetFps = normalizeTargetFps(project.targetFps);
+  const interpEngine = normalizeInterpolationEngine(project.interpolationEngine);
   const fpsMult = targetFps === 48 ? 2 : 1;
   const outFps = targetFps;
 
@@ -6251,7 +6338,13 @@ function buildExportPipeline(project, pathsObj, options) {
     const clipForced = normalizeForced48Engine(clip.forced48Engine);
     const clipEngine = clipForced || interpEngine;
     let effectiveInterpEngine = null;
-    if (targetFps === 48 && !isSourceNatively48fps(source)) {
+    if (targetFps === 48 && clipForced === 'keep24') {
+      effectiveInterpEngine = 'keep24';
+      videoInputPath = source.path;
+      videoInputIs48 = false;
+      needsInlineMinterpolate = false;
+      needsRife = false;
+    } else if (targetFps === 48 && !isSourceNatively48fps(source)) {
       effectiveInterpEngine = clipEngine;
       const cache48 = getSource48CachePath(pathsObj, source.id, clipEngine);
       const hasCached48 = fs.existsSync(cache48) && fs.statSync(cache48).size > 0;
@@ -6627,6 +6720,16 @@ app.post('/api/projects/:id/export', (req, res) => {
     const project = readProjectJson(pathsObj);
     if (!project) return res.status(404).json({ error: 'Project not found' });
     ensureProjectDirs(pathsObj);
+
+    const readiness = checkProject48ExportReadiness(project, pathsObj);
+    if (!readiness.ready) {
+      return res.status(409).json({
+        error: readiness.error,
+        code: readiness.code,
+        convertingCount: readiness.convertingCount,
+        unconvertedCount: readiness.unconvertedCount,
+      });
+    }
 
     const plan = buildExportPipeline(project, pathsObj, req.body || {});
     const jobId = `exp_${crypto.randomBytes(6).toString('hex')}`;

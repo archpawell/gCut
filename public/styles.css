@@ -4164,6 +4164,20 @@ body.is-fullscreen .color-grading-panel {
   border-color: var(--accent-cyan);
 }
 
+.context-menu-btn-keep24 {
+  color: var(--accent-amber);
+  font-weight: 600;
+}
+
+.context-menu-btn-keep24 .material-symbols-rounded {
+  color: var(--accent-amber);
+}
+
+.context-menu-btn-keep24:hover:not(:disabled) {
+  background: var(--accent-amber-soft);
+  border-color: var(--accent-amber);
+}
+
 .context-menu-divider {
   height: 1px;
   margin: 2px 6px;
@@ -4229,6 +4243,12 @@ body.is-fullscreen .color-grading-panel {
   box-shadow: 0 0 0 1px rgba(244, 114, 208, 0.4);
 }
 
+.tl-clip-fps-badge.is-keep24 {
+  color: var(--accent-amber);
+  border-color: var(--accent-amber);
+  box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.35);
+}
+
 [data-theme="light"] .tl-clip-fps-badge {
   background: rgba(255, 255, 255, 0.88);
   color: #0369A1;
@@ -4254,6 +4274,13 @@ body.is-fullscreen .color-grading-panel {
 [data-theme="light"] .tl-clip-fps-badge.is-forced.is-rife {
   border-color: #C2185B;
   box-shadow: 0 0 0 1px rgba(194, 24, 91, 0.35);
+}
+
+[data-theme="light"] .tl-clip-fps-badge.is-keep24 {
+  background: rgba(255, 255, 255, 0.92);
+  color: #B45309;
+  border-color: #B45309;
+  box-shadow: 0 0 0 1px rgba(180, 83, 9, 0.3);
 }
 
 .interp-chip {
@@ -4346,6 +4373,11 @@ body.is-fullscreen .color-grading-panel {
 
 [data-theme="light"] .convert-48-btn.is-rife:hover:not(:disabled) {
   background: rgba(194, 24, 91, 0.2);
+}
+
+.export-convert-48-btn {
+  width: 100%;
+  justify-content: center;
 }
 
 /* ---------------------------------------------------------------------------

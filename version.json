@@ -1,11 +1,23 @@
 {
-  "version": "1.5.18",
+  "version": "1.5.19",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.19",
+      "type": "tiny",
+      "date": "2026-12-20",
+      "title": "Keep 24p Frame Duplication, Project-Driven Export & 48p Export Readiness Guard",
+      "changes": [
+        "Removed 48 fps / interpolation engine selectors from the Export modal; exports always use the project's configured frame rate and per-clip overrides",
+        "Added per-clip right-click option \"Keep 24p\" (amber 24p🔒 badge) that skips interpolation and duplicates every frame (1 1 2 2 3 3 4 4…) during 48 fps export to avoid optical-flow/AI artifacts",
+        "Blocked starting a 48 fps export (in both UI and server API) while any required in-use video is still converting or unconverted, and added a styled \"Convert In-Use Videos to 48 fps\" button directly inside the Export modal for unconverted clips",
+        "Required 24 fps projects to be switched to 48 fps in Project Settings before \"Convert In-Use Videos to 48 fps\" can be triggered"
+      ]
+    },
     {
       "version": "1.5.18",
       "type": "tiny",

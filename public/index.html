@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261220a" />
+  <link rel="stylesheet" href="/styles.css?v=20261220b" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -29,7 +29,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.18</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.19</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -705,26 +705,14 @@
               </select>
             </label>
           </div>
-          <div class="field-row">
-            <label class="field-group">
-              <span>Output Frame Rate</span>
-              <select id="exportFpsSelect" class="input-select">
-                <option value="24" selected>24 fps (Standard)</option>
-                <option value="48">48 fps (Interpolated Smooth)</option>
-              </select>
-            </label>
-            <label class="field-group">
-              <span>48 fps Interpolation Engine</span>
-              <select id="exportInterpEngineSelect" class="input-select">
-                <option value="ffmpeg" selected>FFmpeg Native (CPU minterpolate)</option>
-                <option value="rife">RIFE AI (GPU rife-ncnn-vulkan)</option>
-              </select>
-            </label>
-          </div>
           <div id="exportInterpNote" class="interp-chip hidden">
             <span class="material-symbols-rounded">speed</span>
             <span id="exportInterpNoteText">48 fps reuses cached clips when engines match; uncached clips interpolate cleanly per clip.</span>
           </div>
+          <button id="exportConvert48Btn" type="button" class="btn convert-48-btn is-ffmpeg export-convert-48-btn hidden">
+            <span class="material-symbols-rounded">auto_fix_high</span>
+            <span id="exportConvert48BtnLabel">Convert In-Use Videos to 48 fps</span>
+          </button>
           <label class="field-group">
             <span>Rate Control Mode</span>
             <select id="exportRateControlSelect" class="input-select">
@@ -1249,6 +1237,10 @@
     <button id="ctxForce48FfmpegBtn" type="button" class="context-menu-btn context-menu-btn-ffmpeg" role="menuitem">
       <span class="material-symbols-rounded">speed</span>
       <span id="ctxForce48FfmpegLabel">Force 48p FFmpeg</span>
+    </button>
+    <button id="ctxKeep24Btn" type="button" class="context-menu-btn context-menu-btn-keep24" role="menuitem" title="Keep original 24 fps frames — duplicates each frame (1 1 2 2 3 3…) in 48 fps export to avoid interpolation defects">
+      <span class="material-symbols-rounded">filter_none</span>
+      <span id="ctxKeep24Label">Keep 24p</span>
     </button>
     <button id="ctxReset48DefaultBtn" type="button" class="context-menu-btn hidden" role="menuitem">
       <span class="material-symbols-rounded">restart_alt</span>
@@ -1821,6 +1813,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261220a"></script>
+  <script src="/app.js?v=20261220b"></script>
 </body>
 </html>

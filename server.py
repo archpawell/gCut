@@ -67,6 +67,7 @@ ALLOWED_EXPORT_RESOLUTIONS = {'1920x1080', '1280x720', '2560x1440', '3840x2160'}
 ALLOWED_AUDIO_BITRATES = {'128k', '192k', '256k', '320k'}
 ALLOWED_TARGET_FPS = {24, 48}
 ALLOWED_INTERP_ENGINES = {'ffmpeg', 'rife'}
+ALLOWED_FORCED_48_MODES = {'ffmpeg', 'rife', 'keep24'}
 DEFAULT_RIFE_CHUNK_FRAMES = 72
 EXPORT_CHUNK_CACHE_SCHEMA = 1
 DEFAULT_EXPORT_CHUNK_SECONDS = 300.0
@@ -99,7 +100,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.5.18',
+        'version': '1.5.19',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -108,7 +109,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.5.18').lstrip('vV').strip() or '1.5.18'
+                ver = str(data.get('version') or '1.5.19').lstrip('vV').strip() or '1.5.19'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -1623,7 +1624,100 @@ def normalize_forced_48_engine(val):
     if not isinstance(val, str):
         return None
     clean = val.strip().lower()
-    return clean if clean in ALLOWED_INTERP_ENGINES else None
+    return clean if clean in ALLOWED_FORCED_48_MODES else None
+
+
+def check_project_48_export_readiness(project, paths_obj):
+    if normalize_target_fps(project.get('targetFps')) != 48:
+        return {
+            'ready': True,
+            'convertingCount': 0,
+            'unconvertedCount': 0,
+            'keep24Count': 0,
+            'code': None,
+            'error': None,
+        }
+    proj_engine = normalize_interpolation_engine(project.get('interpolationEngine'))
+    proj_id = paths_obj.get('id')
+    active_keys = set()
+    with interp_jobs_lock:
+        for j in interp_jobs.values():
+            if not isinstance(j, dict):
+                continue
+            if j.get('projectId') != proj_id:
+                continue
+            if j.get('status') in ('queued', 'running'):
+                j_sid = j.get('sourceId')
+                j_eng = normalize_interpolation_engine(j.get('engine'))
+                if j_sid:
+                    active_keys.add((j_sid, j_eng))
+
+    sources_list = project.get('sources') if isinstance(project.get('sources'), list) else []
+    source_map = {s.get('id'): s for s in sources_list if isinstance(s, dict) and s.get('id')}
+    t1 = ((project.get('tracks') or {}).get('track1') or [])
+    converting_pairs = set()
+    unconverted_pairs = set()
+    keep24_count = 0
+
+    for clip in t1:
+        if not isinstance(clip, dict):
+            continue
+        sid = clip.get('sourceId')
+        if not sid:
+            continue
+        src = source_map.get(sid)
+        if not src or src.get('mediaType') != 'video':
+            continue
+        src_path = src.get('path')
+        if not src_path or not os.path.isfile(str(src_path)):
+            continue
+        clip_forced = normalize_forced_48_engine(clip.get('forced48Engine'))
+        if clip_forced == 'keep24':
+            keep24_count += 1
+            continue
+        if is_source_natively_48fps(src):
+            continue
+        clip_eng = clip_forced or proj_engine
+        pair_key = (sid, clip_eng)
+        if pair_key in active_keys:
+            converting_pairs.add(pair_key)
+        else:
+            cache_48 = get_source_48_cache_path(paths_obj, sid, clip_eng)
+            if not (os.path.isfile(cache_48) and os.path.getsize(cache_48) > 0):
+                unconverted_pairs.add(pair_key)
+
+    if converting_pairs:
+        return {
+            'ready': False,
+            'convertingCount': len(converting_pairs),
+            'unconvertedCount': len(unconverted_pairs),
+            'keep24Count': keep24_count,
+            'code': 'INTERP_IN_PROGRESS',
+            'error': (
+                'Cannot start 48 fps export while {} in-use video(s) are still converting to 48 fps. '
+                'Wait for conversion to finish or set clips to "Keep 24p".'
+            ).format(len(converting_pairs)),
+        }
+    if unconverted_pairs:
+        return {
+            'ready': False,
+            'convertingCount': 0,
+            'unconvertedCount': len(unconverted_pairs),
+            'keep24Count': keep24_count,
+            'code': 'UNCONVERTED_48_CLIPS',
+            'error': (
+                'Cannot start 48 fps export: {} in-use video(s) are still 24 fps. '
+                'Click "Convert In-Use Videos to 48 fps" first or set clips to "Keep 24p".'
+            ).format(len(unconverted_pairs)),
+        }
+    return {
+        'ready': True,
+        'convertingCount': 0,
+        'unconvertedCount': 0,
+        'keep24Count': keep24_count,
+        'code': None,
+        'error': None,
+    }
 
 
 def get_source_48_cache_filename(source_id, engine):
@@ -4230,13 +4324,9 @@ def build_export_pipeline(project, paths_obj, options):
     total_track1_frames = layout['totalFrames']
 
     t1_resolved = []
-    # Track 1 uses project targetFps/interpolationEngine or per-export overrides
-    target_fps = normalize_target_fps(
-        options.get('targetFps') if 'targetFps' in options else project.get('targetFps')
-    )
-    interp_engine = normalize_interpolation_engine(
-        options.get('interpolationEngine') if 'interpolationEngine' in options else project.get('interpolationEngine')
-    )
+    # Export always uses the project's configured targetFps and interpolationEngine
+    target_fps = normalize_target_fps(project.get('targetFps'))
+    interp_engine = normalize_interpolation_engine(project.get('interpolationEngine'))
     fps_mult = 2 if target_fps == 48 else 1
     out_fps = target_fps
 
@@ -4418,7 +4508,13 @@ def build_export_pipeline(project, paths_obj, options):
         sid = src['id']
         clip_forced = normalize_forced_48_engine(clip.get('forced48Engine'))
         clip_engine = clip_forced or interp_engine
-        if target_fps == 48 and not is_source_natively_48fps(src):
+        if target_fps == 48 and clip_forced == 'keep24':
+            clip['effectiveInterpEngine'] = 'keep24'
+            clip['videoInputPath'] = src['path']
+            clip['videoInputIs48'] = False
+            clip['needsInlineMinterpolate'] = False
+            rife_needed_by_clip.append(False)
+        elif target_fps == 48 and not is_source_natively_48fps(src):
             cache_48 = get_source_48_cache_path(paths_obj, sid, clip_engine)
             has_cached_48 = os.path.isfile(cache_48) and os.path.getsize(cache_48) > 0
             clip['effectiveInterpEngine'] = clip_engine
@@ -8260,6 +8356,14 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 return self.send_json(404, {'error': 'Project not found'})
             ensure_project_dirs(paths_obj)
             options = self.read_json_body()
+            readiness = check_project_48_export_readiness(project, paths_obj)
+            if not readiness['ready']:
+                return self.send_json(409, {
+                    'error': readiness['error'],
+                    'code': readiness['code'],
+                    'convertingCount': readiness['convertingCount'],
+                    'unconvertedCount': readiness['unconvertedCount'],
+                })
             plan = build_export_pipeline(project, paths_obj, options)
             job_id = generate_id('exp', 6)
             job = {
@@ -8961,6 +9065,10 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     return self.send_json(400, {'error': 'interpolationEngine must be ffmpeg or rife'})
                 eng = normalize_interpolation_engine(raw_eng)
                 set_target = body.get('setProjectTargetFps', True)
+                if not set_target and normalize_target_fps(project.get('targetFps')) != 48:
+                    return self.send_json(400, {
+                        'error': 'Switch project to 48 fps first before converting in-use videos to 48 fps.'
+                    })
 
                 sources_list = project.get('sources') if isinstance(project.get('sources'), list) else []
                 source_map = {s.get('id'): s for s in sources_list if isinstance(s, dict) and s.get('id')}
@@ -8976,7 +9084,10 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                         continue
                     src = source_map.get(sid)
                     if src and src.get('mediaType') == 'video':
-                        clip_eng = normalize_forced_48_engine(clip.get('forced48Engine')) or eng
+                        clip_forced = normalize_forced_48_engine(clip.get('forced48Engine'))
+                        if clip_forced == 'keep24':
+                            continue
+                        clip_eng = clip_forced or eng
                         pair_key = (sid, clip_eng)
                         if pair_key not in seen_pairs:
                             seen_pairs.add(pair_key)
