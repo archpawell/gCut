@@ -1565,6 +1565,60 @@ function sanitizeTrack1LockGroups(track1) {
   }
 }
 
+function sanitizeAvLockGroups(tracks) {
+  if (!tracks || typeof tracks !== 'object') return;
+  if (Array.isArray(tracks.track0)) {
+    for (const clip of tracks.track0) {
+      if (clip && typeof clip === 'object') delete clip.avLockGroupId;
+    }
+  }
+
+  const byGroup = new Map();
+  if (Array.isArray(tracks.track1)) {
+    for (const clip of tracks.track1) {
+      if (!clip || typeof clip !== 'object') continue;
+      const rawGid = typeof clip.avLockGroupId === 'string' ? clip.avLockGroupId.trim() : '';
+      const hasMultiVideoLock = typeof clip.lockGroupId === 'string' && clip.lockGroupId.trim();
+      if (!rawGid || hasMultiVideoLock) {
+        delete clip.avLockGroupId;
+        continue;
+      }
+      clip.avLockGroupId = rawGid;
+      if (!byGroup.has(rawGid)) byGroup.set(rawGid, { videos: [], audios: [] });
+      byGroup.get(rawGid).videos.push(clip);
+    }
+  }
+
+  for (const tk of MANUAL_AUDIO_TRACK_KEYS) {
+    const list = tracks[tk];
+    if (!Array.isArray(list)) continue;
+    for (const clip of list) {
+      if (!clip || typeof clip !== 'object') continue;
+      const rawGid = typeof clip.avLockGroupId === 'string' ? clip.avLockGroupId.trim() : '';
+      if (!rawGid) {
+        delete clip.avLockGroupId;
+        continue;
+      }
+      clip.avLockGroupId = rawGid;
+      if (!byGroup.has(rawGid)) byGroup.set(rawGid, { videos: [], audios: [] });
+      byGroup.get(rawGid).audios.push(clip);
+    }
+  }
+
+  for (const [gid, entry] of byGroup.entries()) {
+    if (entry.videos.length !== 1 || entry.audios.length < 1) {
+      for (const c of entry.videos) delete c.avLockGroupId;
+      for (const c of entry.audios) delete c.avLockGroupId;
+      continue;
+    }
+    entry.videos[0].avLockGroupId = gid;
+    for (const c of entry.audios) {
+      c.avLockGroupId = gid;
+      delete c.lockGroupId;
+    }
+  }
+}
+
 function sanitizeAudioLockGroups(tracks) {
   if (!tracks || typeof tracks !== 'object') return;
   if (Array.isArray(tracks.track0)) {
@@ -1659,6 +1713,9 @@ function normalizeProjectData(project) {
         const gid = typeof c?.lockGroupId === 'string' ? c.lockGroupId.trim() : '';
         if (gid) next.lockGroupId = gid;
         else delete next.lockGroupId;
+        const avGid = typeof c?.avLockGroupId === 'string' ? c.avLockGroupId.trim() : '';
+        if (avGid) next.avLockGroupId = avGid;
+        else delete next.avLockGroupId;
         return next;
       })
     : [];
@@ -1708,6 +1765,7 @@ function normalizeProjectData(project) {
           muted: Boolean(c && c.muted),
         };
         delete next.lockGroupId;
+        delete next.avLockGroupId;
         normalizeClipBeatFields(next);
         return next;
       })
@@ -1727,11 +1785,15 @@ function normalizeProjectData(project) {
           const gid = typeof next.lockGroupId === 'string' ? next.lockGroupId.trim() : '';
           if (gid) next.lockGroupId = gid;
           else delete next.lockGroupId;
+          const avGid = typeof next.avLockGroupId === 'string' ? next.avLockGroupId.trim() : '';
+          if (avGid) next.avLockGroupId = avGid;
+          else delete next.avLockGroupId;
           normalizeClipBeatFields(next);
           return next;
         })
       : [];
   }
+  sanitizeAvLockGroups(project.tracks);
   sanitizeAudioLockGroups(project.tracks);
   project.trackMuted = normalizeTrackMuted(project.trackMuted);
   project.mergedInto = normalizeMergedInto(project.mergedInto);
@@ -2400,7 +2462,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.5.16',
+    version: '1.5.17',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -2408,7 +2470,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.5.16').replace(/^v/i, '').trim() || '1.5.16';
+        const version = String(data.version || '1.5.17').replace(/^v/i, '').trim() || '1.5.17';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -3806,6 +3868,7 @@ app.post('/api/projects/:id/merge-into', (req, res) => {
 
     const clipIdMap = new Map();
     const lockGroupMap = new Map();
+    const avLockGroupMap = new Map();
     let addedClipsCount = 0;
 
     for (const clip of srcTracks.track1 || []) {
@@ -3824,6 +3887,15 @@ app.post('/api/projects/:id/merge-into', (req, res) => {
       } else {
         delete newClip.lockGroupId;
       }
+      const rawAvGid = typeof newClip.avLockGroupId === 'string' ? newClip.avLockGroupId.trim() : '';
+      if (rawAvGid) {
+        if (!avLockGroupMap.has(rawAvGid)) {
+          avLockGroupMap.set(rawAvGid, `avgrp_${crypto.randomBytes(5).toString('hex')}`);
+        }
+        newClip.avLockGroupId = avLockGroupMap.get(rawAvGid);
+      } else {
+        delete newClip.avLockGroupId;
+      }
       dstTracks.track1.push(newClip);
       addedClipsCount += 1;
     }
@@ -3841,6 +3913,7 @@ app.post('/api/projects/:id/merge-into', (req, res) => {
         }
         if (tk === 'track0') {
           delete newClip.lockGroupId;
+          delete newClip.avLockGroupId;
         } else {
           const rawAgid = typeof newClip.lockGroupId === 'string' ? newClip.lockGroupId.trim() : '';
           if (rawAgid) {
@@ -3850,6 +3923,15 @@ app.post('/api/projects/:id/merge-into', (req, res) => {
             newClip.lockGroupId = lockGroupMap.get(rawAgid);
           } else {
             delete newClip.lockGroupId;
+          }
+          const rawAavgid = typeof newClip.avLockGroupId === 'string' ? newClip.avLockGroupId.trim() : '';
+          if (rawAavgid) {
+            if (!avLockGroupMap.has(rawAavgid)) {
+              avLockGroupMap.set(rawAavgid, `avgrp_${crypto.randomBytes(5).toString('hex')}`);
+            }
+            newClip.avLockGroupId = avLockGroupMap.get(rawAavgid);
+          } else {
+            delete newClip.avLockGroupId;
           }
         }
         const origStart = Math.max(0, Math.round(Number(newClip.timelineStartFrame) || 0));

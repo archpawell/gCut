@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261212l" />
+  <link rel="stylesheet" href="/styles.css?v=20261219a" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -29,7 +29,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.16</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.17</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -42,9 +42,8 @@
           <span>Projects</span>
         </button>
       </div>
-      <div id="saveStatusBadge" class="save-badge saved" title="Auto-saves 2s after edits">
-        <span class="material-symbols-rounded save-icon">cloud_done</span>
-        <span id="saveStatusText">Saved</span>
+      <div id="saveStatusBadge" class="save-badge saved" data-tooltip="Saved — Auto-saves 2s after edits" aria-label="Saved — Auto-saves 2s after edits" tabindex="0">
+        <span id="saveStatusIcon" class="material-symbols-rounded save-icon">cloud_done</span>
       </div>
       <div id="interpStatusBadge" class="interp-badge hidden" title="48 fps background interpolation progress">
         <span class="material-symbols-rounded interp-spin">autorenew</span>
@@ -432,11 +431,12 @@
                 <span id="clipMuteIcon" class="material-symbols-rounded">volume_up</span>
                 <span id="clipMuteLabel">Mute</span>
               </button>
-              <label class="ctrl-label">
-                <span class="material-symbols-rounded">volume_up</span>
-                <input id="volumeRange" type="range" min="0" max="200" step="1" value="100" />
+              <div class="ctrl-label volume-ctrl-group">
+                <button id="volumeMinusBtn" type="button" class="vol-sign-btn" data-vol-step="-1" title="Decrease Volume by 1%" aria-label="Decrease Volume by 1 percent">−</button>
+                <input id="volumeRange" type="range" min="0" max="200" step="1" value="100" aria-label="Clip Volume" />
+                <button id="volumePlusBtn" type="button" class="vol-sign-btn" data-vol-step="1" title="Increase Volume by 1%" aria-label="Increase Volume by 1 percent">+</button>
                 <span id="volumeLabel" class="val-readout">100%</span>
-              </label>
+              </div>
               <label class="ctrl-label" title="Fade-In (0.1s step)">
                 <span>Fade In</span>
                 <input id="fadeInInput" type="number" min="0" max="60" step="0.1" value="0.0" class="input-num-sm" />
@@ -1363,7 +1363,7 @@
             <strong>Batch Convert In-Use Timeline Videos to 48 fps</strong>
             <span id="projectSettingsInUseSummary">0 in-use video clips on Video Track (VID).</span>
           </div>
-          <button id="convertProject48Btn" type="button" class="btn btn-tonal">
+          <button id="convertProject48Btn" type="button" class="btn convert-48-btn is-ffmpeg">
             <span class="material-symbols-rounded">auto_fix_high</span>
             <span>Convert In-Use Videos to 48 fps</span>
           </button>
@@ -1808,6 +1808,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261212l"></script>
+  <script src="/app.js?v=20261219a"></script>
 </body>
 </html>

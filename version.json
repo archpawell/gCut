@@ -1,11 +1,23 @@
 {
-  "version": "1.5.16",
+  "version": "1.5.17",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.17",
+      "type": "tiny",
+      "date": "2026-12-19",
+      "title": "Video+Audio Locking, Styled 48p Convert Button, Icon-Only Save Badge & Volume +/- Controls",
+      "changes": [
+        "Styled the 'Convert In-Use Videos to 48 fps' button to match the active engine colors: cyan for FFmpeg Native and magenta for RIFE AI",
+        "Added cross-track Video+Audio locking (avLockGroupId) allowing 1 video clip and 1 or more audio clips (A1–A3) to be locked together, moved and trimmed while preserving exact time structure, duplicated/deleted as a unit, and blocking Reverse while locked with attached audio",
+        "Changed the top Saved status badge to an icon-only circle with dynamic on-hover tooltip text (Saved / Saving...)",
+        "Added compact − / + buttons (-1% / +1%) around the clip volume slider and removed the redundant volume icon on the left"
+      ]
+    },
     {
       "version": "1.5.16",
       "type": "tiny",

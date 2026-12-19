@@ -99,7 +99,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.5.16',
+        'version': '1.5.17',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -108,7 +108,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.5.16').lstrip('vV').strip() or '1.5.16'
+                ver = str(data.get('version') or '1.5.17').lstrip('vV').strip() or '1.5.17'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -1974,6 +1974,59 @@ def sanitize_track1_lock_groups(track1):
         i = j
 
 
+def sanitize_av_lock_groups(tracks):
+    if not isinstance(tracks, dict):
+        return
+    t0 = tracks.get('track0')
+    if isinstance(t0, list):
+        for clip in t0:
+            if isinstance(clip, dict):
+                clip.pop('avLockGroupId', None)
+
+    by_group = {}
+    t1 = tracks.get('track1')
+    if isinstance(t1, list):
+        for clip in t1:
+            if not isinstance(clip, dict):
+                continue
+            raw_gid = clip.get('avLockGroupId')
+            gid = raw_gid.strip() if isinstance(raw_gid, str) else ''
+            if not gid or (isinstance(clip.get('lockGroupId'), str) and clip.get('lockGroupId').strip()):
+                clip.pop('avLockGroupId', None)
+                continue
+            clip['avLockGroupId'] = gid
+            by_group.setdefault(gid, {'videos': [], 'audios': []})['videos'].append(clip)
+
+    for tk in MANUAL_AUDIO_TRACK_KEYS:
+        lst = tracks.get(tk)
+        if not isinstance(lst, list):
+            continue
+        for clip in lst:
+            if not isinstance(clip, dict):
+                continue
+            raw_gid = clip.get('avLockGroupId')
+            gid = raw_gid.strip() if isinstance(raw_gid, str) else ''
+            if not gid:
+                clip.pop('avLockGroupId', None)
+                continue
+            clip['avLockGroupId'] = gid
+            by_group.setdefault(gid, {'videos': [], 'audios': []})['audios'].append(clip)
+
+    for gid, entry in by_group.items():
+        videos = entry['videos']
+        audios = entry['audios']
+        if len(videos) != 1 or len(audios) < 1:
+            for c in videos:
+                c.pop('avLockGroupId', None)
+            for c in audios:
+                c.pop('avLockGroupId', None)
+            continue
+        videos[0]['avLockGroupId'] = gid
+        for c in audios:
+            c['avLockGroupId'] = gid
+            c.pop('lockGroupId', None)
+
+
 def sanitize_audio_lock_groups(tracks):
     if not isinstance(tracks, dict):
         return
@@ -2064,6 +2117,11 @@ def normalize_project_data(project):
                 clip['lockGroupId'] = gid.strip()
             else:
                 clip.pop('lockGroupId', None)
+            av_gid = clip.get('avLockGroupId')
+            if isinstance(av_gid, str) and av_gid.strip():
+                clip['avLockGroupId'] = av_gid.strip()
+            else:
+                clip.pop('avLockGroupId', None)
             norm_t1.append(clip)
     sanitize_track1_lock_groups(norm_t1)
     tracks['track1'] = norm_t1
@@ -2113,6 +2171,7 @@ def normalize_project_data(project):
                 'muted': bool(clip.get('muted')),
             })
             clip.pop('lockGroupId', None)
+            clip.pop('avLockGroupId', None)
             normalize_clip_beat_fields(clip)
             norm_t0.append(clip)
     tracks['track0'] = norm_t0
@@ -2137,9 +2196,15 @@ def normalize_project_data(project):
                     clip['lockGroupId'] = gid.strip()
                 else:
                     clip.pop('lockGroupId', None)
+                av_gid = clip.get('avLockGroupId')
+                if isinstance(av_gid, str) and av_gid.strip():
+                    clip['avLockGroupId'] = av_gid.strip()
+                else:
+                    clip.pop('avLockGroupId', None)
                 normalize_clip_beat_fields(clip)
                 norm_tk.append(clip)
         tracks[tk] = norm_tk
+    sanitize_av_lock_groups(tracks)
     sanitize_audio_lock_groups(tracks)
 
     project['trackMuted'] = normalize_track_muted(project.get('trackMuted'))
@@ -7419,6 +7484,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
                 clip_id_map = {}
                 lock_group_map = {}
+                av_lock_group_map = {}
                 added_clips_count = 0
 
                 for clip in (src_tracks.get('track1') or []):
@@ -7441,6 +7507,14 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                         new_clip['lockGroupId'] = lock_group_map[clean_gid]
                     else:
                         new_clip.pop('lockGroupId', None)
+                    old_avgid = new_clip.get('avLockGroupId')
+                    if isinstance(old_avgid, str) and old_avgid.strip():
+                        clean_avgid = old_avgid.strip()
+                        if clean_avgid not in av_lock_group_map:
+                            av_lock_group_map[clean_avgid] = generate_id('avgrp', 5)
+                        new_clip['avLockGroupId'] = av_lock_group_map[clean_avgid]
+                    else:
+                        new_clip.pop('avLockGroupId', None)
                     dst_tracks['track1'].append(new_clip)
                     added_clips_count += 1
 
@@ -7462,6 +7536,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                             new_clip['linkedVideoClipId'] = clip_id_map[old_linked]
                         if tk == 'track0':
                             new_clip.pop('lockGroupId', None)
+                            new_clip.pop('avLockGroupId', None)
                         else:
                             old_agid = new_clip.get('lockGroupId')
                             if isinstance(old_agid, str) and old_agid.strip():
@@ -7471,6 +7546,14 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                                 new_clip['lockGroupId'] = lock_group_map[clean_agid]
                             else:
                                 new_clip.pop('lockGroupId', None)
+                            old_aavgid = new_clip.get('avLockGroupId')
+                            if isinstance(old_aavgid, str) and old_aavgid.strip():
+                                clean_aavgid = old_aavgid.strip()
+                                if clean_aavgid not in av_lock_group_map:
+                                    av_lock_group_map[clean_aavgid] = generate_id('avgrp', 5)
+                                new_clip['avLockGroupId'] = av_lock_group_map[clean_aavgid]
+                            else:
+                                new_clip.pop('avLockGroupId', None)
                         orig_start = max(0, js_round(to_number(new_clip.get('timelineStartFrame'), 0)))
                         new_clip['timelineStartFrame'] = orig_start + offset_frames
                         dst_tracks[tk].append(new_clip)
