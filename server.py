@@ -99,7 +99,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.5.17',
+        'version': '1.5.18',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -108,7 +108,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.5.17').lstrip('vV').strip() or '1.5.17'
+                ver = str(data.get('version') or '1.5.18').lstrip('vV').strip() or '1.5.18'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -1619,6 +1619,13 @@ def normalize_interpolation_engine(val):
     return 'rife' if str(val or '').strip().lower() == 'rife' else 'ffmpeg'
 
 
+def normalize_forced_48_engine(val):
+    if not isinstance(val, str):
+        return None
+    clean = val.strip().lower()
+    return clean if clean in ALLOWED_INTERP_ENGINES else None
+
+
 def get_source_48_cache_filename(source_id, engine):
     return '{}_48fps_{}.mp4'.format(source_id, normalize_interpolation_engine(engine))
 
@@ -1634,36 +1641,57 @@ def is_source_natively_48fps(source):
 def normalize_source_interpolated48(source, paths_obj=None, proj_id=None):
     if not isinstance(source, dict):
         return source
-    meta = source.get('interpolated48')
-    if not isinstance(meta, dict):
-        if 'interpolated48' in source:
-            source['interpolated48'] = None
-        return source
-    engine = normalize_interpolation_engine(meta.get('engine'))
     sid = str(source.get('id') or '').strip()
-    cache_file = os.path.basename(str(meta.get('cacheFile') or '').strip())
-    if not cache_file and sid:
-        cache_file = get_source_48_cache_filename(sid, engine)
-    valid = bool(cache_file)
-    if paths_obj and cache_file:
-        full_path = os.path.join(paths_obj['cacheDir'], cache_file)
-        valid = os.path.isfile(full_path) and os.path.getsize(full_path) > 0
-    if not valid:
-        source['interpolated48'] = None
-        return source
     pid = proj_id or (paths_obj['id'] if paths_obj else '')
-    stream_url = meta.get('streamUrl')
-    if pid and sid:
-        stream_url = '/api/projects/{}/stream/{}?variant=48&engine={}'.format(
-            urllib.parse.quote(pid), urllib.parse.quote(sid), engine
-        )
-    source['interpolated48'] = {
-        'engine': engine,
-        'fps': 48,
-        'cacheFile': cache_file,
-        'streamUrl': stream_url,
-        'createdAt': meta.get('createdAt') or iso_now(),
-    }
+    raw_map = source.get('interpolated48Engines') if isinstance(source.get('interpolated48Engines'), dict) else {}
+    meta = source.get('interpolated48') if isinstance(source.get('interpolated48'), dict) else None
+
+    engines_map = {}
+    for eng in ('ffmpeg', 'rife'):
+        entry = raw_map.get(eng) if isinstance(raw_map.get(eng), dict) else None
+        if entry is None and meta and normalize_interpolation_engine(meta.get('engine')) == eng:
+            entry = meta
+        cache_file = ''
+        if entry and entry.get('cacheFile'):
+            cache_file = os.path.basename(str(entry.get('cacheFile')).strip())
+        if not cache_file and sid:
+            cache_file = get_source_48_cache_filename(sid, eng)
+        valid = False
+        if paths_obj and cache_file:
+            full_path = os.path.join(paths_obj['cacheDir'], cache_file)
+            if not (os.path.isfile(full_path) and os.path.getsize(full_path) > 0) and sid:
+                std_cf = get_source_48_cache_filename(sid, eng)
+                std_path = os.path.join(paths_obj['cacheDir'], std_cf)
+                if os.path.isfile(std_path) and os.path.getsize(std_path) > 0:
+                    cache_file = std_cf
+                    full_path = std_path
+            valid = os.path.isfile(full_path) and os.path.getsize(full_path) > 0
+        elif entry and cache_file:
+            valid = True
+        if valid:
+            stream_url = entry.get('streamUrl') if entry else None
+            if pid and sid:
+                stream_url = '/api/projects/{}/stream/{}?variant=48&engine={}'.format(
+                    urllib.parse.quote(pid), urllib.parse.quote(sid), eng
+                )
+            engines_map[eng] = {
+                'engine': eng,
+                'fps': 48,
+                'cacheFile': cache_file,
+                'streamUrl': stream_url,
+                'createdAt': (entry.get('createdAt') if entry else None) or iso_now(),
+            }
+
+    source['interpolated48Engines'] = engines_map
+    pref_eng = normalize_interpolation_engine(meta.get('engine')) if meta else None
+    if pref_eng and pref_eng in engines_map:
+        source['interpolated48'] = engines_map[pref_eng]
+    elif 'rife' in engines_map:
+        source['interpolated48'] = engines_map['rife']
+    elif 'ffmpeg' in engines_map:
+        source['interpolated48'] = engines_map['ffmpeg']
+    else:
+        source['interpolated48'] = None
     return source
 
 
@@ -2122,6 +2150,11 @@ def normalize_project_data(project):
                 clip['avLockGroupId'] = av_gid.strip()
             else:
                 clip.pop('avLockGroupId', None)
+            fe = normalize_forced_48_engine(clip.get('forced48Engine'))
+            if fe:
+                clip['forced48Engine'] = fe
+            else:
+                clip.pop('forced48Engine', None)
             norm_t1.append(clip)
     sanitize_track1_lock_groups(norm_t1)
     tracks['track1'] = norm_t1
@@ -3576,6 +3609,8 @@ def _compute_export_chunk_hash(encoding_sig, chunk_duration_frames, chunk_clips,
             'rightTransitionFrames': c.get('rightTransitionFrames', 0),
             'videoInputIs48': bool(c.get('videoInputIs48')),
             'needsInlineMinterpolate': bool(c.get('needsInlineMinterpolate')),
+            'effectiveInterpEngine': c.get('effectiveInterpEngine'),
+            'videoInputPath': os.path.abspath(str(c.get('videoInputPath') or '')) if c.get('videoInputPath') else '',
         })
 
     trans_sig = [
@@ -4381,10 +4416,13 @@ def build_export_pipeline(project, paths_obj, options):
     for clip in t1_resolved:
         src = clip['source']
         sid = src['id']
+        clip_forced = normalize_forced_48_engine(clip.get('forced48Engine'))
+        clip_engine = clip_forced or interp_engine
         if target_fps == 48 and not is_source_natively_48fps(src):
-            cache_48 = get_source_48_cache_path(paths_obj, sid, interp_engine)
+            cache_48 = get_source_48_cache_path(paths_obj, sid, clip_engine)
             has_cached_48 = os.path.isfile(cache_48) and os.path.getsize(cache_48) > 0
-            if interp_engine == 'rife' and not has_cached_48:
+            clip['effectiveInterpEngine'] = clip_engine
+            if clip_engine == 'rife' and not has_cached_48:
                 if not (rife_path and rife_model_dir):
                     raise ValueError(
                         'RIFE AI interpolation is selected, but rife-ncnn-vulkan or a model directory '
@@ -4405,11 +4443,13 @@ def build_export_pipeline(project, paths_obj, options):
                 clip['needsInlineMinterpolate'] = True
                 rife_needed_by_clip.append(False)
         elif target_fps == 48 and is_source_natively_48fps(src):
+            clip['effectiveInterpEngine'] = None
             clip['videoInputPath'] = src['path']
             clip['videoInputIs48'] = True
             clip['needsInlineMinterpolate'] = False
             rife_needed_by_clip.append(False)
         else:
+            clip['effectiveInterpEngine'] = None
             clip['videoInputPath'] = src['path']
             clip['videoInputIs48'] = False
             clip['needsInlineMinterpolate'] = False
@@ -4462,7 +4502,7 @@ def build_export_pipeline(project, paths_obj, options):
 
                 if not is_cached:
                     for c in ch['clips']:
-                        if target_fps == 48 and interp_engine == 'rife' and not is_source_natively_48fps(c['source']):
+                        if target_fps == 48 and c.get('effectiveInterpEngine') == 'rife' and not is_source_natively_48fps(c['source']):
                             sid = c['source']['id']
                             cache_48 = c['videoInputPath']
                             if not (os.path.isfile(cache_48) and os.path.getsize(cache_48) > 0) and sid not in rife_seen_ids:
@@ -5355,6 +5395,9 @@ def _run_source_48_generation(paths_obj, proj_id, source_id, engine, progress_cb
         if target is None:
             raise RuntimeError('Source deleted during interpolation')
         target['interpolated48'] = meta
+        eng_map = target.get('interpolated48Engines') if isinstance(target.get('interpolated48Engines'), dict) else {}
+        eng_map[eng] = meta
+        target['interpolated48Engines'] = eng_map
         fresh_proj['updatedAt'] = iso_now()
         write_project_json_atomic(paths_obj, fresh_proj)
         updated_src = copy.deepcopy(target)
@@ -7174,13 +7217,24 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     for s in (existing.get('sources') or [])
                     if isinstance(s, dict) and s.get('id') and isinstance(s.get('interpolated48'), dict)
                 }
+                existing_interp_engines_by_id = {
+                    s.get('id'): s.get('interpolated48Engines')
+                    for s in (existing.get('sources') or [])
+                    if isinstance(s, dict) and s.get('id') and isinstance(s.get('interpolated48Engines'), dict)
+                }
                 if isinstance(payload.get('sources'), list):
                     merged_sources = []
                     for s in payload['sources']:
                         if isinstance(s, dict):
                             s_copy = dict(s)
-                            if not s_copy.get('interpolated48') and s_copy.get('id') in existing_interp_by_id:
-                                s_copy['interpolated48'] = existing_interp_by_id[s_copy['id']]
+                            sid = s_copy.get('id')
+                            if not s_copy.get('interpolated48') and sid in existing_interp_by_id:
+                                s_copy['interpolated48'] = existing_interp_by_id[sid]
+                            if sid in existing_interp_engines_by_id:
+                                cur_map = s_copy.get('interpolated48Engines') if isinstance(s_copy.get('interpolated48Engines'), dict) else {}
+                                next_map = dict(existing_interp_engines_by_id[sid])
+                                next_map.update(cur_map)
+                                s_copy['interpolated48Engines'] = next_map
                             merged_sources.append(s_copy)
                         else:
                             merged_sources.append(s)
@@ -7457,15 +7511,26 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                             else:
                                 new_src[url_key] = None
 
-                    if isinstance(new_src.get('interpolated48'), dict):
-                        meta48 = new_src['interpolated48']
-                        eng48 = normalize_interpolation_engine(meta48.get('engine'))
+                    dst_engines_map = {}
+                    src_engines_map = new_src.get('interpolated48Engines') if isinstance(new_src.get('interpolated48Engines'), dict) else {}
+                    meta48_legacy = new_src.get('interpolated48') if isinstance(new_src.get('interpolated48'), dict) else None
+                    for eng48 in ('ffmpeg', 'rife'):
+                        meta48 = src_engines_map.get(eng48) if isinstance(src_engines_map.get(eng48), dict) else None
+                        if meta48 is None and meta48_legacy and normalize_interpolation_engine(meta48_legacy.get('engine')) == eng48:
+                            meta48 = meta48_legacy
+                        if meta48 is None:
+                            std_cf = get_source_48_cache_filename(old_sid, eng48)
+                            std_src_p = os.path.join(src_paths['cacheDir'], std_cf)
+                            if os.path.isfile(std_src_p) and os.path.getsize(std_src_p) > 0:
+                                meta48 = {'engine': eng48, 'cacheFile': std_cf}
+                        if not isinstance(meta48, dict):
+                            continue
                         old_cf48 = os.path.basename(str(meta48.get('cacheFile') or get_source_48_cache_filename(old_sid, eng48)))
                         src_cf48 = os.path.join(src_paths['cacheDir'], old_cf48) if old_cf48 else ''
                         if src_cf48 and os.path.isfile(src_cf48) and os.path.getsize(src_cf48) > 0:
                             dst_cf48 = get_source_48_cache_filename(new_sid, eng48)
                             shutil.copy2(src_cf48, os.path.join(dst_paths['cacheDir'], dst_cf48))
-                            new_src['interpolated48'] = {
+                            dst_engines_map[eng48] = {
                                 'engine': eng48,
                                 'fps': 48,
                                 'cacheFile': dst_cf48,
@@ -7476,8 +7541,16 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                                 ),
                                 'createdAt': meta48.get('createdAt') or iso_now(),
                             }
-                        else:
-                            new_src['interpolated48'] = None
+                    new_src['interpolated48Engines'] = dst_engines_map
+                    pref_e48 = normalize_interpolation_engine(meta48_legacy.get('engine')) if meta48_legacy else None
+                    if pref_e48 and pref_e48 in dst_engines_map:
+                        new_src['interpolated48'] = dst_engines_map[pref_e48]
+                    elif 'rife' in dst_engines_map:
+                        new_src['interpolated48'] = dst_engines_map['rife']
+                    elif 'ffmpeg' in dst_engines_map:
+                        new_src['interpolated48'] = dst_engines_map['ffmpeg']
+                    else:
+                        new_src['interpolated48'] = None
 
                     new_src['addedAt'] = iso_now()
                     dst_proj['sources'].append(new_src)
@@ -7515,6 +7588,11 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                         new_clip['avLockGroupId'] = av_lock_group_map[clean_avgid]
                     else:
                         new_clip.pop('avLockGroupId', None)
+                    fe = normalize_forced_48_engine(new_clip.get('forced48Engine'))
+                    if fe:
+                        new_clip['forced48Engine'] = fe
+                    else:
+                        new_clip.pop('forced48Engine', None)
                     dst_tracks['track1'].append(new_clip)
                     added_clips_count += 1
 
@@ -8888,35 +8966,38 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 source_map = {s.get('id'): s for s in sources_list if isinstance(s, dict) and s.get('id')}
                 t1 = (project.get('tracks') or {}).get('track1') or []
 
-                seen_ids = set()
-                in_use_videos = []
+                seen_pairs = set()
+                in_use_pairs = []
                 for clip in t1:
                     if not isinstance(clip, dict):
                         continue
                     sid = clip.get('sourceId')
-                    if not sid or sid in seen_ids:
+                    if not sid:
                         continue
                     src = source_map.get(sid)
                     if src and src.get('mediaType') == 'video':
-                        seen_ids.add(sid)
-                        in_use_videos.append(src)
+                        clip_eng = normalize_forced_48_engine(clip.get('forced48Engine')) or eng
+                        pair_key = (sid, clip_eng)
+                        if pair_key not in seen_pairs:
+                            seen_pairs.add(pair_key)
+                            in_use_pairs.append((src, clip_eng))
 
                 # Validate RIFE binary availability if any non-native, uncached source requires RIFE
-                if eng == 'rife':
-                    needs_rife = any(
-                        not is_source_natively_48fps(s)
-                        and s.get('path')
-                        and os.path.isfile(str(s['path']))
-                        and not (
-                            os.path.isfile(get_source_48_cache_path(paths_obj, s['id'], 'rife'))
-                            and os.path.getsize(get_source_48_cache_path(paths_obj, s['id'], 'rife')) > 0
-                        )
-                        for s in in_use_videos
+                needs_rife = any(
+                    pair_eng == 'rife'
+                    and not is_source_natively_48fps(s)
+                    and s.get('path')
+                    and os.path.isfile(str(s['path']))
+                    and not (
+                        os.path.isfile(get_source_48_cache_path(paths_obj, s['id'], 'rife'))
+                        and os.path.getsize(get_source_48_cache_path(paths_obj, s['id'], 'rife')) > 0
                     )
-                    if needs_rife and not (rife_path and rife_model_dir):
-                        return self.send_json(400, {
-                            'error': 'RIFE AI engine selected, but rife-ncnn-vulkan or model files were not found.'
-                        })
+                    for s, pair_eng in in_use_pairs
+                )
+                if needs_rife and not (rife_path and rife_model_dir):
+                    return self.send_json(400, {
+                        'error': 'RIFE AI engine selected, but rife-ncnn-vulkan or model files were not found.'
+                    })
 
                 if set_target:
                     project['targetFps'] = 48
@@ -8932,11 +9013,11 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             reused_count = 0
             skipped_native_count = 0
 
-            for src in in_use_videos:
+            for src, pair_eng in in_use_pairs:
                 if not src.get('path') or not os.path.isfile(str(src['path'])):
                     errors.append('Missing source file on disk: {}'.format(src.get('name') or src.get('id')))
                     continue
-                job, queued = _enqueue_source_interpolation(paths_obj, src, eng)
+                job, queued = _enqueue_source_interpolation(paths_obj, src, pair_eng)
                 jobs.append(job)
                 if queued:
                     queued_count += 1

@@ -4136,6 +4136,34 @@ body.is-fullscreen .color-grading-panel {
   border-color: var(--accent-red);
 }
 
+.context-menu-btn-rife {
+  color: var(--accent-magenta);
+  font-weight: 600;
+}
+
+.context-menu-btn-rife .material-symbols-rounded {
+  color: var(--accent-magenta);
+}
+
+.context-menu-btn-rife:hover:not(:disabled) {
+  background: var(--accent-magenta-soft);
+  border-color: var(--accent-magenta);
+}
+
+.context-menu-btn-ffmpeg {
+  color: var(--accent-cyan);
+  font-weight: 600;
+}
+
+.context-menu-btn-ffmpeg .material-symbols-rounded {
+  color: var(--accent-cyan);
+}
+
+.context-menu-btn-ffmpeg:hover:not(:disabled) {
+  background: var(--accent-cyan-soft);
+  border-color: var(--accent-cyan);
+}
+
 .context-menu-divider {
   height: 1px;
   margin: 2px 6px;
@@ -4190,6 +4218,17 @@ body.is-fullscreen .color-grading-panel {
   border-color: rgba(251, 191, 36, 0.5);
 }
 
+.tl-clip-fps-badge.is-forced {
+  border-width: 1.5px;
+  border-color: var(--accent-cyan);
+  box-shadow: 0 0 0 1px rgba(77, 208, 225, 0.35);
+}
+
+.tl-clip-fps-badge.is-forced.is-rife {
+  border-color: var(--accent-magenta);
+  box-shadow: 0 0 0 1px rgba(244, 114, 208, 0.4);
+}
+
 [data-theme="light"] .tl-clip-fps-badge {
   background: rgba(255, 255, 255, 0.88);
   color: #0369A1;
@@ -4205,6 +4244,16 @@ body.is-fullscreen .color-grading-panel {
 [data-theme="light"] .tl-clip-fps-badge.pending {
   color: #B45309;
   border-color: rgba(180, 83, 9, 0.4);
+}
+
+[data-theme="light"] .tl-clip-fps-badge.is-forced {
+  border-color: #00838F;
+  box-shadow: 0 0 0 1px rgba(0, 131, 143, 0.3);
+}
+
+[data-theme="light"] .tl-clip-fps-badge.is-forced.is-rife {
+  border-color: #C2185B;
+  box-shadow: 0 0 0 1px rgba(194, 24, 91, 0.35);
 }
 
 .interp-chip {

@@ -1,11 +1,22 @@
 {
-  "version": "1.5.17",
+  "version": "1.5.18",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.18",
+      "type": "tiny",
+      "date": "2026-12-20",
+      "title": "Per-Clip Force 48p RIFE / FFmpeg Conversion & Export Override",
+      "changes": [
+        "Added right-click context menu options on timeline video clips: Force 48p RIFE (magenta), Force 48p FFmpeg (cyan), and Use Project Default FPS to reset overrides",
+        "Persisted per-clip forced48Engine overrides and multi-engine source caches (interpolated48Engines) in both server.py and server.js so manual locks survive project FPS/engine changes, merges, and video replacement",
+        "Honored per-clip RIFE/FFmpeg overrides in preview playback, batch 48 fps conversion, chunked export hashing/RIFE pre-pass, and 48 fps export; added a non-blocking warning when exporting 24 fps with forced 48p clips"
+      ]
+    },
     {
       "version": "1.5.17",
       "type": "tiny",
