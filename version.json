@@ -1,11 +1,22 @@
 {
-  "version": "1.5.20",
+  "version": "1.5.21",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.21",
+      "type": "tiny",
+      "date": "2026-12-21",
+      "title": "Local Bundled UI Icons (Zero Remote Icon Loading)",
+      "changes": [
+        "Bundled a local subsetted Material Symbols Rounded .woff2 font (~26 KB) and public/fonts/icons.json manifest containing all 99 UI icons used by gCut",
+        "Removed remote Material Symbols Rounded fetching from Google Fonts so icons render instantaneously and work 100% offline",
+        "Added <link rel=\"preload\"> and immutable browser caching for local .woff2 font assets in both server.py and server.js"
+      ]
+    },
     {
       "version": "1.5.20",
       "type": "tiny",

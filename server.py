@@ -100,7 +100,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.5.20',
+        'version': '1.5.21',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -109,7 +109,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.5.20').lstrip('vV').strip() or '1.5.20'
+                ver = str(data.get('version') or '1.5.21').lstrip('vV').strip() or '1.5.21'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -6464,7 +6464,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             if not _is_disconnect_error(exc):
                 raise
 
-    def send_file_response(self, file_path, content_type=None, no_store=False, download_name=None, head_only=False):
+    def send_file_response(self, file_path, content_type=None, no_store=False, download_name=None, head_only=False, cache_control=None):
         if not os.path.isfile(file_path):
             return self.send_text(404, 'Not found', head_only=head_only)
         headers_sent = False
@@ -6483,6 +6483,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(size))
             if no_store:
                 self._add_no_store_headers()
+            elif cache_control:
+                self.send_header('Cache-Control', cache_control)
             if download_name:
                 safe_ascii = sanitize_filename_component(download_name).replace('"', '_')
                 quoted = urllib.parse.quote(download_name)
@@ -6889,7 +6891,13 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             candidate = os.path.join(candidate, 'index.html')
         if not os.path.isfile(candidate):
             return self.send_text(404, 'Not found', head_only=head_only)
-        return self.send_file_response(candidate, no_store=True, head_only=head_only)
+        is_font = candidate.lower().endswith(('.woff2', '.woff'))
+        return self.send_file_response(
+            candidate,
+            no_store=not is_font,
+            cache_control='public, max-age=31536000, immutable' if is_font else None,
+            head_only=head_only,
+        )
 
     def _handle_fs_browse(self, query, head_only=False):
         try:

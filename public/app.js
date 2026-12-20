@@ -109,7 +109,7 @@
 
   const state = {
     systemStatus: {
-      version: '1.5.20',
+      version: '1.5.21',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -122,7 +122,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.5.20',
+    appVersion: '1.5.21',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -11887,7 +11887,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.5.20').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.5.21').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;

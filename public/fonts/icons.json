@@ -1,0 +1,27 @@
+{
+  "family": "Material Symbols Rounded",
+  "axes": "opsz,wght,FILL,GRAD@20,450,0,0",
+  "source": "https://fonts.googleapis.com/css2",
+  "note": "Subsetted local icon bank for gCut. To add new icons, append names alphabetically here and re-fetch public/fonts/material-symbols-rounded.woff2 from Google Fonts with icon_names.",
+  "icons": [
+    "add", "add_circle", "apps", "arrow_back", "arrow_downward", "arrow_forward",
+    "arrow_upward", "attach_file", "audio_file", "audiotrack", "auto_awesome",
+    "auto_fix_high", "autorenew", "block", "blur_on", "bolt", "brightness_high",
+    "build", "cancel", "chevron_left", "chevron_right", "close", "cloud_done",
+    "cloud_upload", "code", "commit", "content_copy", "content_cut", "contrast",
+    "crop", "dark_mode", "delete", "download", "drive_folder_upload", "edit",
+    "fact_check", "fast_forward", "fast_rewind", "filter_none", "find_replace",
+    "first_page", "fit_screen", "flip", "folder", "folder_open", "folder_zip",
+    "fullscreen", "fullscreen_exit", "graphic_eq", "hard_drive", "history",
+    "history_edu", "image", "info", "ios_share", "label", "last_page",
+    "layers_clear", "library_add", "library_music", "light_mode", "lock",
+    "lock_open", "memory", "movie", "movie_edit", "music_note", "open_in_new",
+    "pause", "perm_media", "photo_size_select_large", "play_arrow",
+    "playlist_add", "playlist_add_check", "redo", "refresh", "replay",
+    "restart_alt", "rocket_launch", "search", "skip_previous", "speed",
+    "swap_horiz", "system_update_alt", "terminal", "transition_dissolve",
+    "tune", "unarchive", "undo", "upload_file", "verified", "videocam_off",
+    "view_timeline", "volume_off", "volume_up", "warning", "workspaces",
+    "zoom_in", "zoom_out"
+  ]
+}
