@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=20261220b" />
+  <link rel="stylesheet" href="/styles.css?v=20261221a" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -29,7 +29,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.19</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.20</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -597,7 +597,11 @@
             <span>Import Project (.zip)</span>
           </button>
           <input id="importProjectZipInput" type="file" accept=".zip,application/zip" class="hidden" />
-          <span class="projects-zip-hint">Project ZIP bundles only in-use timeline assets &amp; edits (excludes rendered <code>exports/*.mp4</code>)</span>
+          <label id="projectFullExportLabel" class="projects-full-export-toggle" title="Export all files in the project folder (sources/ + cache/, including unused sources and 48p FFmpeg &amp; RIFE files), excluding exports/">
+            <input id="projectFullExportCheckbox" type="checkbox" />
+            <span>Full Export</span>
+          </label>
+          <span id="projectsZipHint" class="projects-zip-hint">Project ZIP bundles only in-use timeline assets &amp; edits (excludes rendered <code>exports/*.mp4</code>)</span>
         </div>
         <div id="projectZipStatus" class="png-status-bar hidden">
           <div class="png-status-spinner"></div>
@@ -1813,6 +1817,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261220b"></script>
+  <script src="/app.js?v=20261221a"></script>
 </body>
 </html>

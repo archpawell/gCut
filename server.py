@@ -100,7 +100,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.5.19',
+        'version': '1.5.20',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -109,7 +109,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.5.19').lstrip('vV').strip() or '1.5.19'
+                ver = str(data.get('version') or '1.5.20').lstrip('vV').strip() or '1.5.20'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -2436,6 +2436,181 @@ def collect_used_source_ids(project):
             if isinstance(clip, dict) and clip.get('sourceId'):
                 used_ids.add(clip['sourceId'])
     return used_ids
+
+
+def _iter_regular_rel_files(root_dir):
+    if not root_dir or not os.path.isdir(root_dir):
+        return []
+    items = []
+    for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d != '__MACOSX' and not d.startswith('._') and not os.path.islink(os.path.join(dirpath, d))
+        )
+        for fname in sorted(filenames):
+            if fname == '.DS_Store' or fname.startswith('._') or fname.startswith('.tmp_'):
+                continue
+            full_p = os.path.join(dirpath, fname)
+            if os.path.islink(full_p) or not os.path.isfile(full_p):
+                continue
+            rel_posix = os.path.relpath(full_p, root_dir).replace('\\', '/')
+            items.append((rel_posix, full_p))
+    items.sort(key=lambda pair: pair[0])
+    return items
+
+
+def build_project_export_zip(paths_obj, project, tmp_zip_path, full_export=False):
+    normalize_project_data(project)
+    used_ids = collect_used_source_ids(project)
+    all_sources = project.get('sources') if isinstance(project.get('sources'), list) else []
+    target_sources = all_sources if full_export else [
+        s for s in all_sources if isinstance(s, dict) and s.get('id') in used_ids
+    ]
+    excluded_unused_count = 0 if full_export else max(0, len(all_sources) - len(target_sources))
+
+    export_project = copy.deepcopy(project)
+    export_sources = []
+    used_arc_names = set()
+    added_cache_files = set()
+    exported_source_files_count = 0
+    exported_cache_files_count = 0
+
+    with zipfile.ZipFile(tmp_zip_path, 'w', allowZip64=True) as zf:
+        if full_export:
+            disk_source_rel_by_real = {}
+            for rel_posix, full_p in _iter_regular_rel_files(paths_obj.get('sourcesDir')):
+                _, fext = os.path.splitext(rel_posix)
+                comp = zipfile.ZIP_STORED if fext.lower() in ZIP_STORED_EXTENSIONS else zipfile.ZIP_DEFLATED
+                zf.write(full_p, arcname='sources/' + rel_posix, compress_type=comp)
+                used_arc_names.add(rel_posix.lower())
+                disk_source_rel_by_real[os.path.realpath(full_p)] = rel_posix
+                exported_source_files_count += 1
+
+            for src in target_sources:
+                if not isinstance(src, dict):
+                    continue
+                src_copy = copy.deepcopy(src)
+                src_path = src_copy.get('path')
+                if src_path and os.path.isfile(str(src_path)):
+                    real_p = os.path.realpath(str(src_path))
+                    if real_p in disk_source_rel_by_real:
+                        rel_posix = disk_source_rel_by_real[real_p]
+                    else:
+                        raw_leaf = os.path.basename(
+                            src_copy.get('name') or str(src_path) or (str(src_copy.get('id') or 'media') + '.bin')
+                        )
+                        stem, ext = os.path.splitext(raw_leaf)
+                        clean_stem = sanitize_filename_component(stem).strip() or 'media'
+                        clean_ext = sanitize_filename_component(ext)
+                        candidate = clean_stem + clean_ext
+                        counter = 1
+                        while candidate.lower() in used_arc_names:
+                            candidate = '{}_{}{}'.format(clean_stem, counter, clean_ext)
+                            counter += 1
+                        used_arc_names.add(candidate.lower())
+                        comp = zipfile.ZIP_STORED if clean_ext.lower() in ZIP_STORED_EXTENSIONS else zipfile.ZIP_DEFLATED
+                        zf.write(str(src_path), arcname='sources/' + candidate, compress_type=comp)
+                        exported_source_files_count += 1
+                        rel_posix = candidate
+                    src_copy['missing'] = False
+                    src_copy['storageType'] = 'copied'
+                    src_copy['bundlePath'] = 'sources/' + rel_posix
+                    src_copy['path'] = 'sources/' + rel_posix
+                else:
+                    src_copy['missing'] = True
+                    src_copy['storageType'] = 'copied'
+                export_sources.append(src_copy)
+
+            for rel_posix, full_p in _iter_regular_rel_files(paths_obj.get('cacheDir')):
+                _, fext = os.path.splitext(rel_posix)
+                comp = zipfile.ZIP_STORED if fext.lower() in ZIP_STORED_EXTENSIONS else zipfile.ZIP_DEFLATED
+                zf.write(full_p, arcname='cache/' + rel_posix, compress_type=comp)
+                exported_cache_files_count += 1
+        else:
+            for src in target_sources:
+                src_copy = copy.deepcopy(src)
+                raw_leaf = os.path.basename(
+                    src_copy.get('name') or src_copy.get('path') or (str(src_copy.get('id') or 'media') + '.bin')
+                )
+                stem, ext = os.path.splitext(raw_leaf)
+                clean_stem = sanitize_filename_component(stem).strip() or 'media'
+                clean_ext = sanitize_filename_component(ext)
+                candidate = clean_stem + clean_ext
+                counter = 1
+                while candidate.lower() in used_arc_names:
+                    candidate = '{}_{}{}'.format(clean_stem, counter, clean_ext)
+                    counter += 1
+                used_arc_names.add(candidate.lower())
+
+                src_path = src_copy.get('path')
+                if src_path and os.path.isfile(str(src_path)):
+                    comp = zipfile.ZIP_STORED if clean_ext.lower() in ZIP_STORED_EXTENSIONS else zipfile.ZIP_DEFLATED
+                    zf.write(str(src_path), arcname='sources/' + candidate, compress_type=comp)
+                    src_copy['missing'] = False
+                    exported_source_files_count += 1
+                else:
+                    src_copy['missing'] = True
+
+                src_copy['storageType'] = 'copied'
+                src_copy['bundlePath'] = 'sources/' + candidate
+                src_copy['path'] = 'sources/' + candidate
+                src_copy.pop('interpolated48', None)
+                src_copy.pop('interpolated48Engines', None)
+
+                cache_names = set()
+                for url_key in ('thumbnailUrl', 'peaksUrl'):
+                    u = src_copy.get(url_key)
+                    if u and isinstance(u, str):
+                        cf = os.path.basename(u.split('?', 1)[0].replace('\\', '/'))
+                        if cf:
+                            cache_names.add(cf)
+                src_id = src_copy.get('id')
+                if src_id and os.path.isdir(paths_obj['cacheDir']):
+                    try:
+                        for entry in os.listdir(paths_obj['cacheDir']):
+                            if '_48fps_' in entry:
+                                continue
+                            if entry.startswith(src_id + '.') or entry.startswith(src_id + '_'):
+                                cache_names.add(entry)
+                    except Exception:
+                        pass
+
+                for cf_name in sorted(cache_names):
+                    if cf_name in added_cache_files:
+                        continue
+                    cf_path = os.path.join(paths_obj['cacheDir'], cf_name)
+                    if os.path.isfile(cf_path):
+                        comp = zipfile.ZIP_STORED if cf_name.lower().endswith(('.jpg', '.jpeg', '.png')) else zipfile.ZIP_DEFLATED
+                        zf.write(cf_path, arcname='cache/' + cf_name, compress_type=comp)
+                        added_cache_files.add(cf_name)
+                        exported_cache_files_count += 1
+
+                export_sources.append(src_copy)
+
+        export_project['sources'] = export_sources
+        zf.writestr(
+            'project.json',
+            json.dumps(export_project, indent=2, ensure_ascii=False).encode('utf-8'),
+            compress_type=zipfile.ZIP_DEFLATED,
+        )
+        manifest = {
+            'format': 'gcut-project-bundle',
+            'version': 1,
+            'exportedAt': iso_now(),
+            'fullExport': bool(full_export),
+            'inUseOnly': not bool(full_export),
+            'exportedSourcesCount': len(export_sources),
+            'excludedUnusedSourcesCount': excluded_unused_count,
+            'exportedSourceFilesCount': exported_source_files_count,
+            'exportedCacheFilesCount': exported_cache_files_count,
+            'excludesRenderedExports': True,
+        }
+        zf.writestr(
+            'gcut_bundle.json',
+            json.dumps(manifest, indent=2, ensure_ascii=False).encode('utf-8'),
+            compress_type=zipfile.ZIP_DEFLATED,
+        )
+    return manifest
 
 
 def get_extracted_m4a_name(video_name):
@@ -6476,7 +6651,9 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         m = RE_PROJECT_EXPORT_ZIP.match(req_path)
         if m:
             proj_id = urllib.parse.unquote(m.group(1))
-            return self._handle_export_project_zip(proj_id, head_only=head_only)
+            raw_full = str((query.get('full') or [''])[0] or '').strip().lower()
+            full_export = raw_full in ('1', 'true', 'yes')
+            return self._handle_export_project_zip(proj_id, head_only=head_only, full_export=full_export)
 
         m = RE_PROJECT_EXTRACT_AUDIO_JOB.match(req_path)
         if m:
@@ -8512,7 +8689,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
 
-    def _handle_export_project_zip(self, proj_id, head_only=False):
+    def _handle_export_project_zip(self, proj_id, head_only=False, full_export=False):
         paths_obj = get_project_paths(proj_id)
         if not paths_obj:
             return self.send_json(400, {'error': 'Invalid project id'}, head_only=head_only)
@@ -8523,103 +8700,14 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             if not project:
                 return self.send_json(404, {'error': 'Project not found'}, head_only=head_only)
 
-            normalize_project_data(project)
-            used_ids = collect_used_source_ids(project)
-            all_sources = project.get('sources') if isinstance(project.get('sources'), list) else []
-            used_sources = [s for s in all_sources if isinstance(s, dict) and s.get('id') in used_ids]
-            excluded_unused_count = max(0, len(all_sources) - len(used_sources))
-
-            export_project = copy.deepcopy(project)
-            export_sources = []
-            used_arc_names = set()
-            added_cache_files = set()
-
             tmp_zip_path = os.path.join(
                 tempfile.gettempdir(),
                 'gcut_export_{}_{}.zip'.format(paths_obj['id'], secrets.token_hex(4)),
             )
-
-            with zipfile.ZipFile(tmp_zip_path, 'w', allowZip64=True) as zf:
-                for src in used_sources:
-                    src_copy = copy.deepcopy(src)
-                    raw_leaf = os.path.basename(
-                        src_copy.get('name') or src_copy.get('path') or (str(src_copy.get('id') or 'media') + '.bin')
-                    )
-                    stem, ext = os.path.splitext(raw_leaf)
-                    clean_stem = sanitize_filename_component(stem).strip() or 'media'
-                    clean_ext = sanitize_filename_component(ext)
-                    candidate = clean_stem + clean_ext
-                    counter = 1
-                    while candidate.lower() in used_arc_names:
-                        candidate = '{}_{}{}'.format(clean_stem, counter, clean_ext)
-                        counter += 1
-                    used_arc_names.add(candidate.lower())
-
-                    src_path = src_copy.get('path')
-                    if src_path and os.path.isfile(str(src_path)):
-                        comp = zipfile.ZIP_STORED if clean_ext.lower() in ZIP_STORED_EXTENSIONS else zipfile.ZIP_DEFLATED
-                        zf.write(str(src_path), arcname='sources/' + candidate, compress_type=comp)
-                        src_copy['missing'] = False
-                    else:
-                        src_copy['missing'] = True
-
-                    src_copy['storageType'] = 'copied'
-                    src_copy['bundlePath'] = 'sources/' + candidate
-                    src_copy['path'] = 'sources/' + candidate
-                    src_copy.pop('interpolated48', None)
-
-                    cache_names = set()
-                    for url_key in ('thumbnailUrl', 'peaksUrl'):
-                        u = src_copy.get(url_key)
-                        if u and isinstance(u, str):
-                            cf = os.path.basename(u.split('?', 1)[0].replace('\\', '/'))
-                            if cf:
-                                cache_names.add(cf)
-                    src_id = src_copy.get('id')
-                    if src_id and os.path.isdir(paths_obj['cacheDir']):
-                        try:
-                            for entry in os.listdir(paths_obj['cacheDir']):
-                                if '_48fps_' in entry:
-                                    continue
-                                if entry.startswith(src_id + '.') or entry.startswith(src_id + '_'):
-                                    cache_names.add(entry)
-                        except Exception:
-                            pass
-
-                    for cf_name in sorted(cache_names):
-                        if cf_name in added_cache_files:
-                            continue
-                        cf_path = os.path.join(paths_obj['cacheDir'], cf_name)
-                        if os.path.isfile(cf_path):
-                            comp = zipfile.ZIP_STORED if cf_name.lower().endswith(('.jpg', '.jpeg', '.png')) else zipfile.ZIP_DEFLATED
-                            zf.write(cf_path, arcname='cache/' + cf_name, compress_type=comp)
-                            added_cache_files.add(cf_name)
-
-                    export_sources.append(src_copy)
-
-                export_project['sources'] = export_sources
-                zf.writestr(
-                    'project.json',
-                    json.dumps(export_project, indent=2, ensure_ascii=False).encode('utf-8'),
-                    compress_type=zipfile.ZIP_DEFLATED,
-                )
-                manifest = {
-                    'format': 'gcut-project-bundle',
-                    'version': 1,
-                    'exportedAt': iso_now(),
-                    'inUseOnly': True,
-                    'exportedSourcesCount': len(export_sources),
-                    'excludedUnusedSourcesCount': excluded_unused_count,
-                    'excludesRenderedExports': True,
-                }
-                zf.writestr(
-                    'gcut_bundle.json',
-                    json.dumps(manifest, indent=2, ensure_ascii=False).encode('utf-8'),
-                    compress_type=zipfile.ZIP_DEFLATED,
-                )
+            build_project_export_zip(paths_obj, project, tmp_zip_path, full_export=full_export)
 
             proj_slug = sanitize_filename_component(project.get('name') or 'gcut_project').strip() or 'gcut_project'
-            dl_name = proj_slug + '_gcut_project.zip'
+            dl_name = proj_slug + ('_gcut_project_full.zip' if full_export else '_gcut_project.zip')
             return self.send_file_response(
                 tmp_zip_path,
                 content_type='application/zip',

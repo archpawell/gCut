@@ -1985,6 +1985,172 @@ function collectUsedSourceIds(project) {
   return usedIds;
 }
 
+function copyFileFast(srcPath, dstPath) {
+  fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+  try {
+    fs.copyFileSync(srcPath, dstPath, fs.constants.COPYFILE_FICLONE);
+  } catch {
+    fs.copyFileSync(srcPath, dstPath);
+  }
+}
+
+function listRegularRelFiles(rootDir) {
+  const out = [];
+  if (!rootDir || !fs.existsSync(rootDir)) return out;
+  const walk = (curDir) => {
+    const entries = fs.readdirSync(curDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.name === '.DS_Store' || entry.name === '__MACOSX' || entry.name.startsWith('._') || entry.name.startsWith('.tmp_')) {
+        continue;
+      }
+      const fullPath = path.join(curDir, entry.name);
+      const lst = fs.lstatSync(fullPath);
+      if (lst.isSymbolicLink()) continue;
+      if (lst.isDirectory()) {
+        walk(fullPath);
+      } else if (lst.isFile()) {
+        const relPosix = path.relative(rootDir, fullPath).replace(/\\/g, '/');
+        out.push({ relPosix, fullPath });
+      }
+    }
+  };
+  walk(rootDir);
+  out.sort((a, b) => a.relPosix.localeCompare(b.relPosix));
+  return out;
+}
+
+function buildProjectExportStaging(pathsObj, project, stagingDir, fullExport = false) {
+  normalizeProjectData(project);
+  const usedIds = collectUsedSourceIds(project);
+  const allSources = Array.isArray(project.sources) ? project.sources : [];
+  const targetSources = fullExport ? allSources : allSources.filter((s) => s && usedIds.has(s.id));
+
+  const stageSources = path.join(stagingDir, 'sources');
+  const stageCache = path.join(stagingDir, 'cache');
+  fs.mkdirSync(stageSources, { recursive: true });
+  fs.mkdirSync(stageCache, { recursive: true });
+
+  const exportProject = JSON.parse(JSON.stringify(project));
+  const usedArcNames = new Set();
+  const addedCache = new Set();
+  let exportedSourceFilesCount = 0;
+  let exportedCacheFilesCount = 0;
+
+  if (fullExport) {
+    const diskSourceRelByReal = new Map();
+    for (const { relPosix, fullPath } of listRegularRelFiles(pathsObj.sourcesDir)) {
+      copyFileFast(fullPath, path.join(stageSources, ...relPosix.split('/')));
+      usedArcNames.add(relPosix.toLowerCase());
+      diskSourceRelByReal.set(fs.realpathSync(fullPath), relPosix);
+      exportedSourceFilesCount += 1;
+    }
+
+    exportProject.sources = targetSources
+      .filter((s) => s && typeof s === 'object')
+      .map((src) => {
+        const sCopy = JSON.parse(JSON.stringify(src));
+        if (sCopy.path && fs.existsSync(sCopy.path) && fs.statSync(sCopy.path).isFile()) {
+          const realP = fs.realpathSync(sCopy.path);
+          let relPosix = diskSourceRelByReal.get(realP);
+          if (!relPosix) {
+            const rawLeaf = path.basename(sCopy.name || sCopy.path || `${sCopy.id || 'media'}.bin`);
+            const ext = path.extname(rawLeaf);
+            const stem = path.basename(rawLeaf, ext).replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim() || 'media';
+            let cand = `${stem}${ext}`;
+            let counter = 1;
+            while (usedArcNames.has(cand.toLowerCase())) {
+              cand = `${stem}_${counter}${ext}`;
+              counter += 1;
+            }
+            usedArcNames.add(cand.toLowerCase());
+            copyFileFast(sCopy.path, path.join(stageSources, cand));
+            exportedSourceFilesCount += 1;
+            relPosix = cand;
+          }
+          sCopy.missing = false;
+          sCopy.storageType = 'copied';
+          sCopy.bundlePath = `sources/${relPosix}`;
+          sCopy.path = `sources/${relPosix}`;
+        } else {
+          sCopy.missing = true;
+          sCopy.storageType = 'copied';
+        }
+        return sCopy;
+      });
+
+    for (const { relPosix, fullPath } of listRegularRelFiles(pathsObj.cacheDir)) {
+      copyFileFast(fullPath, path.join(stageCache, ...relPosix.split('/')));
+      exportedCacheFilesCount += 1;
+    }
+  } else {
+    exportProject.sources = targetSources.map((src) => {
+      const sCopy = JSON.parse(JSON.stringify(src));
+      const rawLeaf = path.basename(sCopy.name || sCopy.path || `${sCopy.id || 'media'}.bin`);
+      const ext = path.extname(rawLeaf);
+      const stem = path.basename(rawLeaf, ext).replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim() || 'media';
+      let cand = `${stem}${ext}`;
+      let counter = 1;
+      while (usedArcNames.has(cand.toLowerCase())) {
+        cand = `${stem}_${counter}${ext}`;
+        counter += 1;
+      }
+      usedArcNames.add(cand.toLowerCase());
+
+      if (sCopy.path && fs.existsSync(sCopy.path) && fs.statSync(sCopy.path).isFile()) {
+        copyFileFast(sCopy.path, path.join(stageSources, cand));
+        sCopy.missing = false;
+        exportedSourceFilesCount += 1;
+      } else {
+        sCopy.missing = true;
+      }
+      sCopy.storageType = 'copied';
+      sCopy.bundlePath = `sources/${cand}`;
+      sCopy.path = `sources/${cand}`;
+      delete sCopy.interpolated48;
+      delete sCopy.interpolated48Engines;
+
+      const cacheNames = new Set();
+      for (const uk of ['thumbnailUrl', 'peaksUrl']) {
+        if (sCopy[uk]) cacheNames.add(path.basename(String(sCopy[uk]).split('?')[0]));
+      }
+      if (sCopy.id && fs.existsSync(pathsObj.cacheDir)) {
+        for (const entry of fs.readdirSync(pathsObj.cacheDir)) {
+          if (entry.includes('_48fps_')) continue;
+          if (entry.startsWith(`${sCopy.id}.`) || entry.startsWith(`${sCopy.id}_`)) {
+            cacheNames.add(entry);
+          }
+        }
+      }
+      for (const cf of cacheNames) {
+        if (!cf || addedCache.has(cf)) continue;
+        const cfSrc = path.join(pathsObj.cacheDir, cf);
+        if (fs.existsSync(cfSrc) && fs.statSync(cfSrc).isFile()) {
+          copyFileFast(cfSrc, path.join(stageCache, cf));
+          addedCache.add(cf);
+          exportedCacheFilesCount += 1;
+        }
+      }
+      return sCopy;
+    });
+  }
+
+  fs.writeFileSync(path.join(stagingDir, 'project.json'), JSON.stringify(exportProject, null, 2), 'utf8');
+  const manifest = {
+    format: 'gcut-project-bundle',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    fullExport: Boolean(fullExport),
+    inUseOnly: !fullExport,
+    exportedSourcesCount: exportProject.sources.length,
+    excludedUnusedSourcesCount: fullExport ? 0 : Math.max(0, allSources.length - targetSources.length),
+    exportedSourceFilesCount,
+    exportedCacheFilesCount,
+    excludesRenderedExports: true,
+  };
+  fs.writeFileSync(path.join(stagingDir, 'gcut_bundle.json'), JSON.stringify(manifest, null, 2), 'utf8');
+  return manifest;
+}
+
 function getExtractedM4aName(videoName) {
   const leaf = path.basename(videoName || 'audio');
   const ext = path.extname(leaf);
@@ -2583,7 +2749,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.5.19',
+    version: '1.5.20',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -2591,7 +2757,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.5.19').replace(/^v/i, '').trim() || '1.5.19';
+        const version = String(data.version || '1.5.20').replace(/^v/i, '').trim() || '1.5.20';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -3564,85 +3730,19 @@ app.get('/api/projects/:id/export-zip', async (req, res) => {
       cleanup();
       return res.status(404).json({ error: 'Project not found' });
     }
-    normalizeProjectData(project);
-    const usedIds = collectUsedSourceIds(project);
-    const allSources = Array.isArray(project.sources) ? project.sources : [];
-    const usedSources = allSources.filter((s) => s && usedIds.has(s.id));
+    const rawFull = String(req.query?.full || '').trim().toLowerCase();
+    const fullExport = rawFull === '1' || rawFull === 'true' || rawFull === 'yes';
 
-    const stageSources = path.join(stagingDir, 'sources');
-    const stageCache = path.join(stagingDir, 'cache');
-    fs.mkdirSync(stageSources, { recursive: true });
-    fs.mkdirSync(stageCache, { recursive: true });
+    buildProjectExportStaging(pathsObj, project, stagingDir, fullExport);
 
-    const exportProject = JSON.parse(JSON.stringify(project));
-    const usedArcNames = new Set();
-    const addedCache = new Set();
-
-    exportProject.sources = usedSources.map((src) => {
-      const sCopy = JSON.parse(JSON.stringify(src));
-      const rawLeaf = path.basename(sCopy.name || sCopy.path || `${sCopy.id || 'media'}.bin`);
-      const ext = path.extname(rawLeaf);
-      const stem = path.basename(rawLeaf, ext).replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim() || 'media';
-      let cand = `${stem}${ext}`;
-      let counter = 1;
-      while (usedArcNames.has(cand.toLowerCase())) {
-        cand = `${stem}_${counter}${ext}`;
-        counter += 1;
-      }
-      usedArcNames.add(cand.toLowerCase());
-
-      if (sCopy.path && fs.existsSync(sCopy.path) && fs.statSync(sCopy.path).isFile()) {
-        fs.copyFileSync(sCopy.path, path.join(stageSources, cand));
-        sCopy.missing = false;
-      } else {
-        sCopy.missing = true;
-      }
-      sCopy.storageType = 'copied';
-      sCopy.bundlePath = `sources/${cand}`;
-      sCopy.path = `sources/${cand}`;
-      delete sCopy.interpolated48;
-
-      const cacheNames = new Set();
-      for (const uk of ['thumbnailUrl', 'peaksUrl']) {
-        if (sCopy[uk]) cacheNames.add(path.basename(String(sCopy[uk]).split('?')[0]));
-      }
-      if (sCopy.id && fs.existsSync(pathsObj.cacheDir)) {
-        for (const entry of fs.readdirSync(pathsObj.cacheDir)) {
-          if (entry.includes('_48fps_')) continue;
-          if (entry.startsWith(`${sCopy.id}.`) || entry.startsWith(`${sCopy.id}_`)) {
-            cacheNames.add(entry);
-          }
-        }
-      }
-      for (const cf of cacheNames) {
-        if (!cf || addedCache.has(cf)) continue;
-        const cfSrc = path.join(pathsObj.cacheDir, cf);
-        if (fs.existsSync(cfSrc) && fs.statSync(cfSrc).isFile()) {
-          fs.copyFileSync(cfSrc, path.join(stageCache, cf));
-          addedCache.add(cf);
-        }
-      }
-      return sCopy;
-    });
-
-    fs.writeFileSync(path.join(stagingDir, 'project.json'), JSON.stringify(exportProject, null, 2), 'utf8');
-    fs.writeFileSync(
-      path.join(stagingDir, 'gcut_bundle.json'),
-      JSON.stringify({
-        format: 'gcut-project-bundle',
-        version: 1,
-        exportedAt: new Date().toISOString(),
-        inUseOnly: true,
-        exportedSourcesCount: exportProject.sources.length,
-        excludedUnusedSourcesCount: Math.max(0, allSources.length - usedSources.length),
-        excludesRenderedExports: true,
-      }, null, 2),
-      'utf8'
+    await runExecFile(
+      '/usr/bin/zip',
+      ['-q', '-r', '-n', '.mp4:.mov:.mkv:.m4a:.mp3:.jpg:.jpeg:.png:.webp', tmpZipPath, 'sources', 'cache', 'project.json', 'gcut_bundle.json'],
+      { cwd: stagingDir, timeout: fullExport ? 600000 : 180000 }
     );
-
-    await runExecFile('/usr/bin/zip', ['-q', '-r', tmpZipPath, 'sources', 'cache', 'project.json', 'gcut_bundle.json'], { cwd: stagingDir, timeout: 180000 });
     const projSlug = String(project.name || 'gcut_project').replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim() || 'gcut_project';
-    res.download(tmpZipPath, `${projSlug}_gcut_project.zip`, () => cleanup());
+    const dlName = `${projSlug}${fullExport ? '_gcut_project_full.zip' : '_gcut_project.zip'}`;
+    res.download(tmpZipPath, dlName, () => cleanup());
   } catch (err) {
     cleanup();
     res.status(500).json({ error: err.message || 'Failed to export project ZIP' });

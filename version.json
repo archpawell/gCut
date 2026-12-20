@@ -1,11 +1,22 @@
 {
-  "version": "1.5.19",
+  "version": "1.5.20",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.5.20",
+      "type": "tiny",
+      "date": "2026-12-21",
+      "title": "Full Export Option for Project ZIP Archives",
+      "changes": [
+        "Added a \"Full Export\" checkbox (unchecked by default) in the Projects Hub ZIP bar",
+        "When enabled, Project ZIP export bundles every file in the project's sources/ and cache/ folders — including unused sources, extra on-disk files, thumbnails, peaks, beat caches, export chunk caches, and 48p FFmpeg & RIFE interpolated videos — while still excluding rendered files in exports/",
+        "Preserved interpolated48 / interpolated48Engines metadata on Full Export so re-importing a Full Export archive restores cached 48p FFmpeg and RIFE streams immediately without re-interpolating"
+      ]
+    },
     {
       "version": "1.5.19",
       "type": "tiny",

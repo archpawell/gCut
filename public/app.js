@@ -109,7 +109,7 @@
 
   const state = {
     systemStatus: {
-      version: '1.5.19',
+      version: '1.5.20',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -122,7 +122,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.5.19',
+    appVersion: '1.5.20',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -406,6 +406,9 @@
     newProjectRifeHint: document.getElementById('newProjectRifeHint'),
     importProjectZipBtn: document.getElementById('importProjectZipBtn'),
     importProjectZipInput: document.getElementById('importProjectZipInput'),
+    projectFullExportLabel: document.getElementById('projectFullExportLabel'),
+    projectFullExportCheckbox: document.getElementById('projectFullExportCheckbox'),
+    projectsZipHint: document.getElementById('projectsZipHint'),
     projectZipStatus: document.getElementById('projectZipStatus'),
     projectZipStatusText: document.getElementById('projectZipStatusText'),
     projectsList: document.getElementById('projectsList'),
@@ -3063,8 +3066,10 @@
 
       const zipBtn = document.createElement('button');
       zipBtn.type = 'button';
-      zipBtn.className = 'btn btn-outlined btn-sm';
-      zipBtn.title = 'Export Project ZIP (in-use assets only, excludes rendered MP4s)';
+      zipBtn.className = 'btn btn-outlined btn-sm project-zip-export-btn';
+      zipBtn.title = isFullProjectExportEnabled()
+        ? 'Full Export ZIP (all sources + cache incl. 48p FFmpeg & RIFE, excludes exports/)'
+        : 'Export Project ZIP (in-use assets only, excludes rendered MP4s)';
       zipBtn.innerHTML = '<span class="material-symbols-rounded">folder_zip</span><span>Export</span>';
       zipBtn.onclick = () => exportProjectZip(proj, zipBtn);
 
@@ -3228,6 +3233,30 @@
     }
   }
 
+  function isFullProjectExportEnabled() {
+    return Boolean(el.projectFullExportCheckbox && el.projectFullExportCheckbox.checked);
+  }
+
+  function syncProjectFullExportUI() {
+    const isFull = isFullProjectExportEnabled();
+    if (el.projectFullExportLabel) {
+      el.projectFullExportLabel.classList.toggle('is-active', isFull);
+    }
+    if (el.projectsZipHint) {
+      el.projectsZipHint.innerHTML = isFull
+        ? 'Full Export enabled — ZIP includes all files in <code>sources/</code> + <code>cache/</code> (unused sources, 48 fps FFmpeg &amp; RIFE caches), excluding <code>exports/</code>'
+        : 'Project ZIP bundles only in-use timeline assets &amp; edits (excludes rendered <code>exports/*.mp4</code>)';
+    }
+    if (el.projectsList) {
+      const btnTitle = isFull
+        ? 'Full Export ZIP (all sources + cache incl. 48p FFmpeg & RIFE, excludes exports/)'
+        : 'Export Project ZIP (in-use assets only, excludes rendered MP4s)';
+      for (const btn of el.projectsList.querySelectorAll('.project-zip-export-btn')) {
+        btn.title = btnTitle;
+      }
+    }
+  }
+
   async function exportProjectZip(proj, triggerBtn = null) {
     if (!proj || !proj.id) return;
     if (triggerBtn) triggerBtn.disabled = true;
@@ -3235,13 +3264,19 @@
       if (state.project?.id === proj.id && state.isDirty) {
         await flushProjectSaveNow();
       }
+      const isFull = isFullProjectExportEnabled();
       const link = document.createElement('a');
-      link.href = `/api/projects/${encodeURIComponent(proj.id)}/export-zip`;
-      link.download = `${(proj.name || 'gcut_project').replace(/[<>:"/\\|?*\x00-\x1F]+/g, '_')}_gcut_project.zip`;
+      link.href = `/api/projects/${encodeURIComponent(proj.id)}/export-zip${isFull ? '?full=1' : ''}`;
+      link.download = `${(proj.name || 'gcut_project').replace(/[<>:"/\\|?*\x00-\x1F]+/g, '_')}${isFull ? '_gcut_project_full.zip' : '_gcut_project.zip'}`;
       document.body.appendChild(link);
       link.click();
       link.remove();
-      showToast(`Exporting "${proj.name}" ZIP (in-use assets only, excluding MP4s)...`, 'info');
+      showToast(
+        isFull
+          ? `Full Exporting "${proj.name}" ZIP (all sources + cache incl. 48p FFmpeg & RIFE, excluding exports/)...`
+          : `Exporting "${proj.name}" ZIP (in-use assets only, excluding MP4s)...`,
+        'info'
+      );
     } catch (err) {
       showToast(`Export ZIP failed: ${err.message}`, 'error');
     } finally {
@@ -11852,7 +11887,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.5.19').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.5.20').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -14379,6 +14414,10 @@
         el.importProjectZipInput.value = '';
         if (file) await importProjectZipFile(file);
       };
+    }
+    if (el.projectFullExportCheckbox) {
+      el.projectFullExportCheckbox.onchange = syncProjectFullExportUI;
+      syncProjectFullExportUI();
     }
     if (el.newProjectFpsSelect) {
       el.newProjectFpsSelect.onchange = syncCreateProjectOptionsUI;
