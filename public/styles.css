@@ -3027,6 +3027,31 @@ code {
   font-size: 14px;
 }
 
+.ai-morph-enhance-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-morph-enhance-row select {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  font-size: 11px;
+}
+
+.ai-morph-enhance-row .btn {
+  flex-shrink: 0;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 11px;
+  gap: 4px;
+}
+
+.ai-morph-enhance-row .btn .material-symbols-rounded {
+  font-size: 14px;
+}
+
 .ai-morph-status {
   font-size: 10.5px;
   line-height: 1.3;

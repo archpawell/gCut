@@ -68,7 +68,8 @@ ALLOWED_TRACK_TRANSITIONS = (
     | OVERLAP_TRANSITIONS
 )
 ALLOWED_MORPH_ENGINES = {'auto', 'rife', 'ffmpeg'}
-AI_MORPH_CACHE_SCHEMA = 'ai_morph_v1'
+ALLOWED_MORPH_UPSCALE_MODES = {'none', 'restore_1x', 'upscale_2x'}
+AI_MORPH_CACHE_SCHEMA = 'ai_morph_v2'
 ALLOWED_VIDEO_FILTERS = {
     'fog', 'sepia', 'bw',
     'shake', 'halo', 'chromatic', 'vhs', 'retro_dv', 'film_grain',
@@ -113,7 +114,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.7.0',
+        'version': '1.7.1',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -122,7 +123,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.7.0').lstrip('vV').strip() or '1.7.0'
+                ver = str(data.get('version') or '1.7.1').lstrip('vV').strip() or '1.7.1'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -830,15 +831,22 @@ ffmpeg_path = None
 ffprobe_path = None
 rife_path = None
 rife_model_dir = None
+realesrgan_path = None
+realesrgan_model_dir = None
+realesrgan_model_name = None
+realesrgan_model_scale = 2
 
 
 def refresh_tool_binaries(reprobe_hw=False):
     global ffmpeg_path, ffprobe_path, rife_path, rife_model_dir
+    global realesrgan_path, realesrgan_model_dir, realesrgan_model_name, realesrgan_model_scale
     prev_ffmpeg = ffmpeg_path
     ffmpeg_path = find_binary('ffmpeg')
     ffprobe_path = find_binary('ffprobe')
     rife_path = find_rife_binary()
     rife_model_dir = find_rife_model_dir(rife_path)
+    realesrgan_path = find_realesrgan_binary()
+    realesrgan_model_dir, realesrgan_model_name, realesrgan_model_scale = find_realesrgan_model(realesrgan_path)
     if reprobe_hw and ffmpeg_path and ffmpeg_path != prev_ffmpeg:
         probe_hardware_encoders()
 
@@ -1389,6 +1397,47 @@ def find_rife_model_dir(rife_bin=None):
     return None
 
 
+def find_realesrgan_binary():
+    env_path = str(os.environ.get('GCUT_REALESRGAN_PATH') or '').strip()
+    if env_path and os.path.isfile(env_path):
+        return env_path
+    app_candidates = [
+        os.path.join(APP_DIR, 'bin', 'realesrgan-ncnn-vulkan'),
+        os.path.join(APP_DIR, 'realesrgan-ncnn-vulkan'),
+    ]
+    for candidate in app_candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return find_binary('realesrgan-ncnn-vulkan')
+
+
+def find_realesrgan_model(bin_path=None):
+    preferred = (
+        ('realesr-animevideov3-x2.param', 'realesr-animevideov3', 2),
+        ('realesrgan-x4plus-anime.param', 'realesrgan-x4plus-anime', 4),
+        ('realesrgan-x4plus.param', 'realesrgan-x4plus', 4),
+    )
+    search_dirs = []
+    env_dir = str(os.environ.get('GCUT_REALESRGAN_MODEL_DIR') or '').strip()
+    if env_dir:
+        search_dirs.append(env_dir)
+    if bin_path:
+        bdir = os.path.dirname(os.path.abspath(bin_path))
+        search_dirs.extend([os.path.join(bdir, 'models'), bdir])
+    search_dirs.extend([
+        '/opt/homebrew/share/realesrgan-ncnn-vulkan/models',
+        '/usr/local/share/realesrgan-ncnn-vulkan/models',
+        os.path.join(get_home_dir(), 'Applications', 'realesrgan-ncnn-vulkan', 'models'),
+    ])
+    for d in search_dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        for param_name, model_name, scale in preferred:
+            if os.path.isfile(os.path.join(d, param_name)):
+                return d, model_name, scale
+    return None, None, 2
+
+
 refresh_tool_binaries(reprobe_hw=False)
 
 hw_lock = threading.Lock()
@@ -1645,9 +1694,15 @@ def normalize_morph_engine(val):
     return clean if clean in ALLOWED_MORPH_ENGINES else 'auto'
 
 
+def normalize_morph_upscale_mode(val):
+    clean = str(val or 'none').strip().lower()
+    return clean if clean in ALLOWED_MORPH_UPSCALE_MODES else 'none'
+
+
 def _copy_ai_morph_meta_fields(src_dict, dst_dict):
     dst_dict['morphEngine'] = normalize_morph_engine(src_dict.get('morphEngine'))
-    for key in ('bridgeHash', 'bridgeEngineUsed', 'bridgeClientKey'):
+    dst_dict['upscaleMode'] = normalize_morph_upscale_mode(src_dict.get('upscaleMode'))
+    for key in ('bridgeHash', 'bridgeEngineUsed', 'bridgeUpscalerUsed', 'bridgeClientKey'):
         val = src_dict.get(key)
         if isinstance(val, str) and val.strip():
             dst_dict[key] = val.strip()
@@ -3942,6 +3997,7 @@ def _compute_export_chunk_hash(encoding_sig, chunk_duration_frames, chunk_clips,
                 'type': t['type'],
                 'rampFrames': t['rampFrames'],
                 'morphEngine': normalize_morph_engine(t.get('morphEngine')),
+                'upscaleMode': normalize_morph_upscale_mode(t.get('upscaleMode')),
                 'bridgeHash': t.get('bridgeHash') or '',
             }
             if t and t.get('type') == 'ai_morph'
@@ -5109,16 +5165,19 @@ def build_export_pipeline(project, paths_obj, options):
         ca = t1_resolved[bt_i]
         cb = t1_resolved[bt_i + 1]
         eff_morph_eng = _resolve_effective_morph_engine(bt.get('morphEngine'))
+        up_mode = normalize_morph_upscale_mode(bt.get('upscaleMode'))
         bh = _compute_ai_morph_hash(
             ca, ca['source'], cb, cb['source'],
             bt['rampFrames'], out_fps, eff_morph_eng,
             bool(ca.get('videoInputIs48')), ca.get('effectiveInterpEngine'),
             bool(cb.get('videoInputIs48')), cb.get('effectiveInterpEngine'),
+            upscale_mode=up_mode,
         )
         bp = os.path.join(paths_obj['cacheDir'], 'bridge_{}.mp4'.format(bh))
         bt['bridgeHash'] = bh
         bt['bridgeVideoPath'] = bp
         bt['effectiveMorphEngine'] = eff_morph_eng
+        bt['upscaleMode'] = up_mode
         bt['_morphPairIdx'] = bt_i
 
     target_chunk_sec = get_export_chunk_target_seconds()
@@ -5200,6 +5259,7 @@ def build_export_pipeline(project, paths_obj, options):
                                     'rampFrames': bt['rampFrames'],
                                     'outFps': out_fps,
                                     'morphEngine': bt.get('morphEngine') or 'auto',
+                                    'upscaleMode': normalize_morph_upscale_mode(bt.get('upscaleMode')),
                                     'interpEngine': interp_engine,
                                 })
 
@@ -5287,6 +5347,7 @@ def build_export_pipeline(project, paths_obj, options):
                     'rampFrames': bt['rampFrames'],
                     'outFps': out_fps,
                     'morphEngine': bt.get('morphEngine') or 'auto',
+                    'upscaleMode': normalize_morph_upscale_mode(bt.get('upscaleMode')),
                     'interpEngine': interp_engine,
                 })
 
@@ -5476,8 +5537,11 @@ def _compute_ai_morph_hash(
     video_eng_a=None,
     video_is_48_b=False,
     video_eng_b=None,
+    upscale_mode='none',
 ):
     bw, bh = _compute_ai_morph_canvas_size(src_a, src_b)
+    safe_upscale = normalize_morph_upscale_mode(upscale_mode)
+    use_esrgan = bool(safe_upscale != 'none' and realesrgan_path and realesrgan_model_dir and realesrgan_model_name)
 
     def _clip_sig(clip, src, is_48, v_eng):
         src_path = (src or {}).get('path') or ''
@@ -5513,6 +5577,8 @@ def _compute_ai_morph_hash(
         'outFps': 48 if out_fps == 48 else 24,
         'effectiveEngine': effective_engine,
         'rifeModelName': os.path.basename(rife_model_dir) if (effective_engine == 'rife' and rife_model_dir) else None,
+        'upscaleMode': safe_upscale,
+        'upscalerHint': realesrgan_model_name if use_esrgan else ('ffmpeg_cas' if safe_upscale != 'none' else None),
         'bw': bw,
         'bh': bh,
     }
@@ -5727,6 +5793,97 @@ def _generate_ai_morph_frames_ffmpeg(frame_a, frame_b, out_frames_dir, total_fra
         produced.append(dst_name)
 
 
+def _compute_ai_morph_output_size(bw, bh, upscale_mode):
+    safe_up = normalize_morph_upscale_mode(upscale_mode)
+    if safe_up != 'upscale_2x':
+        return bw, bh
+    up_w = max(2, (min(3840, bw * 2) // 2) * 2)
+    up_h = max(2, (js_round(up_w * (float(bh) / float(bw))) // 2) * 2)
+    if up_h > 2160:
+        up_h = 2160
+        up_w = max(2, min(3840, (js_round(up_h * (float(bw) / float(bh))) // 2) * 2))
+    return up_w, up_h
+
+
+def _apply_ai_morph_upscale(frames_dir, total_frames, bw, bh, upscale_mode, cancel_event=None, job_id=None):
+    safe_up = normalize_morph_upscale_mode(upscale_mode)
+    if safe_up == 'none':
+        return frames_dir, bw, bh, None
+
+    out_w, out_h = _compute_ai_morph_output_size(bw, bh, safe_up)
+    work_parent = os.path.dirname(frames_dir)
+    enhanced_dir = os.path.join(work_parent, 'frames_enhanced')
+    shutil.rmtree(enhanced_dir, ignore_errors=True)
+    os.makedirs(enhanced_dir, exist_ok=True)
+
+    if realesrgan_path and realesrgan_model_dir and realesrgan_model_name:
+        esr_dir = os.path.join(work_parent, 'frames_esr')
+        shutil.rmtree(esr_dir, ignore_errors=True)
+        os.makedirs(esr_dir, exist_ok=True)
+        esr_args = [
+            realesrgan_path,
+            '-i', frames_dir,
+            '-o', esr_dir,
+            '-m', realesrgan_model_dir,
+            '-n', realesrgan_model_name,
+            '-s', str(realesrgan_model_scale),
+            '-f', 'png',
+        ]
+        try:
+            esr_res = _run_cancellable_capture(esr_args, timeout_sec=900, cancel_event=cancel_event, job_id=job_id)
+            esr_pngs = sorted(f for f in os.listdir(esr_dir) if f.lower().endswith('.png'))
+            if esr_res.returncode == 0 and len(esr_pngs) >= total_frames:
+                scale_args = [
+                    ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+                    '-i', os.path.join(esr_dir, '%08d.png'),
+                    '-frames:v', str(total_frames),
+                    '-vf', 'scale={}:{}:flags=lanczos+accurate_rnd,format=rgb24'.format(out_w, out_h),
+                    os.path.join(enhanced_dir, '%08d.png'),
+                ]
+                sc_res = _run_cancellable_capture(scale_args, timeout_sec=300, cancel_event=cancel_event, job_id=job_id)
+                sc_pngs = sorted(f for f in os.listdir(enhanced_dir) if f.lower().endswith('.png'))
+                if sc_res.returncode == 0 and len(sc_pngs) >= total_frames:
+                    return enhanced_dir, out_w, out_h, 'realesrgan'
+        except _ExportCancelledError:
+            raise
+        except Exception:
+            pass
+        for fn in os.listdir(enhanced_dir):
+            if fn.lower().endswith('.png'):
+                os.unlink(os.path.join(enhanced_dir, fn))
+
+    if safe_up == 'restore_1x':
+        ss_w = max(2, (min(3840, bw * 2) // 2) * 2)
+        ss_h = max(2, (min(2160, bh * 2) // 2) * 2)
+        vf = (
+            'scale={ss_w}:{ss_h}:flags=lanczos+accurate_rnd,'
+            'cas=strength=0.65,unsharp=5:5:0.45:3:3:0.0,'
+            'scale={out_w}:{out_h}:flags=lanczos+accurate_rnd,'
+            'cas=strength=0.25,format=rgb24'
+        ).format(ss_w=ss_w, ss_h=ss_h, out_w=out_w, out_h=out_h)
+    else:
+        vf = (
+            'scale={out_w}:{out_h}:flags=lanczos+accurate_rnd,'
+            'cas=strength=0.72,unsharp=5:5:0.55:3:3:0.0,format=rgb24'
+        ).format(out_w=out_w, out_h=out_h)
+
+    args = [
+        ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+        '-i', os.path.join(frames_dir, '%08d.png'),
+        '-frames:v', str(total_frames),
+        '-vf', vf,
+        os.path.join(enhanced_dir, '%08d.png'),
+    ]
+    res = _run_cancellable_capture(args, timeout_sec=600, cancel_event=cancel_event, job_id=job_id)
+    if res.returncode != 0:
+        err_txt = res.stderr.decode('utf-8', errors='replace').strip()
+        raise RuntimeError(err_txt or 'FFmpeg upscale/sharpen failed with code {}'.format(res.returncode))
+    produced = sorted(f for f in os.listdir(enhanced_dir) if f.lower().endswith('.png'))
+    if not produced:
+        raise RuntimeError('FFmpeg upscale/sharpen yielded 0 frames')
+    return enhanced_dir, out_w, out_h, 'ffmpeg'
+
+
 def _ensure_ai_morph_bridge(
     paths_obj,
     clip_a,
@@ -5736,6 +5893,7 @@ def _ensure_ai_morph_bridge(
     ramp_frames,
     out_fps,
     morph_engine='auto',
+    upscale_mode='none',
     interp_engine='ffmpeg',
     force=False,
     cancel_event=None,
@@ -5746,6 +5904,7 @@ def _ensure_ai_morph_bridge(
     ensure_project_dirs(paths_obj)
     req_engine = normalize_morph_engine(morph_engine)
     eff_engine = _resolve_effective_morph_engine(req_engine)
+    safe_upscale = normalize_morph_upscale_mode(upscale_mode)
     safe_ramp = max(2, min(24, js_round(to_number(ramp_frames, 8))))
     safe_out_fps = 48 if out_fps == 48 else 24
     fps_mult = 2 if safe_out_fps == 48 else 1
@@ -5770,6 +5929,7 @@ def _ensure_ai_morph_bridge(
         clip_a, src_a, clip_b, src_b,
         safe_ramp, safe_out_fps, eff_engine,
         v_is_48_a, v_eng_a, v_is_48_b, v_eng_b,
+        upscale_mode=safe_upscale,
     )
     video_file = 'bridge_{}.mp4'.format(bridge_hash)
     preview_file = 'bridge_{}_preview.jpg'.format(bridge_hash)
@@ -5829,13 +5989,17 @@ def _ensure_ai_morph_bridge(
             else:
                 _generate_ai_morph_frames_ffmpeg(frame_a, frame_b, frames_dir, total_frames, cancel_event=cancel_event, job_id=job_id)
 
+            final_frames_dir, out_w, out_h, upscaler_used = _apply_ai_morph_upscale(
+                frames_dir, total_frames, bw, bh, safe_upscale, cancel_event=cancel_event, job_id=job_id
+            )
+
             if cancel_event is not None and cancel_event.is_set():
                 raise _ExportCancelledError('Export cancelled by user')
 
             enc_args = [
                 ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
                 '-framerate', str(safe_out_fps),
-                '-i', os.path.join(frames_dir, '%08d.png'),
+                '-i', os.path.join(final_frames_dir, '%08d.png'),
                 '-frames:v', str(total_frames),
                 '-c:v', 'libx264', '-preset', 'fast', '-crf', '12',
                 '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
@@ -5846,17 +6010,18 @@ def _ensure_ai_morph_bridge(
             if enc_res.returncode != 0 or not os.path.isfile(tmp_mp4) or os.path.getsize(tmp_mp4) == 0:
                 raise RuntimeError(enc_res.stderr.decode('utf-8', errors='replace').strip() or 'Failed encoding AI Morph bridge MP4')
 
-            cell_w = max(2, (min(640, bw) // 2) * 2)
-            cell_h = max(2, (js_round(cell_w * (float(bh) / float(bw))) // 2) * 2)
-            cols = min(8, total_frames)
+            max_cell_w = 1280 if total_frames <= 24 else 960
+            cell_w = max(2, (min(max_cell_w, out_w) // 2) * 2)
+            cell_h = max(2, (js_round(cell_w * (float(out_h) / float(out_w))) // 2) * 2)
+            cols = min(4 if total_frames <= 16 else 6, total_frames)
             rows = int(math.ceil(float(total_frames) / float(cols)))
             sprite_args = [
                 ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
                 '-framerate', str(safe_out_fps),
-                '-i', os.path.join(frames_dir, '%08d.png'),
+                '-i', os.path.join(final_frames_dir, '%08d.png'),
                 '-frames:v', str(total_frames),
-                '-vf', 'scale={}:{}:flags=bilinear,tile={}x{}'.format(cell_w, cell_h, cols, rows),
-                '-q:v', '4',
+                '-vf', 'scale={}:{}:flags=lanczos,tile={}x{}'.format(cell_w, cell_h, cols, rows),
+                '-q:v', '2',
                 tmp_jpg,
             ]
             spr_res = _run_cancellable_capture(sprite_args, timeout_sec=180, cancel_event=cancel_event, job_id=job_id)
@@ -5867,14 +6032,16 @@ def _ensure_ai_morph_bridge(
                 'cached': False,
                 'hash': bridge_hash,
                 'engineUsed': engine_used,
+                'upscaleMode': safe_upscale,
+                'upscalerUsed': upscaler_used,
                 'fps': safe_out_fps,
                 'frames': total_frames,
                 'cols': cols,
                 'rows': rows,
                 'cellW': cell_w,
                 'cellH': cell_h,
-                'width': bw,
-                'height': bh,
+                'width': out_w,
+                'height': out_h,
                 'videoFile': video_file,
                 'previewFile': preview_file,
                 'previewUrl': preview_url,
@@ -5976,6 +6143,7 @@ def _run_export_worker(job_id, plan):
                     task['rampFrames'],
                     task['outFps'],
                     morph_engine=task['morphEngine'],
+                    upscale_mode=task.get('upscaleMode', 'none'),
                     interp_engine=task['interpEngine'],
                     cancel_event=cancel_event,
                     job_id=job_id,
@@ -7406,6 +7574,7 @@ RE_PROJECT_INTERPOLATE = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/int
 RE_PROJECT_INTERPOLATE_IN_USE = re.compile(r'^/api/projects/([^/]+)/interpolate-in-use$')
 RE_PROJECT_INTERPOLATE_LIST = re.compile(r'^/api/projects/([^/]+)/interpolate$')
 RE_PROJECT_INTERPOLATE_JOB = re.compile(r'^/api/projects/([^/]+)/interpolate/([^/]+)$')
+RE_PROJECT_AI_MORPH_PROMOTE = re.compile(r'^/api/projects/([^/]+)/transitions/ai-morph/promote$')
 RE_PROJECT_AI_MORPH = re.compile(r'^/api/projects/([^/]+)/transitions/ai-morph$')
 RE_TOOL_REGISTRY_ITEM = re.compile(r'^/api/tools/registry/([^/]+)$')
 RE_PROJECT_MASTER_START = re.compile(r'^/api/projects/([^/]+)/master/start$')
@@ -7580,6 +7749,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 'rifePath': rife_path,
                 'rifeModelDir': rife_model_dir,
                 'rifeModelName': os.path.basename(rife_model_dir) if rife_model_dir else None,
+                'realesrganFound': bool(realesrgan_path and realesrgan_model_dir),
+                'realesrganModelName': realesrgan_model_name,
                 'hwSupport': get_hw_support_snapshot(),
                 'hostHardware': detect_host_hardware(),
                 'localToolsDir': get_local_tools_paths()['root'],
@@ -7820,6 +7991,10 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         m = RE_PROJECT_INTERPOLATE_IN_USE.match(req_path)
         if m:
             return self._handle_interpolate_in_use(urllib.parse.unquote(m.group(1)))
+
+        m = RE_PROJECT_AI_MORPH_PROMOTE.match(req_path)
+        if m:
+            return self._handle_promote_ai_morph(urllib.parse.unquote(m.group(1)))
 
         m = RE_PROJECT_AI_MORPH.match(req_path)
         if m:
@@ -10297,6 +10472,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
             ramp_frames = max(2, min(24, js_round(to_number(body.get('rampFrames'), 8))))
             morph_engine = normalize_morph_engine(body.get('morphEngine'))
+            upscale_mode = normalize_morph_upscale_mode(body.get('upscaleMode'))
             target_fps = normalize_target_fps(body.get('targetFps') if body.get('targetFps') is not None else project.get('targetFps'))
             interp_engine = normalize_interpolation_engine(
                 body.get('interpolationEngine') if body.get('interpolationEngine') is not None else project.get('interpolationEngine')
@@ -10312,6 +10488,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 ramp_frames,
                 target_fps,
                 morph_engine=morph_engine,
+                upscale_mode=upscale_mode,
                 interp_engine=interp_engine,
                 force=force,
             )
@@ -10320,6 +10497,112 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             return self.send_json(400, {'error': str(exc)})
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
+
+    def _handle_promote_ai_morph(self, proj_id):
+        if not ffmpeg_path:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'FFmpeg not found. Install via: brew install ffmpeg'})
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj or not os.path.isfile(paths_obj['jsonFile']):
+            self._drain_request_body()
+            return self.send_json(404 if paths_obj else 400, {'error': 'Project not found' if paths_obj else 'Invalid project id'})
+
+        tmp_dest = None
+        try:
+            body = self.read_json_body() or {}
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+            sources_list = project.get('sources') if isinstance(project.get('sources'), list) else []
+            source_map = {s.get('id'): s for s in sources_list if isinstance(s, dict) and s.get('id')}
+
+            clip_a = body.get('clipA') if isinstance(body.get('clipA'), dict) else None
+            clip_b = body.get('clipB') if isinstance(body.get('clipB'), dict) else None
+            if not clip_a or not clip_b:
+                t1 = (project.get('tracks') or {}).get('track1') or []
+                from_id = body.get('fromClipId')
+                to_id = body.get('toClipId')
+                if not clip_a and from_id:
+                    clip_a = next((c for c in t1 if c.get('id') == from_id), None)
+                if not clip_b and to_id:
+                    clip_b = next((c for c in t1 if c.get('id') == to_id), None)
+            if not clip_a or not clip_b:
+                return self.send_json(400, {'error': 'Adjacent clips clipA and clipB are required'})
+
+            src_a = source_map.get(clip_a.get('sourceId'))
+            src_b = source_map.get(clip_b.get('sourceId'))
+            if not src_a or not src_b:
+                return self.send_json(404, {'error': 'Source metadata not found for adjacent clip(s)'})
+
+            ramp_frames = max(2, min(24, js_round(to_number(body.get('rampFrames'), 8))))
+            morph_engine = normalize_morph_engine(body.get('morphEngine'))
+            upscale_mode = normalize_morph_upscale_mode(body.get('upscaleMode'))
+            target_fps = normalize_target_fps(body.get('targetFps') if body.get('targetFps') is not None else project.get('targetFps'))
+            interp_engine = normalize_interpolation_engine(
+                body.get('interpolationEngine') if body.get('interpolationEngine') is not None else project.get('interpolationEngine')
+            )
+
+            meta = _ensure_ai_morph_bridge(
+                paths_obj,
+                clip_a,
+                src_a,
+                clip_b,
+                src_b,
+                ramp_frames,
+                target_fps,
+                morph_engine=morph_engine,
+                upscale_mode=upscale_mode,
+                interp_engine=interp_engine,
+                force=False,
+            )
+            bridge_mp4 = os.path.join(paths_obj['cacheDir'], meta['videoFile'])
+            if not os.path.isfile(bridge_mp4) or os.path.getsize(bridge_mp4) == 0:
+                raise RuntimeError('Generated AI Morph MP4 is missing')
+
+            tag = '2x' if upscale_mode == 'upscale_2x' else ('sharp' if upscale_mode == 'restore_1x' else 'raw')
+            fps_tag = '_48p' if target_fps == 48 else ''
+            desired_name = 'ai_morph_{}f_{}{}.mp4'.format(ramp_frames, tag, fps_tag)
+            dest_path = get_unique_dest_path(paths_obj['sourcesDir'], desired_name)
+            tmp_dest = os.path.join(paths_obj['sourcesDir'], '.tmp_promote_{}_{}.mp4'.format(os.getpid(), secrets.token_hex(4)))
+
+            enc_args = [
+                ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+                '-i', bridge_mp4,
+                '-c:v', 'libx264', '-preset', 'fast', '-crf', '12', '-g', '1',
+                '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+                '-video_track_timescale', str(target_fps * 1000),
+                '-an', tmp_dest,
+            ]
+            enc_res = _run_cancellable_capture(enc_args, timeout_sec=300)
+            if enc_res.returncode != 0 or not os.path.isfile(tmp_dest) or os.path.getsize(tmp_dest) == 0:
+                raise RuntimeError(enc_res.stderr.decode('utf-8', errors='replace').strip() or 'Failed encoding promoted AI Morph clip')
+            os.replace(tmp_dest, dest_path)
+            tmp_dest = None
+
+            new_source = inspect_and_cache_source(paths_obj, proj_id, dest_path, os.path.basename(dest_path), 'copied')
+            with project_write_lock:
+                fresh = read_project_json(paths_obj) or project
+                if not isinstance(fresh.get('sources'), list):
+                    fresh['sources'] = []
+                fresh['sources'].insert(0, new_source)
+                fresh['updatedAt'] = iso_now()
+                write_project_json_atomic(paths_obj, fresh)
+
+            return self.send_json(201, {
+                'source': new_source,
+                'bridgeMeta': meta,
+                'rampFrames': ramp_frames,
+            })
+        except ValueError as exc:
+            return self.send_json(400, {'error': str(exc)})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+        finally:
+            if tmp_dest and os.path.exists(tmp_dest):
+                try:
+                    os.unlink(tmp_dest)
+                except Exception:
+                    pass
 
     def _handle_master_upload(self, proj_id):
         paths_obj = get_project_paths(proj_id)

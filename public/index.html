@@ -12,7 +12,7 @@
     rel="stylesheet"
   />
   <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261221c" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=20261222a" />
+  <link rel="stylesheet" href="/styles.css?v=20261222b" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -30,7 +30,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.7.0</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.7.1</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -1124,7 +1124,7 @@
           <small id="transOptAiMorphHint">Generates +8 smooth frames between clips</small>
         </span>
       </button>
-      <div class="transition-section-label">Zoom Cut (CapCut)</div>
+      <div class="transition-section-label">Zoom Cut (Popular Video Editors)</div>
       <div class="transition-grid-2">
         <button type="button" class="transition-opt-btn" data-transition-type="zoom_in">
           <span class="material-symbols-rounded">zoom_in</span>
@@ -1294,6 +1294,17 @@
         <button type="button" id="transitionAiMorphRegenBtn" class="btn btn-outlined btn-sm" title="Regenerate AI Morph frames">
           <span class="material-symbols-rounded">autorenew</span>
           <span>Regenerate</span>
+        </button>
+      </div>
+      <div class="ai-morph-enhance-row">
+        <select id="transitionAiMorphUpscaleSelect" class="input-select-sm" title="Upscale / Sharpen AI Morph frames">
+          <option value="none">Original (No Upscale)</option>
+          <option value="restore_1x">Restore Sharpness (1×)</option>
+          <option value="upscale_2x">Upscale 2× (up to 4K)</option>
+        </select>
+        <button type="button" id="transitionAiMorphPromoteBtn" class="btn btn-primary btn-sm" title="Convert virtual frames into a separate video clip for Color &amp; Brightness editing">
+          <span class="material-symbols-rounded">movie_edit</span>
+          <span>Make Separate Segment</span>
         </button>
       </div>
       <span id="transitionAiMorphStatus" class="ai-morph-status"></span>
@@ -2029,6 +2040,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261222a"></script>
+  <script src="/app.js?v=20261222b"></script>
 </body>
 </html>

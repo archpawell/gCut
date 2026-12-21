@@ -1,11 +1,23 @@
 {
-  "version": "1.7.0",
+  "version": "1.7.1",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.7.1",
+      "type": "tiny",
+      "date": "2026-12-22",
+      "title": "AI Morph Upscale / Sharpen & Separate Segment Conversion",
+      "changes": [
+        "Upgraded AI Morph preview sprite resolution from 640px bilinear to HD Lanczos (up to 1280px, -q:v 2) to eliminate preview blurriness",
+        "Added Upscale / Sharpen modes (Original, Restore Sharpness 1×, Upscale 2× up to 4K) using local realesrgan-ncnn-vulkan AI super-resolution when installed with built-in FFmpeg Lanczos + CAS + unsharp fallback",
+        "Added 1-click Make Separate Segment button to convert an AI Morph bridge into a permanent All-Intra (-g 1) video clip in sources/ spliced directly into Track V1 (preserving exact timeline length & audio sync) for full Color, Exposure, Speed, Reverse, Mirror, and Trim editing",
+        "Updated third-party editor wording in changelog and transition labels to Popular video editors"
+      ]
+    },
     {
       "version": "1.7.0",
       "type": "minor",
@@ -21,7 +33,7 @@
       "version": "1.6.0",
       "type": "minor",
       "date": "2026-12-21",
-      "title": "Tier 1 CapCut-Style Transitions & Video FX Pack (Native Local FFmpeg)",
+      "title": "Tier 1 Popular Video Editors Transitions & Video FX Pack (Native Local FFmpeg)",
       "changes": [
         "Added 13 new native FFmpeg transitions with live browser previews: Pull In / Pull Out (Zoom Cut), 4-direction Whip Pan (motion-blurred slide), Glitch / RGB Cut, Cross Dissolve, Circle Open / Circle Close, Radial, Pixelize, and Squeeze",
         "Added 12 new FX Track video filters with live browser previews and 0%–100% intensity control: Camera / Beat Shake, Halo / Dreamy Glow (Bloom), Chromatic Aberration (RGB Split), Retro VHS, Retro DV, Film Grain, Vignette, Gaussian / Lens Blur, Blur In-Out, Light Leaks / Film Burn, Film Dust & Scratches, and Strobe / Flash Pulse",
@@ -102,7 +114,7 @@
       "date": "2026-12-13",
       "title": "Audio Beat Detection, Beat Magnet Dots & MagSnap Snapping",
       "changes": [
-        "Added CapCut-style on-demand audio beat detection via right-click menu on A0 and A1–A3 audio clips (Detect Beats Main / Detailed / Clear Beat Dots), powered by a two-band onset + dynamic programming beat tracker with per-source disk caching in both server.py and server.js",
+        "Added popular video editors style on-demand audio beat detection via right-click menu on A0 and A1–A3 audio clips (Detect Beats Main / Detailed / Clear Beat Dots), powered by a two-band onset + dynamic programming beat tracker with per-source disk caching in both server.py and server.js",
         "Rendered a 2px golden beat rail with 5×5px square beat dots across beat-enabled audio clips (supporting trimming, speed, reverse, locked audio groups, and direct click-to-jump playhead navigation)",
         "Integrated beat dots as magnetic connectors across MagSnap: Video Track left/right trims, audio/locked-group drags and trims, FX drags/trims, and ruler/empty-lane playhead clicks snap directly onto beat dots"
       ]

@@ -30,13 +30,19 @@
     'ai_morph',
   ];
   const ALLOWED_MORPH_ENGINES = ['auto', 'rife', 'ffmpeg'];
+  const ALLOWED_MORPH_UPSCALE_MODES = ['none', 'restore_1x', 'upscale_2x'];
   function normalizeMorphEngine(val) {
     const clean = String(val || 'auto').trim().toLowerCase();
     return ALLOWED_MORPH_ENGINES.includes(clean) ? clean : 'auto';
   }
+  function normalizeMorphUpscaleMode(val) {
+    const clean = String(val || 'none').trim().toLowerCase();
+    return ALLOWED_MORPH_UPSCALE_MODES.includes(clean) ? clean : 'none';
+  }
   function copyAiMorphMetaFields(srcObj, dstObj) {
     dstObj.morphEngine = normalizeMorphEngine(srcObj?.morphEngine);
-    for (const k of ['bridgeHash', 'bridgeEngineUsed', 'bridgeClientKey']) {
+    dstObj.upscaleMode = normalizeMorphUpscaleMode(srcObj?.upscaleMode);
+    for (const k of ['bridgeHash', 'bridgeEngineUsed', 'bridgeUpscalerUsed', 'bridgeClientKey']) {
       if (typeof srcObj?.[k] === 'string' && srcObj[k].trim()) dstObj[k] = srcObj[k].trim();
     }
     if (srcObj?.bridgeMeta && typeof srcObj.bridgeMeta === 'object') {
@@ -144,7 +150,7 @@
 
   const state = {
     systemStatus: {
-      version: '1.7.0',
+      version: '1.7.1',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -157,7 +163,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.7.0',
+    appVersion: '1.7.1',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -208,7 +214,8 @@
     bridgePreviewCache: new Map(), // hash -> { status, img, meta }
     bridgeInflight: new Map(), // pairKey -> reqId
     bridgeDebounceTimers: new Map(), // pairKey -> timerId
-    bridgeErrors: new Map(), // pairKey -> message
+    bridgeErrors: new Map(), // pairKey -> { message, clientKey }
+    bridgePromotingPairKey: null,
     bridgeReqSeq: 0,
     lastBridgeDrawKey: null,
 
@@ -545,6 +552,8 @@
     transitionAiMorphEngineSelect: document.getElementById('transitionAiMorphEngineSelect'),
     transitionAiMorphStatus: document.getElementById('transitionAiMorphStatus'),
     transitionAiMorphRegenBtn: document.getElementById('transitionAiMorphRegenBtn'),
+    transitionAiMorphUpscaleSelect: document.getElementById('transitionAiMorphUpscaleSelect'),
+    transitionAiMorphPromoteBtn: document.getElementById('transitionAiMorphPromoteBtn'),
 
     updateOverlay: document.getElementById('updateOverlay'),
     updateOverlayTitle: document.getElementById('updateOverlayTitle'),
@@ -4982,7 +4991,12 @@
           toClipId: newClip.id,
           type: oldLeftTrans.type,
           rampFrames: oldLeftTrans.rampFrames,
-          ...(oldLeftTrans.type === 'ai_morph' ? { morphEngine: normalizeMorphEngine(oldLeftTrans.morphEngine) } : {}),
+          ...(oldLeftTrans.type === 'ai_morph'
+            ? {
+                morphEngine: normalizeMorphEngine(oldLeftTrans.morphEngine),
+                upscaleMode: normalizeMorphUpscaleMode(oldLeftTrans.upscaleMode),
+              }
+            : {}),
         }
       : null;
     let candRight = oldRightTrans
@@ -4991,7 +5005,12 @@
           toClipId: nextClip.id,
           type: oldRightTrans.type,
           rampFrames: oldRightTrans.rampFrames,
-          ...(oldRightTrans.type === 'ai_morph' ? { morphEngine: normalizeMorphEngine(oldRightTrans.morphEngine) } : {}),
+          ...(oldRightTrans.type === 'ai_morph'
+            ? {
+                morphEngine: normalizeMorphEngine(oldRightTrans.morphEngine),
+                upscaleMode: normalizeMorphUpscaleMode(oldRightTrans.upscaleMode),
+              }
+            : {}),
         }
       : null;
 
@@ -8502,24 +8521,40 @@
       if (el.transitionAiMorphEngineSelect) {
         el.transitionAiMorphEngineSelect.value = normalizeMorphEngine(activeTrans.morphEngine);
       }
+      if (el.transitionAiMorphUpscaleSelect) {
+        el.transitionAiMorphUpscaleSelect.value = normalizeMorphUpscaleMode(activeTrans.upscaleMode);
+      }
       const pairKey = getAiMorphPairKey(clipA.id, clipB.id);
       const isBusy = state.bridgeInflight.has(pairKey);
+      const isPromoting = state.bridgePromotingPairKey === pairKey;
       const errMsg = state.bridgeErrors.get(pairKey)?.message;
       const expectedKey = computeAiMorphClientKey(clipA, clipB, activeTrans);
       const isFresh = activeTrans.bridgeClientKey === expectedKey && Boolean(activeTrans.bridgeMeta);
-      if (el.transitionAiMorphRegenBtn) el.transitionAiMorphRegenBtn.disabled = isBusy;
+      if (el.transitionAiMorphRegenBtn) el.transitionAiMorphRegenBtn.disabled = isBusy || isPromoting;
+      if (el.transitionAiMorphPromoteBtn) el.transitionAiMorphPromoteBtn.disabled = isBusy || isPromoting;
       if (el.transitionAiMorphStatus) {
         el.transitionAiMorphStatus.classList.remove('ready', 'busy', 'error');
-        if (isBusy) {
+        if (isPromoting) {
+          el.transitionAiMorphStatus.classList.add('busy');
+          el.transitionAiMorphStatus.textContent = 'Converting to separate clip in Sources…';
+        } else if (isBusy) {
           el.transitionAiMorphStatus.classList.add('busy');
           el.transitionAiMorphStatus.textContent = 'Generating smooth bridge frames…';
         } else if (errMsg) {
           el.transitionAiMorphStatus.classList.add('error');
           el.transitionAiMorphStatus.textContent = `Error: ${errMsg}`;
         } else if (isFresh) {
-          const engLabel = activeTrans.bridgeEngineUsed === 'rife' ? 'RIFE AI (GPU)' : 'FFmpeg Optical Flow';
+          const engLabel = activeTrans.bridgeEngineUsed === 'rife' ? 'RIFE AI' : 'FFmpeg Flow';
+          const upMode = normalizeMorphUpscaleMode(activeTrans.upscaleMode);
+          const upTag =
+            upMode === 'none'
+              ? ''
+              : ` + ${activeTrans.bridgeUpscalerUsed === 'realesrgan' ? 'Real-ESRGAN' : 'FFmpeg CAS'} (${upMode === 'upscale_2x' ? '2×' : '1×'})`;
+          const resNote = activeTrans.bridgeMeta.width && activeTrans.bridgeMeta.height
+            ? ` ${activeTrans.bridgeMeta.width}×${activeTrans.bridgeMeta.height}`
+            : '';
           el.transitionAiMorphStatus.classList.add('ready');
-          el.transitionAiMorphStatus.textContent = `Ready • ${engLabel} • ${activeTrans.bridgeMeta.frames}f cached`;
+          el.transitionAiMorphStatus.textContent = `Ready • ${engLabel}${upTag} • ${activeTrans.bridgeMeta.frames}f${resNote} cached`;
         } else {
           el.transitionAiMorphStatus.textContent = 'Queued for generation…';
         }
@@ -8645,11 +8680,14 @@
       if (nextType === 'ai_morph') {
         nextObj.morphEngine =
           existing && existing.type === 'ai_morph' ? normalizeMorphEngine(existing.morphEngine) : 'auto';
+        nextObj.upscaleMode =
+          existing && existing.type === 'ai_morph' ? normalizeMorphUpscaleMode(existing.upscaleMode) : 'none';
         if (
           existing &&
           existing.type === 'ai_morph' &&
           existing.rampFrames === desiredRamp &&
-          normalizeMorphEngine(existing.morphEngine) === nextObj.morphEngine
+          normalizeMorphEngine(existing.morphEngine) === nextObj.morphEngine &&
+          normalizeMorphUpscaleMode(existing.upscaleMode) === nextObj.upscaleMode
         ) {
           copyAiMorphMetaFields(existing, nextObj);
         }
@@ -11323,6 +11361,98 @@
     applyVideoSlotMirror(slotB, clipB, '', '');
   }
 
+  async function promoteAiMorphToSegment() {
+    if (!state.transitionPopover || !state.project) return;
+    const projectId = state.project.id;
+    const { fromClipId, toClipId } = state.transitionPopover;
+    const t1 = state.project.tracks?.track1 || [];
+    const idx = t1.findIndex((c) => c.id === fromClipId);
+    if (idx === -1 || !t1[idx + 1] || t1[idx + 1].id !== toClipId) return;
+    const clipA = t1[idx];
+    const clipB = t1[idx + 1];
+    const trans = getAdjacentTransition(fromClipId, toClipId);
+    if (!trans || trans.type !== 'ai_morph') return;
+
+    const pairKey = getAiMorphPairKey(fromClipId, toClipId);
+    if (state.bridgePromotingPairKey === pairKey) return;
+    const rampFrames = Math.max(2, Math.min(24, Math.round(Number(trans.rampFrames) || 8)));
+    state.bridgePromotingPairKey = pairKey;
+    refreshTransitionPopoverUI();
+
+    try {
+      const data = await apiJson(`/api/projects/${encodeURIComponent(projectId)}/transitions/ai-morph/promote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fromClipId,
+          toClipId,
+          clipA,
+          clipB,
+          rampFrames,
+          morphEngine: normalizeMorphEngine(trans.morphEngine),
+          upscaleMode: normalizeMorphUpscaleMode(trans.upscaleMode),
+          targetFps: getProjectTargetFps(),
+          interpolationEngine: getProjectInterpEngine(),
+        }),
+      });
+      if (!state.project || state.project.id !== projectId || !data || !data.source) return;
+
+      const liveT1 = state.project.tracks?.track1 || [];
+      const liveIdx = liveT1.findIndex((c) => c.id === fromClipId);
+      if (liveIdx === -1 || !liveT1[liveIdx + 1] || liveT1[liveIdx + 1].id !== toClipId) return;
+
+      pushUndoState();
+      if (!Array.isArray(state.project.sources)) state.project.sources = [];
+      state.project.sources = state.project.sources.filter((s) => s.id !== data.source.id);
+      state.project.sources.unshift(data.source);
+
+      const pendingTimer = state.bridgeDebounceTimers.get(pairKey);
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        state.bridgeDebounceTimers.delete(pairKey);
+      }
+      state.bridgeInflight.delete(pairKey);
+      state.bridgeErrors.delete(pairKey);
+
+      state.project.transitions = (state.project.transitions || []).filter(
+        (t) => !(t.fromClipId === fromClipId && t.toClipId === toClipId)
+      );
+
+      const endA = (liveT1[liveIdx].timelineStartFrame || 0) + getClipDurationFrames(liveT1[liveIdx], 'track1');
+      const newClip = makeFreshTrack1Clip(data.source, endA);
+      newClip.inFrame = 0;
+      newClip.outFrame = Math.max(1, Math.min(data.source.totalFrames || rampFrames, rampFrames));
+      liveT1.splice(liveIdx + 1, 0, newClip);
+
+      repackTrack1();
+      state.selectedFilterId = null;
+      state.selectedClip = { trackKey: 'track1', clipId: newClip.id };
+      state.selectedTrack1ClipIds = [newClip.id];
+      state.selectedAudioClipIds = [];
+      const newStart = newClip.timelineStartFrame || 0;
+      const newEnd = newStart + getClipDurationFrames(newClip, 'track1');
+      if (state.playheadFrame < newStart || state.playheadFrame >= newEnd) {
+        state.playheadFrame = newStart;
+      }
+
+      closeTransitionPopover();
+      renderSourcesList();
+      renderTimelineAndInspector();
+      renderColorGradingPanel();
+      syncAudioPool();
+      syncPreviewAtCurrentFrame();
+      scheduleAutoSave();
+      showToast('Created separate video segment — Color, Exposure & clip controls are now unlocked!', 'success');
+    } catch (err) {
+      showToast(`Failed converting AI Morph to segment: ${err.message}`, 'error');
+    } finally {
+      if (state.bridgePromotingPairKey === pairKey) {
+        state.bridgePromotingPairKey = null;
+      }
+      refreshTransitionPopoverUI();
+    }
+  }
+
   function getAiMorphPairKey(clipAId, clipBId) {
     return `${clipAId}::${clipBId}`;
   }
@@ -11351,6 +11481,7 @@
       part(clipB),
       Math.max(2, Math.min(24, Math.round(Number(trans.rampFrames) || 8))),
       normalizeMorphEngine(trans.morphEngine),
+      normalizeMorphUpscaleMode(trans.upscaleMode),
       getProjectTargetFps(),
       getProjectInterpEngine(),
     ].join('|');
@@ -11416,6 +11547,7 @@
           clipB,
           rampFrames: Math.max(2, Math.min(24, Math.round(Number(trans.rampFrames) || 8))),
           morphEngine: normalizeMorphEngine(trans.morphEngine),
+          upscaleMode: normalizeMorphUpscaleMode(trans.upscaleMode),
           targetFps: getProjectTargetFps(),
           interpolationEngine: getProjectInterpEngine(),
           force: Boolean(force),
@@ -11429,6 +11561,7 @@
       if (liveTrans && liveTrans.type === 'ai_morph') {
         liveTrans.bridgeHash = meta.hash;
         liveTrans.bridgeEngineUsed = meta.engineUsed;
+        liveTrans.bridgeUpscalerUsed = meta.upscalerUsed || null;
         liveTrans.bridgeMeta = meta;
         liveTrans.bridgeClientKey = clientKey;
         loadBridgePreviewSprite(projectId, meta.hash, meta);
@@ -12736,7 +12869,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.7.0').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.7.1').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -15823,6 +15956,7 @@
                 delete t.bridgeClientKey;
                 delete t.bridgeHash;
                 delete t.bridgeEngineUsed;
+                delete t.bridgeUpscalerUsed;
                 delete t.bridgeMeta;
               }
             } else if (!fromIn && t.toClipId === oldFirstId) {
@@ -15934,10 +16068,39 @@
         delete trans.bridgeClientKey;
         delete trans.bridgeHash;
         delete trans.bridgeEngineUsed;
+        delete trans.bridgeUpscalerUsed;
         delete trans.bridgeMeta;
         refreshTransitionPopoverUI();
         scheduleAutoSave();
         requestAiMorphBridgeGeneration(t1[idx], t1[idx + 1], trans);
+      };
+    }
+    if (el.transitionAiMorphUpscaleSelect) {
+      el.transitionAiMorphUpscaleSelect.onchange = () => {
+        if (!state.transitionPopover || !state.project) return;
+        const { fromClipId, toClipId } = state.transitionPopover;
+        const t1 = state.project.tracks?.track1 || [];
+        const idx = t1.findIndex((c) => c.id === fromClipId);
+        if (idx === -1 || !t1[idx + 1] || t1[idx + 1].id !== toClipId) return;
+        const trans = getAdjacentTransition(fromClipId, toClipId);
+        if (!trans || trans.type !== 'ai_morph') return;
+        const nextUp = normalizeMorphUpscaleMode(el.transitionAiMorphUpscaleSelect.value);
+        if (normalizeMorphUpscaleMode(trans.upscaleMode) === nextUp) return;
+        pushUndoState();
+        trans.upscaleMode = nextUp;
+        delete trans.bridgeClientKey;
+        delete trans.bridgeHash;
+        delete trans.bridgeEngineUsed;
+        delete trans.bridgeUpscalerUsed;
+        delete trans.bridgeMeta;
+        refreshTransitionPopoverUI();
+        scheduleAutoSave();
+        requestAiMorphBridgeGeneration(t1[idx], t1[idx + 1], trans);
+      };
+    }
+    if (el.transitionAiMorphPromoteBtn) {
+      el.transitionAiMorphPromoteBtn.onclick = () => {
+        promoteAiMorphToSegment();
       };
     }
     if (el.transitionAiMorphRegenBtn) {

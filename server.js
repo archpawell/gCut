@@ -48,7 +48,8 @@ const ALLOWED_TRACK_TRANSITIONS = new Set([
   ...OVERLAP_TRANSITIONS,
 ]);
 const ALLOWED_MORPH_ENGINES = new Set(['auto', 'rife', 'ffmpeg']);
-const AI_MORPH_CACHE_SCHEMA = 'ai_morph_v1';
+const ALLOWED_MORPH_UPSCALE_MODES = new Set(['none', 'restore_1x', 'upscale_2x']);
+const AI_MORPH_CACHE_SCHEMA = 'ai_morph_v2';
 const ALLOWED_VIDEO_FILTERS = new Set([
   'fog', 'sepia', 'bw',
   'shake', 'halo', 'chromatic', 'vhs', 'retro_dv', 'film_grain',
@@ -472,8 +473,52 @@ function findRifeModelDir(rifeBin = null) {
   return null;
 }
 
+function findRealesrganBinary() {
+  const envPath = String(process.env.GCUT_REALESRGAN_PATH || '').trim();
+  if (envPath && fs.existsSync(envPath) && fs.statSync(envPath).isFile()) return envPath;
+  const candidates = [
+    path.join(__dirname, 'bin', 'realesrgan-ncnn-vulkan'),
+    path.join(__dirname, 'realesrgan-ncnn-vulkan'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+  }
+  return findBinary('realesrgan-ncnn-vulkan');
+}
+
+function findRealesrganModel(binPath = null) {
+  const preferred = [
+    { param: 'realesr-animevideov3-x2.param', name: 'realesr-animevideov3', scale: 2 },
+    { param: 'realesrgan-x4plus-anime.param', name: 'realesrgan-x4plus-anime', scale: 4 },
+    { param: 'realesrgan-x4plus.param', name: 'realesrgan-x4plus', scale: 4 },
+  ];
+  const dirs = [];
+  const envDir = String(process.env.GCUT_REALESRGAN_MODEL_DIR || '').trim();
+  if (envDir) dirs.push(envDir);
+  if (binPath) {
+    const bdir = path.dirname(path.resolve(binPath));
+    dirs.push(path.join(bdir, 'models'), bdir);
+  }
+  dirs.push(
+    '/opt/homebrew/share/realesrgan-ncnn-vulkan/models',
+    '/usr/local/share/realesrgan-ncnn-vulkan/models',
+    path.join(os.homedir(), 'Applications', 'realesrgan-ncnn-vulkan', 'models')
+  );
+  for (const d of dirs) {
+    if (!d || !fs.existsSync(d) || !fs.statSync(d).isDirectory()) continue;
+    for (const p of preferred) {
+      if (fs.existsSync(path.join(d, p.param))) {
+        return { modelDir: d, modelName: p.name, modelScale: p.scale };
+      }
+    }
+  }
+  return { modelDir: null, modelName: null, modelScale: 2 };
+}
+
 let rifePath = findRifeBinary();
 let rifeModelDir = findRifeModelDir(rifePath);
+let realesrganPath = findRealesrganBinary();
+let { modelDir: realesrganModelDir, modelName: realesrganModelName, modelScale: realesrganModelScale } = findRealesrganModel(realesrganPath);
 
 function refreshToolBinaries(reprobeHw = false) {
   const prevFfmpeg = ffmpegPath;
@@ -481,6 +526,11 @@ function refreshToolBinaries(reprobeHw = false) {
   ffprobePath = findBinary('ffprobe');
   rifePath = findRifeBinary();
   rifeModelDir = findRifeModelDir(rifePath);
+  realesrganPath = findRealesrganBinary();
+  const esr = findRealesrganModel(realesrganPath);
+  realesrganModelDir = esr.modelDir;
+  realesrganModelName = esr.modelName;
+  realesrganModelScale = esr.modelScale;
   if (reprobeHw && ffmpegPath && ffmpegPath !== prevFfmpeg) {
     probeHardwareEncoders();
 
@@ -1241,9 +1291,15 @@ function normalizeMorphEngine(val) {
   return ALLOWED_MORPH_ENGINES.has(clean) ? clean : 'auto';
 }
 
+function normalizeMorphUpscaleMode(val) {
+  const clean = String(val || 'none').trim().toLowerCase();
+  return ALLOWED_MORPH_UPSCALE_MODES.has(clean) ? clean : 'none';
+}
+
 function copyAiMorphMetaFields(srcObj, dstObj) {
   dstObj.morphEngine = normalizeMorphEngine(srcObj?.morphEngine);
-  for (const k of ['bridgeHash', 'bridgeEngineUsed', 'bridgeClientKey']) {
+  dstObj.upscaleMode = normalizeMorphUpscaleMode(srcObj?.upscaleMode);
+  for (const k of ['bridgeHash', 'bridgeEngineUsed', 'bridgeUpscalerUsed', 'bridgeClientKey']) {
     if (typeof srcObj?.[k] === 'string' && srcObj[k].trim()) {
       dstObj[k] = srcObj[k].trim();
     }
@@ -2816,7 +2872,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.7.0',
+    version: '1.7.1',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -2824,7 +2880,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.7.0').replace(/^v/i, '').trim() || '1.7.0';
+        const version = String(data.version || '1.7.1').replace(/^v/i, '').trim() || '1.7.1';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -2960,6 +3016,8 @@ app.get('/api/system/status', (_req, res) => {
     rifePath,
     rifeModelDir,
     rifeModelName: rifeModelDir ? path.basename(rifeModelDir) : null,
+    realesrganFound: Boolean(realesrganPath && realesrganModelDir),
+    realesrganModelName: realesrganModelName || null,
     hwSupport,
     hostHardware: detectHostHardware(),
     localToolsDir: getLocalToolsPaths().root,
@@ -5394,8 +5452,11 @@ function computeAiMorphHash({
   videoEngA = null,
   videoIs48B = false,
   videoEngB = null,
+  upscaleMode = 'none',
 }) {
   const { bw, bh } = computeAiMorphCanvasSize(srcA, srcB);
+  const safeUpscale = normalizeMorphUpscaleMode(upscaleMode);
+  const useEsrgan = Boolean(safeUpscale !== 'none' && realesrganPath && realesrganModelDir && realesrganModelName);
   const clipSig = (clip, src, is48, vEng) => {
     const srcPath = src?.path || '';
     const spd = Number(clip?.speed);
@@ -5430,6 +5491,8 @@ function computeAiMorphHash({
     outFps: outFps === 48 ? 48 : 24,
     effectiveEngine,
     rifeModelName: effectiveEngine === 'rife' && rifeModelDir ? path.basename(rifeModelDir) : null,
+    upscaleMode: safeUpscale,
+    upscalerHint: useEsrgan ? realesrganModelName : (safeUpscale !== 'none' ? 'ffmpeg_cas' : null),
     bw,
     bh,
   };
@@ -5596,6 +5659,85 @@ async function generateAiMorphFramesFfmpeg(frameA, frameB, outFramesDir, totalFr
   }
 }
 
+function computeAiMorphOutputSize(bw, bh, upscaleMode) {
+  const safeUp = normalizeMorphUpscaleMode(upscaleMode);
+  if (safeUp !== 'upscale_2x') return { outW: bw, outH: bh };
+  let upW = Math.max(2, Math.floor(Math.min(3840, bw * 2) / 2) * 2);
+  let upH = Math.max(2, Math.floor(Math.round(upW * (bh / bw)) / 2) * 2);
+  if (upH > 2160) {
+    upH = 2160;
+    upW = Math.max(2, Math.min(3840, Math.floor(Math.round(upH * (bw / bh)) / 2) * 2));
+  }
+  return { outW: upW, outH: upH };
+}
+
+async function applyAiMorphUpscale(framesDir, totalFrames, bw, bh, upscaleMode) {
+  const safeUp = normalizeMorphUpscaleMode(upscaleMode);
+  if (safeUp === 'none') return { outDir: framesDir, outW: bw, outH: bh, upscalerUsed: null };
+
+  const { outW, outH } = computeAiMorphOutputSize(bw, bh, safeUp);
+  const workParent = path.dirname(framesDir);
+  const enhancedDir = path.join(workParent, 'frames_enhanced');
+  fs.rmSync(enhancedDir, { recursive: true, force: true });
+  fs.mkdirSync(enhancedDir, { recursive: true });
+
+  if (realesrganPath && realesrganModelDir && realesrganModelName) {
+    const esrDir = path.join(workParent, 'frames_esr');
+    fs.rmSync(esrDir, { recursive: true, force: true });
+    fs.mkdirSync(esrDir, { recursive: true });
+    try {
+      const esrRes = await spawnAsync(realesrganPath, [
+        '-i', framesDir, '-o', esrDir, '-m', realesrganModelDir,
+        '-n', realesrganModelName, '-s', String(realesrganModelScale), '-f', 'png',
+      ]);
+      const esrPngs = fs.readdirSync(esrDir).filter((f) => f.toLowerCase().endsWith('.png')).sort();
+      if (esrRes.code === 0 && esrPngs.length >= totalFrames) {
+        const scRes = await spawnAsync(ffmpegPath, [
+          '-y', '-hide_banner', '-loglevel', 'error',
+          '-i', path.join(esrDir, '%08d.png'),
+          '-frames:v', String(totalFrames),
+          '-vf', `scale=${outW}:${outH}:flags=lanczos+accurate_rnd,format=rgb24`,
+          path.join(enhancedDir, '%08d.png'),
+        ]);
+        const scPngs = fs.readdirSync(enhancedDir).filter((f) => f.toLowerCase().endsWith('.png'));
+        if (scRes.code === 0 && scPngs.length >= totalFrames) {
+          return { outDir: enhancedDir, outW, outH, upscalerUsed: 'realesrgan' };
+        }
+      }
+    } catch {
+      // Fallback to built-in FFmpeg CAS pipeline
+    }
+    for (const f of fs.readdirSync(enhancedDir)) {
+      if (f.toLowerCase().endsWith('.png')) fs.unlinkSync(path.join(enhancedDir, f));
+    }
+  }
+
+  let vf = '';
+  if (safeUp === 'restore_1x') {
+    const ssW = Math.max(2, Math.floor(Math.min(3840, bw * 2) / 2) * 2);
+    const ssH = Math.max(2, Math.floor(Math.min(2160, bh * 2) / 2) * 2);
+    vf =
+      `scale=${ssW}:${ssH}:flags=lanczos+accurate_rnd,` +
+      `cas=strength=0.65,unsharp=5:5:0.45:3:3:0.0,` +
+      `scale=${outW}:${outH}:flags=lanczos+accurate_rnd,cas=strength=0.25,format=rgb24`;
+  } else {
+    vf = `scale=${outW}:${outH}:flags=lanczos+accurate_rnd,cas=strength=0.72,unsharp=5:5:0.55:3:3:0.0,format=rgb24`;
+  }
+  const res = await spawnAsync(ffmpegPath, [
+    '-y', '-hide_banner', '-loglevel', 'error',
+    '-i', path.join(framesDir, '%08d.png'),
+    '-frames:v', String(totalFrames),
+    '-vf', vf,
+    path.join(enhancedDir, '%08d.png'),
+  ]);
+  if (res.code !== 0) {
+    throw new Error((res.stderr || '').trim() || `FFmpeg upscale/sharpen failed with code ${res.code}`);
+  }
+  const produced = fs.readdirSync(enhancedDir).filter((f) => f.toLowerCase().endsWith('.png'));
+  if (!produced.length) throw new Error('FFmpeg upscale/sharpen yielded 0 frames');
+  return { outDir: enhancedDir, outW, outH, upscalerUsed: 'ffmpeg' };
+}
+
 async function ensureAiMorphBridge({
   pathsObj,
   clipA,
@@ -5605,6 +5747,7 @@ async function ensureAiMorphBridge({
   rampFrames,
   outFps,
   morphEngine = 'auto',
+  upscaleMode = 'none',
   interpEngine = 'ffmpeg',
   force = false,
   explicitVideoA = null,
@@ -5613,6 +5756,7 @@ async function ensureAiMorphBridge({
   ensureProjectDirs(pathsObj);
   const reqEngine = normalizeMorphEngine(morphEngine);
   const effEngine = resolveEffectiveMorphEngine(reqEngine);
+  const safeUpscale = normalizeMorphUpscaleMode(upscaleMode);
   const safeRamp = Math.max(2, Math.min(24, Math.round(Number(rampFrames) || 8)));
   const safeOutFps = outFps === 48 ? 48 : 24;
   const fpsMult = safeOutFps === 48 ? 2 : 1;
@@ -5644,6 +5788,7 @@ async function ensureAiMorphBridge({
     videoEngA: vA.engine,
     videoIs48B: vB.is48,
     videoEngB: vB.engine,
+    upscaleMode: safeUpscale,
   });
 
   const videoFile = `bridge_${bridgeHash}.mp4`;
@@ -5705,10 +5850,14 @@ async function ensureAiMorphBridge({
         await generateAiMorphFramesFfmpeg(frameA, frameB, framesDir, totalFrames);
       }
 
+      const { outDir: finalFramesDir, outW, outH, upscalerUsed } = await applyAiMorphUpscale(
+        framesDir, totalFrames, bw, bh, safeUpscale
+      );
+
       const encRes = await spawnAsync(ffmpegPath, [
         '-y', '-hide_banner', '-loglevel', 'error',
         '-framerate', String(safeOutFps),
-        '-i', path.join(framesDir, '%08d.png'),
+        '-i', path.join(finalFramesDir, '%08d.png'),
         '-frames:v', String(totalFrames),
         '-c:v', 'libx264', '-preset', 'fast', '-crf', '12',
         '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
@@ -5719,17 +5868,18 @@ async function ensureAiMorphBridge({
         throw new Error((encRes.stderr || '').trim() || 'Failed encoding AI Morph bridge MP4');
       }
 
-      const cellW = Math.max(2, Math.floor(Math.min(640, bw) / 2) * 2);
-      const cellH = Math.max(2, Math.floor(Math.round(cellW * (bh / bw)) / 2) * 2);
-      const cols = Math.min(8, totalFrames);
+      const maxCellW = totalFrames <= 24 ? 1280 : 960;
+      const cellW = Math.max(2, Math.floor(Math.min(maxCellW, outW) / 2) * 2);
+      const cellH = Math.max(2, Math.floor(Math.round(cellW * (outH / outW)) / 2) * 2);
+      const cols = Math.min(totalFrames <= 16 ? 4 : 6, totalFrames);
       const rows = Math.ceil(totalFrames / cols);
       const sprRes = await spawnAsync(ffmpegPath, [
         '-y', '-hide_banner', '-loglevel', 'error',
         '-framerate', String(safeOutFps),
-        '-i', path.join(framesDir, '%08d.png'),
+        '-i', path.join(finalFramesDir, '%08d.png'),
         '-frames:v', String(totalFrames),
-        '-vf', `scale=${cellW}:${cellH}:flags=bilinear,tile=${cols}x${rows}`,
-        '-q:v', '4',
+        '-vf', `scale=${cellW}:${cellH}:flags=lanczos,tile=${cols}x${rows}`,
+        '-q:v', '2',
         tmpJpg,
       ]);
       if (sprRes.code !== 0 || !fs.existsSync(tmpJpg) || fs.statSync(tmpJpg).size === 0) {
@@ -5740,14 +5890,16 @@ async function ensureAiMorphBridge({
         cached: false,
         hash: bridgeHash,
         engineUsed,
+        upscaleMode: safeUpscale,
+        upscalerUsed,
         fps: safeOutFps,
         frames: totalFrames,
         cols,
         rows,
         cellW,
         cellH,
-        width: bw,
-        height: bh,
+        width: outW,
+        height: outH,
         videoFile,
         previewFile,
         previewUrl,
@@ -5799,6 +5951,7 @@ app.post('/api/projects/:id/transitions/ai-morph', async (req, res) => {
     if (!srcA || !srcB) return res.status(404).json({ error: 'Source metadata not found for adjacent clip(s)' });
     const rampFrames = Math.max(2, Math.min(24, Math.round(Number(body.rampFrames) || 8)));
     const morphEngine = normalizeMorphEngine(body.morphEngine);
+    const upscaleMode = normalizeMorphUpscaleMode(body.upscaleMode);
     const targetFps = normalizeTargetFps(body.targetFps !== undefined ? body.targetFps : project.targetFps);
     const interpEngine = normalizeInterpolationEngine(
       body.interpolationEngine !== undefined ? body.interpolationEngine : project.interpolationEngine
@@ -5812,12 +5965,91 @@ app.post('/api/projects/:id/transitions/ai-morph', async (req, res) => {
       rampFrames,
       outFps: targetFps,
       morphEngine,
+      upscaleMode,
       interpEngine,
       force: Boolean(body.force),
     });
     res.status(200).json(meta);
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
+  }
+});
+
+app.post('/api/projects/:id/transitions/ai-morph/promote', async (req, res) => {
+  if (!ffmpegPath) return res.status(400).json({ error: 'FFmpeg not found. Install via: brew install ffmpeg' });
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj || !fs.existsSync(pathsObj.jsonFile)) {
+    return res.status(pathsObj ? 404 : 400).json({ error: pathsObj ? 'Project not found' : 'Invalid project id' });
+  }
+  let tmpDest = null;
+  try {
+    const body = req.body || {};
+    const project = readProjectJson(pathsObj);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    const sourceMap = new Map((project.sources || []).filter((s) => s && s.id).map((s) => [s.id, s]));
+    const t1 = project.tracks?.track1 || [];
+    const clipA = body.clipA || (body.fromClipId ? t1.find((c) => c.id === body.fromClipId) : null);
+    const clipB = body.clipB || (body.toClipId ? t1.find((c) => c.id === body.toClipId) : null);
+    if (!clipA || !clipB) return res.status(400).json({ error: 'Adjacent clips clipA and clipB are required' });
+    const srcA = sourceMap.get(clipA.sourceId);
+    const srcB = sourceMap.get(clipB.sourceId);
+    if (!srcA || !srcB) return res.status(404).json({ error: 'Source metadata not found for adjacent clip(s)' });
+    const rampFrames = Math.max(2, Math.min(24, Math.round(Number(body.rampFrames) || 8)));
+    const morphEngine = normalizeMorphEngine(body.morphEngine);
+    const upscaleMode = normalizeMorphUpscaleMode(body.upscaleMode);
+    const targetFps = normalizeTargetFps(body.targetFps !== undefined ? body.targetFps : project.targetFps);
+    const interpEngine = normalizeInterpolationEngine(
+      body.interpolationEngine !== undefined ? body.interpolationEngine : project.interpolationEngine
+    );
+    const meta = await ensureAiMorphBridge({
+      pathsObj,
+      clipA,
+      srcA,
+      clipB,
+      srcB,
+      rampFrames,
+      outFps: targetFps,
+      morphEngine,
+      upscaleMode,
+      interpEngine,
+      force: false,
+    });
+    const bridgeMp4 = path.join(pathsObj.cacheDir, meta.videoFile);
+    if (!fs.existsSync(bridgeMp4) || fs.statSync(bridgeMp4).size === 0) {
+      throw new Error('Generated AI Morph MP4 is missing');
+    }
+    const tag = upscaleMode === 'upscale_2x' ? '2x' : upscaleMode === 'restore_1x' ? 'sharp' : 'raw';
+    const fpsTag = targetFps === 48 ? '_48p' : '';
+    const destPath = getUniqueDestPath(pathsObj.sourcesDir, `ai_morph_${rampFrames}f_${tag}${fpsTag}.mp4`);
+    tmpDest = path.join(pathsObj.sourcesDir, `.tmp_promote_${process.pid}_${crypto.randomBytes(4).toString('hex')}.mp4`);
+    const encRes = await spawnAsync(ffmpegPath, [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-i', bridgeMp4,
+      '-c:v', 'libx264', '-preset', 'fast', '-crf', '12', '-g', '1',
+      '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+      '-video_track_timescale', String(targetFps * 1000),
+      '-an', tmpDest,
+    ]);
+    if (encRes.code !== 0 || !fs.existsSync(tmpDest) || fs.statSync(tmpDest).size === 0) {
+      throw new Error((encRes.stderr || '').trim() || 'Failed encoding promoted AI Morph clip');
+    }
+    fs.renameSync(tmpDest, destPath);
+    tmpDest = null;
+
+    const newSource = await inspectAndCacheSource(pathsObj, req.params.id, destPath, path.basename(destPath), 'copied');
+    const fresh = readProjectJson(pathsObj) || project;
+    if (!Array.isArray(fresh.sources)) fresh.sources = [];
+    fresh.sources.unshift(newSource);
+    fresh.updatedAt = new Date().toISOString();
+    writeProjectJsonAtomic(pathsObj, fresh);
+
+    res.status(201).json({ source: newSource, bridgeMeta: meta, rampFrames });
+  } catch (err) {
+    res.status(err.statusCode || 500).json({ error: err.message });
+  } finally {
+    if (tmpDest && fs.existsSync(tmpDest)) {
+      try { fs.unlinkSync(tmpDest); } catch { /* ignore */ }
+    }
   }
 });
 
@@ -6425,6 +6657,7 @@ function computeExportChunkHash(encodingSig, chunkDurationFrames, chunkClips, ch
             type: t.type,
             rampFrames: t.rampFrames,
             morphEngine: normalizeMorphEngine(t.morphEngine),
+            upscaleMode: normalizeMorphUpscaleMode(t.upscaleMode),
             bridgeHash: t.bridgeHash || '',
           }
         : { type: t.type, rampFrames: t.rampFrames }
@@ -7508,10 +7741,12 @@ function buildExportPipeline(project, pathsObj, options) {
       videoEngA: ca.effectiveInterpEngine || null,
       videoIs48B: Boolean(cb.videoInputIs48),
       videoEngB: cb.effectiveInterpEngine || null,
+      upscaleMode: normalizeMorphUpscaleMode(bt.upscaleMode),
     });
     bt.bridgeHash = bh;
     bt.bridgeVideoPath = path.join(pathsObj.cacheDir, `bridge_${bh}.mp4`);
     bt.effectiveMorphEngine = effMorphEng;
+    bt.upscaleMode = normalizeMorphUpscaleMode(bt.upscaleMode);
     bt._morphPairIdx = btI;
   }
 
@@ -7597,6 +7832,7 @@ function buildExportPipeline(project, pathsObj, options) {
                   rampFrames: bt.rampFrames,
                   outFps,
                   morphEngine: bt.morphEngine || 'auto',
+                  upscaleMode: normalizeMorphUpscaleMode(bt.upscaleMode),
                   interpEngine,
                 });
               }
@@ -7691,6 +7927,7 @@ function buildExportPipeline(project, pathsObj, options) {
           rampFrames: bt.rampFrames,
           outFps,
           morphEngine: bt.morphEngine || 'auto',
+          upscaleMode: normalizeMorphUpscaleMode(bt.upscaleMode),
           interpEngine,
         });
       }
@@ -7941,6 +8178,7 @@ app.post('/api/projects/:id/export', (req, res) => {
               rampFrames: task.rampFrames,
               outFps: task.outFps,
               morphEngine: task.morphEngine,
+              upscaleMode: task.upscaleMode || 'none',
               interpEngine: task.interpEngine,
               explicitVideoA: {
                 videoPath: task.clipA.videoInputPath,
