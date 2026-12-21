@@ -51,18 +51,27 @@ AUDIO_TRACK_KEYS = ('track0', 'track2', 'track3', 'track4')
 ALL_TRACK_KEYS = ('track1', 'track0', 'track2', 'track3', 'track4')
 FADE_TRANSITIONS = ('fade_black', 'fade_white')
 SLIDE_TRANSITIONS = ('slide_left', 'slide_right', 'slide_up', 'slide_down')
-ALLOWED_TRACK_TRANSITIONS = {
-    'transform',
-    'fade_black',
-    'fade_white',
-    'slide_left',
-    'slide_right',
-    'slide_up',
-    'slide_down',
-    'fast_forward',
-    'fast_backward',
+WHIP_TRANSITIONS = ('whip_left', 'whip_right', 'whip_up', 'whip_down')
+ZOOM_TRANSITIONS = ('zoom_in', 'zoom_out')
+XFADE_TRANSITIONS_MAP = {
+    'dissolve': 'fade',
+    'circle_open': 'circleopen',
+    'circle_close': 'circleclose',
+    'radial': 'radial',
+    'pixelize': 'pixelize',
+    'squeeze': 'squeezeh',
 }
-ALLOWED_VIDEO_FILTERS = {'fog', 'sepia', 'bw'}
+OVERLAP_TRANSITIONS = set(SLIDE_TRANSITIONS) | set(WHIP_TRANSITIONS) | set(ZOOM_TRANSITIONS) | {'glitch'} | set(XFADE_TRANSITIONS_MAP.keys())
+ALLOWED_TRACK_TRANSITIONS = (
+    {'transform', 'fast_forward', 'fast_backward'}
+    | set(FADE_TRANSITIONS)
+    | OVERLAP_TRANSITIONS
+)
+ALLOWED_VIDEO_FILTERS = {
+    'fog', 'sepia', 'bw',
+    'shake', 'halo', 'chromatic', 'vhs', 'retro_dv', 'film_grain',
+    'vignette', 'blur', 'blur_io', 'light_leak', 'film_dust', 'strobe',
+}
 ALLOWED_EXPORT_RESOLUTIONS = {'1920x1080', '1280x720', '2560x1440', '3840x2160'}
 ALLOWED_AUDIO_BITRATES = {'128k', '192k', '256k', '320k'}
 ALLOWED_TARGET_FPS = {24, 48}
@@ -100,7 +109,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.5.21',
+        'version': '1.6.0',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -109,7 +118,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.5.21').lstrip('vV').strip() or '1.5.21'
+                ver = str(data.get('version') or '1.6.0').lstrip('vV').strip() or '1.6.0'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -1837,7 +1846,7 @@ def get_transition_net_delta(trans):
         return -1
     if trans_type in FADE_TRANSITIONS:
         return 1
-    if trans_type in SLIDE_TRANSITIONS:
+    if trans_type in OVERLAP_TRANSITIONS:
         return -r
     if trans_type == 'fast_forward':
         return -6 * r
@@ -1917,12 +1926,18 @@ def resolve_track1_layout_and_transitions(track1, raw_transitions):
                 'type': c_type,
                 'rampFrames': max(1, rf if rf > 0 else 1),
             })
-        elif c_type in SLIDE_TRANSITIONS and a['durationFrames'] >= 4 and b['durationFrames'] >= 4:
+        elif c_type in OVERLAP_TRANSITIONS and a['durationFrames'] >= 4 and b['durationFrames'] >= 4:
+            if c_type in WHIP_TRANSITIONS or c_type == 'glitch':
+                def_r = 8
+            elif c_type in ZOOM_TRANSITIONS:
+                def_r = 10
+            else:
+                def_r = 12
             junction_raw.append({
                 'fromClipId': a_id,
                 'toClipId': b_id,
                 'type': c_type,
-                'rampFrames': max(2, min(48, rf if rf > 0 else 12)),
+                'rampFrames': max(2, min(48, rf if rf > 0 else def_r)),
             })
         elif c_type == 'fast_forward' and a['durationFrames'] >= 9 and b['durationFrames'] >= 9:
             junction_raw.append({
@@ -1970,7 +1985,7 @@ def resolve_track1_layout_and_transitions(track1, raw_transitions):
             nt = b_next['type']
             if nt in FADE_TRANSITIONS:
                 b_reserved_right = 1
-            elif nt in SLIDE_TRANSITIONS:
+            elif nt in OVERLAP_TRANSITIONS:
                 b_reserved_right = 2
             elif nt == 'fast_forward':
                 b_reserved_right = 8
@@ -1985,7 +2000,7 @@ def resolve_track1_layout_and_transitions(track1, raw_transitions):
             ramp = max(1, min(t['rampFrames'], max_ramp))
             a['rightTransitionFrames'] = ramp
             b['leftTransitionFrames'] = ramp
-        elif t_type in SLIDE_TRANSITIONS:
+        elif t_type in OVERLAP_TRANSITIONS:
             max_ramp = min(48, avail_a, avail_b)
             if max_ramp < 2:
                 resolved_transitions.append(None)
@@ -3846,6 +3861,8 @@ def _slice_filters_for_window(norm_filters, window_start_frame, window_end_frame
             'opacity': op,
             'startFrame': s_f,
             'endFrame': e_f,
+            'origStartFrame': flt['startFrame'] - window_start_frame,
+            'origDurationFrames': max(1, flt['durationFrames']),
         })
     return local_filters
 
@@ -3893,6 +3910,8 @@ def _compute_export_chunk_hash(encoding_sig, chunk_duration_frames, chunk_clips,
             'opacity': f['opacity'],
             'startFrame': f['startFrame'],
             'endFrame': f['endFrame'],
+            'origStartFrame': f.get('origStartFrame', f['startFrame']),
+            'origDurationFrames': f.get('origDurationFrames', max(1, f['endFrame'] - f['startFrame'])),
         }
         for f in local_filters
     ]
@@ -4191,33 +4210,82 @@ def _build_segment_ffmpeg_spec(
                     )
                 )
                 v_concat_pads.extend(['[v_right_{}]'.format(i), '[vcenter_{}]'.format(i)])
-            elif next_trans and next_trans['type'] in SLIDE_TRANSITIONS:
+            elif next_trans and next_trans['type'] in OVERLAP_TRANSITIONS:
                 n_frames = next_trans['rampFrames'] * fps_mult
-                d1 = n_frames + 1
-                ease_expr = "if(lt((n+1)/{d1},0.5),4*pow((n+1)/{d1},3),1-pow(-2*(n+1)/{d1}+2,3)/2)".format(d1=d1)
+                dur_sec = '{:.6f}'.format(n_frames / float(out_fps))
                 nt_type = next_trans['type']
-                if nt_type == 'slide_left':
+                if nt_type in SLIDE_TRANSITIONS or nt_type in WHIP_TRANSITIONS:
+                    d1 = n_frames + 1
+                    ease_expr = "if(lt((n+1)/{d1},0.5),4*pow((n+1)/{d1},3),1-pow(-2*(n+1)/{d1}+2,3)/2)".format(d1=d1)
+                    is_whip = nt_type in WHIP_TRANSITIONS
+                    base_dir = nt_type.replace('whip_', 'slide_') if is_whip else nt_type
+                    if is_whip:
+                        if base_dir in ('slide_left', 'slide_right'):
+                            blur_tail = ',avgblur=sizeX={}:sizeY=1'.format(max(6, min(48, out_w // 48)))
+                        else:
+                            blur_tail = ',avgblur=sizeX=1:sizeY={}'.format(max(6, min(48, out_h // 32)))
+                    else:
+                        blur_tail = ''
+                    if base_dir == 'slide_left':
+                        filter_lines.append(
+                            "[v_right_{i}][v_left_{n}]hstack=inputs=2,crop=w={w}:h={h}:x='{w}*({ease})':y=0{blur},setpts=PTS-STARTPTS,format=yuv420p[vtrans_{i}]".format(
+                                i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr, blur=blur_tail
+                            )
+                        )
+                    elif base_dir == 'slide_right':
+                        filter_lines.append(
+                            "[v_left_{n}][v_right_{i}]hstack=inputs=2,crop=w={w}:h={h}:x='{w}*(1-({ease}))':y=0{blur},setpts=PTS-STARTPTS,format=yuv420p[vtrans_{i}]".format(
+                                i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr, blur=blur_tail
+                            )
+                        )
+                    elif base_dir == 'slide_up':
+                        filter_lines.append(
+                            "[v_right_{i}][v_left_{n}]vstack=inputs=2,crop=w={w}:h={h}:x=0:y='{h}*({ease})'{blur},setpts=PTS-STARTPTS,format=yuv420p[vtrans_{i}]".format(
+                                i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr, blur=blur_tail
+                            )
+                        )
+                    else:
+                        filter_lines.append(
+                            "[v_left_{n}][v_right_{i}]vstack=inputs=2,crop=w={w}:h={h}:x=0:y='{h}*(1-({ease}))'{blur},setpts=PTS-STARTPTS,format=yuv420p[vtrans_{i}]".format(
+                                i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr, blur=blur_tail
+                            )
+                        )
+                elif nt_type == 'zoom_in':
                     filter_lines.append(
-                        "[v_right_{i}][v_left_{n}]hstack=inputs=2,crop=w={w}:h={h}:x='{w}*({ease})':y=0,setpts=PTS-STARTPTS[vtrans_{i}]".format(
-                            i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr
+                        "[v_right_{i}][v_left_{n}]xfade=transition=zoomin:duration={dur}:offset=0,"
+                        "tpad=stop_mode=clone:stop=2,fps={fps},trim=start_frame=0:end_frame={nf},"
+                        "setpts=PTS-STARTPTS,format=yuv420p[vtrans_{i}]".format(
+                            i=i, n=i + 1, dur=dur_sec, fps=out_fps, nf=n_frames
                         )
                     )
-                elif nt_type == 'slide_right':
+                elif nt_type == 'zoom_out':
+                    filter_lines.append("[v_left_{n}]reverse,setpts=PTS-STARTPTS[vz_b_{i}]".format(i=i, n=i + 1))
+                    filter_lines.append("[v_right_{i}]reverse,setpts=PTS-STARTPTS[vz_a_{i}]".format(i=i))
                     filter_lines.append(
-                        "[v_left_{n}][v_right_{i}]hstack=inputs=2,crop=w={w}:h={h}:x='{w}*(1-({ease}))':y=0,setpts=PTS-STARTPTS[vtrans_{i}]".format(
-                            i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr
+                        "[vz_b_{i}][vz_a_{i}]xfade=transition=zoomin:duration={dur}:offset=0,"
+                        "tpad=stop_mode=clone:stop=2,fps={fps},trim=start_frame=0:end_frame={nf},"
+                        "reverse,setpts=PTS-STARTPTS,format=yuv420p[vtrans_{i}]".format(
+                            i=i, dur=dur_sec, fps=out_fps, nf=n_frames
                         )
                     )
-                elif nt_type == 'slide_up':
+                elif nt_type == 'glitch':
+                    sx = max(6, out_w // 120)
+                    sy = max(2, out_h // 320)
                     filter_lines.append(
-                        "[v_right_{i}][v_left_{n}]vstack=inputs=2,crop=w={w}:h={h}:x=0:y='{h}*({ease})',setpts=PTS-STARTPTS[vtrans_{i}]".format(
-                            i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr
+                        "[v_right_{i}][v_left_{n}]xfade=transition=hlslice:duration={dur}:offset=0,"
+                        "tpad=stop_mode=clone:stop=2,fps={fps},trim=start_frame=0:end_frame={nf},"
+                        "setpts=PTS-STARTPTS,format=gbrp,rgbashift=rh=-{sx}:bh={sx}:rv={sy}:bv=-{sy},"
+                        "noise=alls=18:allf=t+u,eq=contrast=1.15:saturation=1.22,format=yuv420p[vtrans_{i}]".format(
+                            i=i, n=i + 1, dur=dur_sec, fps=out_fps, nf=n_frames, sx=sx, sy=sy
                         )
                     )
                 else:
+                    xf_name = XFADE_TRANSITIONS_MAP.get(nt_type, 'fade')
                     filter_lines.append(
-                        "[v_left_{n}][v_right_{i}]vstack=inputs=2,crop=w={w}:h={h}:x=0:y='{h}*(1-({ease}))',setpts=PTS-STARTPTS[vtrans_{i}]".format(
-                            i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr
+                        "[v_right_{i}][v_left_{n}]xfade=transition={xf}:duration={dur}:offset=0,"
+                        "tpad=stop_mode=clone:stop=2,fps={fps},trim=start_frame=0:end_frame={nf},"
+                        "setpts=PTS-STARTPTS,format=yuv420p[vtrans_{i}]".format(
+                            i=i, n=i + 1, xf=xf_name, dur=dur_sec, fps=out_fps, nf=n_frames
                         )
                     )
                 v_concat_pads.append('[vtrans_{}]'.format(i))
@@ -4237,8 +4305,12 @@ def _build_segment_ffmpeg_spec(
             elif next_trans and next_trans['type'] == 'fast_backward':
                 v_concat_pads.append('[v_fb_{}]'.format(i))
 
-    filter_by_op = {'fog': {}, 'sepia': {}, 'bw': {}}
+    filter_by_op = {k: {} for k in ALLOWED_VIDEO_FILTERS}
+    blur_io_segments = []
     for flt in local_filters:
+        f_type = flt.get('type')
+        if f_type not in ALLOWED_VIDEO_FILTERS:
+            continue
         op = flt.get('opacity', 100)
         if op <= 0:
             continue
@@ -4248,12 +4320,15 @@ def _build_segment_ffmpeg_spec(
             continue
         t0 = s_f / float(FPS)
         t1 = max(t0 + 0.001, (e_f - 0.05) / float(FPS))
-        filter_by_op[flt['type']].setdefault(op, []).append('between(t,{:.6f},{:.6f})'.format(t0, t1))
+        seg_expr = 'between(t,{:.6f},{:.6f})'.format(t0, t1)
+        if f_type == 'blur_io':
+            orig_sf = flt.get('origStartFrame', s_f)
+            orig_df = max(1, flt.get('origDurationFrames', e_f - s_f))
+            blur_io_segments.append((op, seg_expr, orig_sf / float(FPS), orig_df / float(FPS)))
+        else:
+            filter_by_op[f_type].setdefault(op, []).append(seg_expr)
 
-    sepia_by_op = filter_by_op['sepia']
-    bw_by_op = filter_by_op['bw']
-    fog_by_op = filter_by_op['fog']
-    has_any_filter = bool(sepia_by_op or bw_by_op or fog_by_op)
+    has_any_filter = bool(blur_io_segments) or any(bool(v) for v in filter_by_op.values())
     v_concat_out = '[vout_raw]' if has_any_filter else '[vout]'
 
     if len(v_concat_pads) == 1:
@@ -4263,7 +4338,7 @@ def _build_segment_ffmpeg_spec(
 
     if has_any_filter:
         fx_chain = []
-        for op, exprs in sepia_by_op.items():
+        for op, exprs in filter_by_op['sepia'].items():
             expr = '+'.join(exprs)
             if op == 100:
                 fx_chain.append("colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131:0:enable='{}'".format(expr))
@@ -4277,13 +4352,13 @@ def _build_segment_ffmpeg_spec(
                         expr=expr,
                     )
                 )
-        for op, exprs in bw_by_op.items():
+        for op, exprs in filter_by_op['bw'].items():
             expr = '+'.join(exprs)
             if op == 100:
                 fx_chain.append("hue=s=0:enable='{}'".format(expr))
             else:
                 fx_chain.append("hue=s={:.2f}:enable='{}'".format(max(0.0, 1.0 - op / 100.0), expr))
-        for op, exprs in fog_by_op.items():
+        for op, exprs in filter_by_op['fog'].items():
             expr = '+'.join(exprs)
             p = op / 100.0
             if op == 100:
@@ -4294,32 +4369,263 @@ def _build_segment_ffmpeg_spec(
                         0.08 * p, 1.0 - 0.24 * p, 1.0 - 0.32 * p, expr
                     )
                 )
-        if fog_by_op:
-            filter_lines.append('[vout_raw]{},format=yuv420p[v_fog_base_0]'.format(','.join(fx_chain)))
-            fog_items = list(fog_by_op.items())
-            for k, (op, exprs) in enumerate(fog_items):
-                expr = '+'.join(exprs)
-                p = op / 100.0
-                veil_pad = 'v_fog_veil' if k == 0 else 'v_fog_veil_{}'.format(k)
-                in_pad = 'v_fog_base_{}'.format(k)
-                out_pad = 'vout' if k == len(fog_items) - 1 else 'v_fog_base_{}'.format(k + 1)
-                if op == 100:
-                    alpha_expr = "clip(255*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,165)"
-                else:
-                    max_a = max(1, js_round(165 * p))
-                    alpha_expr = "clip(255*{:.4f}*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,{})".format(p, max_a)
+        for op, exprs in filter_by_op['vignette'].items():
+            expr = '+'.join(exprs)
+            p = op / 100.0
+            fx_chain.append("vignette=angle={:.3f}:mode=forward:enable='{}'".format(0.25 + 0.70 * p, expr))
+        for op, exprs in filter_by_op['film_grain'].items():
+            expr = '+'.join(exprs)
+            p = op / 100.0
+            fx_chain.append("noise=alls={}:allf=t+u:enable='{}'".format(max(2, js_round(24 * p)), expr))
+        for op, exprs in filter_by_op['blur'].items():
+            expr = '+'.join(exprs)
+            p = op / 100.0
+            sigma = max(0.8, 12.0 * p * (out_w / 1920.0))
+            fx_chain.append("gblur=sigma={:.2f}:steps=2:enable='{}'".format(sigma, expr))
+        for op, exprs in filter_by_op['chromatic'].items():
+            expr = '+'.join(exprs)
+            p = op / 100.0
+            dx = max(2, js_round((out_w / 140.0) * p))
+            dy = max(1, js_round((out_h / 360.0) * p))
+            fx_chain.append(
+                "format=gbrp,rgbashift=rh=-{dx}:bh={dx}:rv={dy}:bv=-{dy}:enable='{expr}',format=yuv420p".format(
+                    dx=dx, dy=dy, expr=expr
+                )
+            )
+        for op, exprs in filter_by_op['retro_dv'].items():
+            expr = '+'.join(exprs)
+            p = op / 100.0
+            dv_dx = max(1, js_round((out_w / 380.0) * p))
+            fx_chain.append(
+                "format=gbrp,rgbashift=rh=-{dx}:bh={dx}:enable='{expr}',format=yuv420p,"
+                "eq=contrast={con:.3f}:saturation={sat:.3f}:gamma_r={gr:.3f}:gamma_b={gb:.3f}:enable='{expr}',"
+                "unsharp=5:5:{us:.2f}:3:3:0.0:enable='{expr}',"
+                "noise=alls={ns}:allf=t+u:enable='{expr}',"
+                "vignette=angle={va:.3f}:enable='{expr}'".format(
+                    dx=dv_dx,
+                    con=1.0 + 0.12 * p,
+                    sat=1.0 + 0.14 * p,
+                    gr=1.0 + 0.08 * p,
+                    gb=1.0 - 0.06 * p,
+                    us=0.80 * p,
+                    ns=max(2, js_round(11 * p)),
+                    va=0.32 * p,
+                    expr=expr,
+                )
+            )
+        for op, exprs in filter_by_op['strobe'].items():
+            expr = '+'.join(exprs)
+            p = op / 100.0
+            fx_chain.append(
+                "eq=eval=frame:brightness='{b:.3f}*pow(max(0,sin(2*PI*t*4)),4)':"
+                "contrast='1+{c:.3f}*pow(max(0,sin(2*PI*t*4)),4)':enable='{expr}'".format(
+                    b=0.55 * p, c=0.25 * p, expr=expr
+                )
+            )
+
+        fx_stages = []
+        if fx_chain:
+            chain_str = ','.join(fx_chain)
+            fx_stages.append(
+                lambda inp, outp, cs=chain_str: filter_lines.append('[{}]{},format=yuv420p[{}]'.format(inp, cs, outp))
+            )
+
+        for k, (op, exprs) in enumerate(filter_by_op['fog'].items()):
+            expr = '+'.join(exprs)
+            p = op / 100.0
+            veil_pad = 'v_fog_veil' if k == 0 else 'v_fog_veil_{}'.format(k)
+            if op == 100:
+                alpha_expr = "clip(255*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,165)"
+            else:
+                max_a = max(1, js_round(165 * p))
+                alpha_expr = "clip(255*{:.4f}*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,{})".format(p, max_a)
+
+            def _add_fog(inp, outp, vp=veil_pad, ae=alpha_expr, ex=expr):
                 filter_lines.append(
                     "color=c=black@0.0:s=160x90:r={fps}:d=0.1,format=rgba,"
                     "geq=r='220':g='232':b='244':a='{alpha}',"
-                    "trim=start_frame=0:end_frame=1,scale={w}:{h}:flags=bilinear[{vp}]".format(
-                        fps=out_fps, alpha=alpha_expr, w=out_w, h=out_h, vp=veil_pad
+                    "trim=start_frame=0:end_frame=1,scale={w}:{h}:flags=bilinear,setsar=1[{vp}]".format(
+                        fps=out_fps, alpha=ae, w=out_w, h=out_h, vp=vp
                     )
                 )
-                filter_lines.append("[{ip}][{vp}]overlay=0:0:repeatlast=1:enable='{expr}',format=yuv420p[{opad}]".format(
-                    ip=in_pad, vp=veil_pad, expr=expr, opad=out_pad
+                filter_lines.append("[{ip}][{vp}]overlay=0:0:repeatlast=1:enable='{ex}',format=yuv420p[{opad}]".format(
+                    ip=inp, vp=vp, ex=ex, opad=outp
                 ))
-        else:
-            filter_lines.append('[vout_raw]{},format=yuv420p[vout]'.format(','.join(fx_chain)))
+            fx_stages.append(_add_fog)
+
+        for k, (op, exprs) in enumerate(filter_by_op['halo'].items()):
+            expr = '+'.join(exprs)
+            p = op / 100.0
+            sigma = max(4.0, 22.0 * (out_w / 1920.0))
+
+            def _add_halo(inp, outp, kk=k, ex=expr, sig=sigma, pp=p):
+                bp = 'vfx_hb_{}'.format(kk)
+                hp = 'vfx_hh_{}'.format(kk)
+                gp = 'vfx_hg_{}'.format(kk)
+                filter_lines.append('[{}]split=2[{}][{}]'.format(inp, bp, hp))
+                filter_lines.append(
+                    "[{hp}]lutyuv=y='if(gt(val,165),(val-165)*2.4,0)':u=128:v=128:enable='{ex}',"
+                    "gblur=sigma={sig:.2f}:steps=2:enable='{ex}'[{gp}]".format(hp=hp, ex=ex, sig=sig, gp=gp)
+                )
+                filter_lines.append(
+                    "[{bp}][{gp}]blend=all_mode=screen:all_opacity={ao:.3f}:enable='{ex}',format=yuv420p[{opad}]".format(
+                        bp=bp, gp=gp, ao=0.85 * pp, ex=ex, opad=outp
+                    )
+                )
+            fx_stages.append(_add_halo)
+
+        for k, (op, exprs) in enumerate(filter_by_op['shake'].items()):
+            expr = '+'.join(exprs)
+            p = op / 100.0
+            margin = max(8, (js_round(out_w * 0.035 * p) // 2) * 2)
+            amp = max(2, margin - 2)
+            sw = out_w + 2 * margin
+            sh = out_h + 2 * margin
+
+            def _add_shake(inp, outp, kk=k, ex=expr, mg=margin, am=amp, sww=sw, shh=sh):
+                bp = 'vfx_skb_{}'.format(kk)
+                sp = 'vfx_sks_{}'.format(kk)
+                cp = 'vfx_skc_{}'.format(kk)
+                filter_lines.append('[{}]split=2[{}][{}]'.format(inp, bp, sp))
+                filter_lines.append(
+                    "[{sp}]scale={sw}:{sh}:flags=bilinear,"
+                    "crop=w={w}:h={h}:x='{mg}+{am}*(0.65*sin(t*37)+0.35*cos(t*61))':"
+                    "y='{mg}+{am}*(0.65*cos(t*43)+0.35*sin(t*71))',setsar=1[{cp}]".format(
+                        sp=sp, sw=sww, sh=shh, w=out_w, h=out_h, mg=mg, am=am, cp=cp
+                    )
+                )
+                filter_lines.append(
+                    "[{bp}][{cp}]overlay=0:0:enable='{ex}',format=yuv420p[{opad}]".format(
+                        bp=bp, cp=cp, ex=ex, opad=outp
+                    )
+                )
+            fx_stages.append(_add_shake)
+
+        for k, (op, exprs) in enumerate(filter_by_op['vhs'].items()):
+            expr = '+'.join(exprs)
+            p = op / 100.0
+            vdx = max(2, js_round((out_w / 320.0) * p))
+            sl_a = max(12, js_round(95 * p))
+
+            def _add_vhs(inp, outp, kk=k, ex=expr, pp=p, dx=vdx, sa=sl_a):
+                bp = 'vfx_vb_{}'.format(kk)
+                sp = 'vfx_vs_{}'.format(kk)
+                s1 = 'vfx_v1_{}'.format(kk)
+                sl = 'vfx_vsl_{}'.format(kk)
+                s2 = 'vfx_v2_{}'.format(kk)
+                filter_lines.append('[{}]split=2[{}][{}]'.format(inp, bp, sp))
+                filter_lines.append(
+                    "[{sp}]eq=contrast={con:.3f}:saturation={sat:.3f}:brightness={br:.3f}:enable='{ex}',"
+                    "format=gbrp,rgbashift=rh=-{dx}:bh={dx}:rv=1:bv=-1:enable='{ex}',format=yuv420p,"
+                    "noise=alls={ns}:allf=t+u:enable='{ex}'[{s1}]".format(
+                        sp=sp,
+                        con=1.0 - 0.08 * pp,
+                        sat=1.0 - 0.18 * pp,
+                        br=0.03 * pp,
+                        dx=dx,
+                        ns=max(4, js_round(20 * pp)),
+                        ex=ex,
+                        s1=s1,
+                    )
+                )
+                filter_lines.append(
+                    "color=c=black@0.0:s=16x{h}:r={fps}:d=0.1,format=rgba,"
+                    "geq=r='0':g='0':b='0':a='if(eq(mod(Y,4),0),{sa},0)',"
+                    "trim=start_frame=0:end_frame=1,scale={w}:{h}:flags=neighbor,setsar=1[{sl}]".format(
+                        h=out_h, fps=out_fps, sa=sa, w=out_w, sl=sl
+                    )
+                )
+                filter_lines.append("[{s1}][{sl}]overlay=0:0:repeatlast=1[{s2}]".format(s1=s1, sl=sl, s2=s2))
+                filter_lines.append(
+                    "[{bp}][{s2}]overlay=0:0:enable='{ex}',format=yuv420p[{opad}]".format(
+                        bp=bp, s2=s2, ex=ex, opad=outp
+                    )
+                )
+            fx_stages.append(_add_vhs)
+
+        for k, (op, seg_expr, t_orig0, orig_dur) in enumerate(blur_io_segments):
+            p = op / 100.0
+            sigma = max(1.0, 14.0 * p * (out_w / 1920.0))
+
+            def _add_blur_io(inp, outp, kk=k, ex=seg_expr, sig=sigma, to0=t_orig0, od=orig_dur):
+                opad_o = 'vfx_bio_o_{}'.format(kk)
+                opad_b = 'vfx_bio_b_{}'.format(kk)
+                opad_g = 'vfx_bio_g_{}'.format(kk)
+                filter_lines.append('[{}]split=2[{}][{}]'.format(inp, opad_o, opad_b))
+                filter_lines.append(
+                    "[{b}]gblur=sigma={sig:.2f}:steps=2:enable='{ex}'[{g}]".format(b=opad_b, sig=sig, ex=ex, g=opad_g)
+                )
+                filter_lines.append(
+                    "[{o}][{g}]blend=all_expr='A*(1-sin(PI*clip((T-({to0:.6f}))/{od:.6f},0,1)))+"
+                    "B*sin(PI*clip((T-({to0:.6f}))/{od:.6f},0,1))':enable='{ex}',format=yuv420p[{outp}]".format(
+                        o=opad_o, g=opad_g, to0=to0, od=od, ex=ex, outp=outp
+                    )
+                )
+            fx_stages.append(_add_blur_io)
+
+        loop_frames = 2 * out_fps
+        for k, (op, exprs) in enumerate(filter_by_op['light_leak'].items()):
+            expr = '+'.join(exprs)
+            p = op / 100.0
+
+            def _add_light_leak(inp, outp, kk=k, ex=expr, pp=p, lf=loop_frames):
+                llp = 'vfx_ll_{}'.format(kk)
+                d1 = "((X/W-0.12-0.10*sin(PI*T))*(X/W-0.12-0.10*sin(PI*T))/0.09+(Y/H-0.45)*(Y/H-0.45)/0.35)"
+                d2 = "((X/W-0.88+0.08*cos(PI*T))*(X/W-0.88+0.08*cos(PI*T))/0.08+(Y/H-0.55)*(Y/H-0.55)/0.35)"
+                filter_lines.append(
+                    "color=c=black:s=96x54:r={fps}:d=2,format=gbrp,"
+                    "geq=r='clip(255*(0.85*exp(-{d1})+0.55*exp(-{d2})),0,255)':"
+                    "g='clip(255*(0.38*exp(-{d1})+0.18*exp(-{d2})),0,255)':"
+                    "b='clip(255*(0.10*exp(-{d1})+0.45*exp(-{d2})),0,255)',"
+                    "trim=start_frame=0:end_frame={lf},loop=loop=-1:size={lf}:start=0,"
+                    "scale={w}:{h}:flags=bilinear,setsar=1,format=yuv420p[{llp}]".format(
+                        fps=out_fps, d1=d1, d2=d2, lf=lf, w=out_w, h=out_h, llp=llp
+                    )
+                )
+                filter_lines.append(
+                    "[{ip}][{llp}]blend=all_mode=screen:all_opacity={ao:.3f}:shortest=1:enable='{ex}',format=yuv420p[{outp}]".format(
+                        ip=inp, llp=llp, ao=0.78 * pp, ex=ex, outp=outp
+                    )
+                )
+            fx_stages.append(_add_light_leak)
+
+        for k, (op, exprs) in enumerate(filter_by_op['film_dust'].items()):
+            expr = '+'.join(exprs)
+            p = op / 100.0
+
+            def _add_film_dust(inp, outp, kk=k, ex=expr, pp=p, lf=loop_frames):
+                d1 = 'vfx_fd1_{}'.format(kk)
+                d2 = 'vfx_fd2_{}'.format(kk)
+                ds = 'vfx_fds_{}'.format(kk)
+                dr = 'vfx_fdr_{}'.format(kk)
+                dust = 'vfx_fd_{}'.format(kk)
+                filter_lines.append(
+                    "color=c=black:s=320x180:r={fps}:d=2,format=gray,noise=alls=100:allf=t+u,split=2[{d1}][{d2}]".format(
+                        fps=out_fps, d1=d1, d2=d2
+                    )
+                )
+                filter_lines.append("[{d1}]lutyuv=y='if(gt(val,250),235,0)'[{ds}]".format(d1=d1, ds=ds))
+                filter_lines.append(
+                    "[{d2}]lutyuv=y='if(gt(val,253),220,0)',avgblur=sizeX=1:sizeY=18[{dr}]".format(d2=d2, dr=dr)
+                )
+                filter_lines.append(
+                    "[{ds}][{dr}]blend=all_mode=lighten,trim=start_frame=0:end_frame={lf},"
+                    "loop=loop=-1:size={lf}:start=0,scale={w}:{h}:flags=bilinear,setsar=1,format=yuv420p[{dust}]".format(
+                        ds=ds, dr=dr, lf=lf, w=out_w, h=out_h, dust=dust
+                    )
+                )
+                filter_lines.append(
+                    "[{ip}][{dust}]blend=all_mode=screen:all_opacity={ao:.3f}:shortest=1:enable='{ex}',format=yuv420p[{outp}]".format(
+                        ip=inp, dust=dust, ao=0.65 * pp, ex=ex, outp=outp
+                    )
+                )
+            fx_stages.append(_add_film_dust)
+
+        cur_pad = 'vout_raw'
+        for idx_s, fn_stage in enumerate(fx_stages):
+            nxt_pad = 'vout' if idx_s == len(fx_stages) - 1 else 'vfx_s_{}'.format(idx_s)
+            fn_stage(cur_pad, nxt_pad)
+            cur_pad = nxt_pad
 
     a_seg_pads = []
     for j, aj in enumerate(a_entries):

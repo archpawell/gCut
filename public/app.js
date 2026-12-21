@@ -11,24 +11,43 @@
   const ALL_TRACK_KEYS = ['track1', 'track0', 'track2', 'track3', 'track4'];
   const FADE_TRANSITIONS = ['fade_black', 'fade_white'];
   const SLIDE_TRANSITIONS = ['slide_left', 'slide_right', 'slide_up', 'slide_down'];
+  const WHIP_TRANSITIONS = ['whip_left', 'whip_right', 'whip_up', 'whip_down'];
+  const ZOOM_TRANSITIONS = ['zoom_in', 'zoom_out'];
+  const XFADE_TRANSITIONS = ['dissolve', 'circle_open', 'circle_close', 'radial', 'pixelize', 'squeeze'];
+  const OVERLAP_TRANSITIONS = [
+    ...SLIDE_TRANSITIONS,
+    ...WHIP_TRANSITIONS,
+    ...ZOOM_TRANSITIONS,
+    'glitch',
+    ...XFADE_TRANSITIONS,
+  ];
   const ALLOWED_TRACK_TRANSITIONS = [
     'transform',
-    'fade_black',
-    'fade_white',
-    'slide_left',
-    'slide_right',
-    'slide_up',
-    'slide_down',
+    ...FADE_TRANSITIONS,
+    ...OVERLAP_TRANSITIONS,
     'fast_forward',
     'fast_backward',
   ];
-  const ALLOWED_VIDEO_FILTERS = ['fog', 'sepia', 'bw'];
+  const ALLOWED_VIDEO_FILTERS = [
+    'fog', 'sepia', 'bw',
+    'shake', 'halo', 'chromatic', 'vhs', 'retro_dv', 'film_grain',
+    'vignette', 'blur', 'blur_io', 'light_leak', 'film_dust', 'strobe',
+  ];
   const DEFAULT_FILTER_DURATION_FRAMES = 24;
   function isFadeTransition(type) {
     return FADE_TRANSITIONS.includes(type);
   }
   function isSlideTransition(type) {
     return SLIDE_TRANSITIONS.includes(type);
+  }
+  function isWhipTransition(type) {
+    return WHIP_TRANSITIONS.includes(type);
+  }
+  function isZoomTransition(type) {
+    return ZOOM_TRANSITIONS.includes(type);
+  }
+  function isOverlapTransition(type) {
+    return OVERLAP_TRANSITIONS.includes(type);
   }
   const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
   const AUDIO_POOL_BEHIND_SEC = 1.5;
@@ -109,7 +128,7 @@
 
   const state = {
     systemStatus: {
-      version: '1.5.21',
+      version: '1.6.0',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -122,7 +141,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.5.21',
+    appVersion: '1.6.0',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -298,6 +317,9 @@
     previewStage: document.getElementById('previewStage'),
     previewVideoLayer: document.getElementById('previewVideoLayer'),
     previewFilterOverlay: document.getElementById('previewFilterOverlay'),
+    previewFxCanvas: document.getElementById('previewFxCanvas'),
+    fxChromaticRedOffset: document.getElementById('fxChromaticRedOffset'),
+    fxChromaticBlueOffset: document.getElementById('fxChromaticBlueOffset'),
     videoPlayerA: document.getElementById('videoPlayerA'),
     videoPlayerB: document.getElementById('videoPlayerB'),
     sourceAudioPlayer: document.getElementById('sourceAudioPlayer'),
@@ -1211,7 +1233,7 @@
   }
 
   function getMinTransitionRampFrames(type) {
-    if (isSlideTransition(type) || type === 'fast_forward' || type === 'fast_backward') return 2;
+    if (isOverlapTransition(type) || type === 'fast_forward' || type === 'fast_backward') return 2;
     return 1;
   }
 
@@ -1225,7 +1247,7 @@
     );
     if (type === 'transform') return -1;
     if (isFadeTransition(type)) return 1;
-    if (isSlideTransition(type)) return -r;
+    if (isOverlapTransition(type)) return -r;
     if (type === 'fast_forward') return -6 * r;
     if (type === 'fast_backward') return r;
     return 0;
@@ -1236,7 +1258,7 @@
     if (t.type === 'transform') return 1;
     const minR = getMinTransitionRampFrames(t.type);
     const r = Math.max(minR, Math.round(Number(t.rampFrames) || minR));
-    if (isFadeTransition(t.type) || isSlideTransition(t.type)) return r;
+    if (isFadeTransition(t.type) || isOverlapTransition(t.type)) return r;
     if (t.type === 'fast_forward') return 4 * r;
     if (t.type === 'fast_backward') return side === 'left' ? 0 : 4 * r;
     return 0;
@@ -1266,8 +1288,8 @@
     } else if (isRightFb) {
       minTypeFrames = 8;
     } else if (
-      (leftTrans && isSlideTransition(leftTrans.type)) ||
-      (rightTrans && isSlideTransition(rightTrans.type))
+      (leftTrans && isOverlapTransition(leftTrans.type)) ||
+      (rightTrans && isOverlapTransition(rightTrans.type))
     ) {
       minTypeFrames = 4;
     } else if (
@@ -1313,7 +1335,7 @@
       0,
       Math.min(durA - 1 - infoA.leftTransitionFrames, durB - 1 - infoB.rightTransitionFrames)
     );
-    if (isSlideTransition(type)) {
+    if (isOverlapTransition(type)) {
       return Math.min(48, rawAvail);
     }
     if (type === 'fast_forward') {
@@ -1326,7 +1348,9 @@
     if (type === 'transform' || type === 'none') return 1;
     const minR = getMinTransitionRampFrames(type);
     let def = 4;
-    if (isSlideTransition(type)) def = 12;
+    if (isWhipTransition(type) || type === 'glitch') def = 8;
+    else if (isZoomTransition(type)) def = 10;
+    else if (isOverlapTransition(type)) def = 12;
     else if (type === 'fast_forward') def = 4;
     else if (type === 'fast_backward') def = 6;
     return Math.max(minR, Math.min(Math.max(minR, maxRamp), def));
@@ -1336,7 +1360,7 @@
     if (type === 'none') return true;
     if (type === 'transform') return durA >= 3 && durB >= 3;
     if (isFadeTransition(type)) return durA >= 7 && durB >= 7 && maxRampForType >= 1;
-    if (isSlideTransition(type)) return durA >= 4 && durB >= 4 && maxRampForType >= 2;
+    if (isOverlapTransition(type)) return durA >= 4 && durB >= 4 && maxRampForType >= 2;
     if (type === 'fast_forward') return durA >= 9 && durB >= 9 && maxRampForType >= 2;
     if (type === 'fast_backward') return durA >= 8 && durB >= 1 && maxRampForType >= 2;
     return false;
@@ -1346,10 +1370,36 @@
     switch (type) {
       case 'transform':
         return 'Transform';
+      case 'dissolve':
+        return 'Cross Dissolve';
       case 'fade_black':
         return 'Fade Black';
       case 'fade_white':
         return 'Fade White';
+      case 'zoom_in':
+        return 'Pull In';
+      case 'zoom_out':
+        return 'Pull Out';
+      case 'whip_left':
+        return 'Whip Left';
+      case 'whip_right':
+        return 'Whip Right';
+      case 'whip_up':
+        return 'Whip Up';
+      case 'whip_down':
+        return 'Whip Down';
+      case 'glitch':
+        return 'Glitch / RGB';
+      case 'circle_open':
+        return 'Circle Open';
+      case 'circle_close':
+        return 'Circle Close';
+      case 'radial':
+        return 'Radial';
+      case 'pixelize':
+        return 'Pixelize';
+      case 'squeeze':
+        return 'Squeeze';
       case 'slide_left':
         return 'Slide Left';
       case 'slide_right':
@@ -4687,7 +4737,7 @@
           const maxR =
             leftTrans.type === 'transform'
               ? (preservedFrames >= 3 && prevFrames >= 3 ? 1 : 0)
-              : isSlideTransition(leftTrans.type)
+              : isOverlapTransition(leftTrans.type)
                 ? Math.min(48, rawAvail)
                 : leftTrans.type === 'fast_forward'
                   ? Math.min(12, Math.floor(rawAvail / 4))
@@ -4705,7 +4755,7 @@
           const maxR =
             rightTrans.type === 'transform'
               ? (preservedFrames >= 3 && nextFrames >= 3 ? 1 : 0)
-              : isSlideTransition(rightTrans.type)
+              : isOverlapTransition(rightTrans.type)
                 ? Math.min(48, rawAvail)
                 : rightTrans.type === 'fast_forward'
                   ? Math.min(12, Math.floor(rawAvail / 4))
@@ -4898,11 +4948,11 @@
       const prevDur = getClipDurationFrames(prevClip, 'track1');
       const prevLeftReserved = getClipTransitionInfo(prevClip.id).leftTransitionFrames;
       const newReservedRight = candRight
-        ? (candRight.type === 'fast_forward' ? 8 : isSlideTransition(candRight.type) ? 2 : candRight.type === 'fast_backward' ? 0 : 1)
+        ? (candRight.type === 'fast_forward' ? 8 : isOverlapTransition(candRight.type) ? 2 : candRight.type === 'fast_backward' ? 0 : 1)
         : newRightFrames;
       const rawAvail = Math.max(0, Math.min(prevDur - 1 - prevLeftReserved, newDur - 1 - newReservedRight));
       let maxRamp = rawAvail;
-      if (isSlideTransition(candLeft.type)) maxRamp = Math.min(48, rawAvail);
+      if (isOverlapTransition(candLeft.type)) maxRamp = Math.min(48, rawAvail);
       else if (candLeft.type === 'fast_forward') maxRamp = Math.min(12, Math.floor(rawAvail / 4));
       else if (candLeft.type === 'fast_backward') maxRamp = newDur >= 1 ? Math.min(16, Math.floor(prevDur / 4)) : 0;
       const label = getTransitionDisplayLabel(candLeft.type);
@@ -4925,7 +4975,7 @@
       const nextRightReserved = getClipTransitionInfo(nextClip.id).rightTransitionFrames;
       const rawAvail = Math.max(0, Math.min(newDur - 1 - newLeftFrames, nextDur - 1 - nextRightReserved));
       let maxRamp = rawAvail;
-      if (isSlideTransition(candRight.type)) maxRamp = Math.min(48, rawAvail);
+      if (isOverlapTransition(candRight.type)) maxRamp = Math.min(48, rawAvail);
       else if (candRight.type === 'fast_forward') maxRamp = Math.min(12, Math.floor(rawAvail / 4));
       else if (candRight.type === 'fast_backward') maxRamp = nextDur >= 1 ? Math.min(16, Math.floor(newDur / 4)) : 0;
       const label = getTransitionDisplayLabel(candRight.type);
@@ -8111,7 +8161,7 @@
           let boundaryFrame = endA;
           if (t && t.type === 'transform') boundaryFrame = endA - 0.5;
           else if (t && isFadeTransition(t.type)) boundaryFrame = endA + 0.5;
-          else if (t && isSlideTransition(t.type)) boundaryFrame = Math.max(0.5, endA - r / 2);
+          else if (t && isOverlapTransition(t.type)) boundaryFrame = Math.max(0.5, endA - r / 2);
           else if (t && t.type === 'fast_forward') boundaryFrame = Math.max(0.5, endA - 3 * r);
           else if (t && t.type === 'fast_backward') boundaryFrame = endA + r / 2;
 
@@ -8122,8 +8172,21 @@
 
           const JUNCTION_UI = {
             transform: { cls: ['active'], icon: 'blur_on', title: () => 'Transform (1f 50/50 Mix)' },
+            dissolve: { cls: ['active', 'xfade'], icon: 'transition_dissolve', title: () => `Cross Dissolve (${r}f overlap)` },
             fade_black: { cls: ['active', 'fade-black'], icon: 'contrast', title: () => `Fade Black (±${r}f)` },
             fade_white: { cls: ['active', 'fade-white'], icon: 'brightness_high', title: () => `Fade White (±${r}f)` },
+            zoom_in: { cls: ['active', 'zoom'], icon: 'zoom_in', title: () => `Pull In (${r}f overlap)` },
+            zoom_out: { cls: ['active', 'zoom'], icon: 'zoom_out', title: () => `Pull Out (${r}f overlap)` },
+            whip_left: { cls: ['active', 'whip'], icon: 'keyboard_double_arrow_left', title: () => `Whip Left (${r}f overlap)` },
+            whip_right: { cls: ['active', 'whip'], icon: 'keyboard_double_arrow_right', title: () => `Whip Right (${r}f overlap)` },
+            whip_up: { cls: ['active', 'whip'], icon: 'keyboard_double_arrow_up', title: () => `Whip Up (${r}f overlap)` },
+            whip_down: { cls: ['active', 'whip'], icon: 'keyboard_double_arrow_down', title: () => `Whip Down (${r}f overlap)` },
+            glitch: { cls: ['active', 'glitch'], icon: 'bolt', title: () => `Glitch / RGB (${r}f overlap)` },
+            circle_open: { cls: ['active', 'xfade'], icon: 'radio_button_unchecked', title: () => `Circle Open (${r}f overlap)` },
+            circle_close: { cls: ['active', 'xfade'], icon: 'adjust', title: () => `Circle Close (${r}f overlap)` },
+            radial: { cls: ['active', 'xfade'], icon: 'donut_large', title: () => `Radial (${r}f overlap)` },
+            pixelize: { cls: ['active', 'xfade'], icon: 'grid_on', title: () => `Pixelize (${r}f overlap)` },
+            squeeze: { cls: ['active', 'xfade'], icon: 'compress', title: () => `Squeeze (${r}f overlap)` },
             slide_left: { cls: ['active', 'slide'], icon: 'arrow_back', title: () => `Slide Left (${r}f overlap)` },
             slide_right: { cls: ['active', 'slide'], icon: 'arrow_forward', title: () => `Slide Right (${r}f overlap)` },
             slide_up: { cls: ['active', 'slide'], icon: 'arrow_upward', title: () => `Slide Up (${r}f overlap)` },
@@ -8262,7 +8325,16 @@
     }
 
     Array.from(el.transitionPopover.querySelectorAll('.transition-opt-btn')).forEach((b) => {
-      b.classList.toggle('selected', b.dataset.transitionType === activeType);
+      const bt = b.dataset.transitionType;
+      b.classList.toggle('selected', bt === activeType);
+      if (isOverlapTransition(bt) && !isSlideTransition(bt)) {
+        b.disabled = !canSlide;
+        const hintEl = b.querySelector('.transition-opt-hint');
+        if (hintEl) {
+          const defR = getDefaultTransitionRampFrames(bt, Math.max(2, maxSlideRamp));
+          hintEl.textContent = canSlide ? `Overlap −${defR}f (${(defR / FPS).toFixed(2)}s)` : 'Needs >= 4f + room';
+        }
+      }
     });
 
     const hasRamp = activeType !== 'none' && activeType !== 'transform';
@@ -8279,13 +8351,13 @@
       el.transitionRampInput.value = String(rampVal);
       if (el.transitionRampLabelText) {
         if (isFadeTransition(activeType)) el.transitionRampLabelText.textContent = 'Ramp frames (each side):';
-        else if (isSlideTransition(activeType)) el.transitionRampLabelText.textContent = 'Slide frames (overlap):';
+        else if (isOverlapTransition(activeType)) el.transitionRampLabelText.textContent = `${getTransitionDisplayLabel(activeType)} (overlap):`;
         else if (activeType === 'fast_forward') el.transitionRampLabelText.textContent = 'Burst frames (per side):';
         else el.transitionRampLabelText.textContent = 'Rewind frames (4× burst):';
       }
       if (isFadeTransition(activeType)) {
         el.transitionRampMaxHint.textContent = `Max: ${activeMaxRamp}f (span ${2 * rampVal + 1}f)`;
-      } else if (isSlideTransition(activeType)) {
+      } else if (isOverlapTransition(activeType)) {
         el.transitionRampMaxHint.textContent = `Max: ${activeMaxRamp}f (−${rampVal}f, ${(rampVal / FPS).toFixed(2)}s)`;
       } else if (activeType === 'fast_forward') {
         el.transitionRampMaxHint.textContent = `Max: ${activeMaxRamp}f (${2 * rampVal}f burst, −${6 * rampVal}f)`;
@@ -8354,8 +8426,8 @@
         showToast('Transform requires both adjacent clips to be at least 3 frames.', 'warn');
       } else if (isFadeTransition(nextType)) {
         showToast('Fade transitions require both adjacent clips to be at least 7 frames.', 'warn');
-      } else if (isSlideTransition(nextType)) {
-        showToast('Slide transitions require at least 4 frames and available body room on both clips.', 'warn');
+      } else if (isOverlapTransition(nextType)) {
+        showToast('Overlap transitions require at least 4 frames and available body room on both clips.', 'warn');
       } else if (nextType === 'fast_forward') {
         showToast('Fast Forward requires at least 9 frames and 4×burst room on both clips.', 'warn');
       } else if (nextType === 'fast_backward') {
@@ -8378,7 +8450,7 @@
       const sameCategory =
         existing &&
         (existing.type === nextType ||
-          (isSlideTransition(existing.type) && isSlideTransition(nextType)) ||
+          (isOverlapTransition(existing.type) && isOverlapTransition(nextType)) ||
           (isFadeTransition(existing.type) && isFadeTransition(nextType)));
       const baseRamp =
         explicitRamp !== null
@@ -8939,10 +9011,24 @@
   // Video Filters Strip (5px FX Track, Drag/Resize, Popover & Preview)
   // -------------------------------------------------------------------------
   function getFilterDisplayLabel(type) {
-    if (type === 'fog') return 'Fog';
-    if (type === 'sepia') return 'Sepia';
-    if (type === 'bw') return 'Black & White';
-    return String(type || 'Filter');
+    switch (type) {
+      case 'fog': return 'Fog';
+      case 'sepia': return 'Sepia';
+      case 'bw': return 'Black & White';
+      case 'shake': return 'Camera / Beat Shake';
+      case 'halo': return 'Halo / Dreamy Glow';
+      case 'chromatic': return 'Chromatic Aberration';
+      case 'vhs': return 'Retro VHS';
+      case 'retro_dv': return 'Retro DV';
+      case 'film_grain': return 'Film Grain';
+      case 'vignette': return 'Vignette';
+      case 'blur': return 'Gaussian / Lens Blur';
+      case 'blur_io': return 'Blur In-Out';
+      case 'light_leak': return 'Light Leaks';
+      case 'film_dust': return 'Film Dust';
+      case 'strobe': return 'Strobe / Flash Pulse';
+      default: return String(type || 'Filter');
+    }
   }
 
   function getSelectedFilterObj() {
@@ -8950,46 +9036,218 @@
     return (state.project.filters || []).find((f) => f.id === state.selectedFilterId) || null;
   }
 
-  function getActiveVideoFiltersAtFrame(frame) {
-    if (!state.project) return { fog: 0, sepia: 0, bw: 0 };
-    let fog = 0;
-    let sepia = 0;
-    let bw = 0;
+  function getActiveVideoFiltersAtFrame(frame, timelineSec = null) {
+    const res = {};
+    for (const k of ALLOWED_VIDEO_FILTERS) res[k] = 0;
+    res.blurIoWeight = 0;
+    res.timeSec = timelineSec !== null ? timelineSec : (Number(frame) || 0) / FPS;
+    if (!state.project) return res;
+    const posFrame = timelineSec !== null ? timelineSec * FPS : frame;
     for (const f of state.project.filters || []) {
       const sf = f.startFrame || 0;
-      const ef = sf + Math.max(1, f.durationFrames || 1);
-      if (frame >= sf && frame < ef) {
+      const dur = Math.max(1, f.durationFrames || 1);
+      const ef = sf + dur;
+      if (posFrame >= sf && posFrame < ef && ALLOWED_VIDEO_FILTERS.includes(f.type)) {
         const op = clampFilterOpacity(f.opacity);
-        if (f.type === 'fog') fog = Math.max(fog, op);
-        else if (f.type === 'sepia') sepia = Math.max(sepia, op);
-        else if (f.type === 'bw') bw = Math.max(bw, op);
+        if (op > res[f.type]) res[f.type] = op;
+        if (f.type === 'blur_io') {
+          const prog = Math.max(0, Math.min(1, (posFrame - sf) / dur));
+          const w = op * Math.sin(Math.PI * prog);
+          if (w > res.blurIoWeight) res.blurIoWeight = w;
+        }
       }
     }
-    return { fog, sepia, bw };
+    return res;
   }
 
   function applyVideoFiltersOverlay(activeFilters) {
-    const sep = Math.max(0, Math.min(100, Number(activeFilters?.sepia) || 0));
-    const bw = Math.max(0, Math.min(100, Number(activeFilters?.bw) || 0));
-    const fog = Math.max(0, Math.min(100, Number(activeFilters?.fog) || 0));
-    const key = `${sep}|${bw}|${fog}`;
+    const af = activeFilters || {};
+    const v = {};
+    for (const k of ALLOWED_VIDEO_FILTERS) {
+      v[k] = Math.max(0, Math.min(100, Number(af[k]) || 0));
+    }
+    const blurIoWeight = Math.max(0, Math.min(100, Number(af.blurIoWeight) || 0));
+    const timeSec = Number.isFinite(af.timeSec) ? af.timeSec : 0;
+    const hasAnimated =
+      v.shake > 0 || v.blur_io > 0 || v.strobe > 0 || v.vhs > 0 || v.retro_dv > 0 ||
+      v.film_grain > 0 || v.light_leak > 0 || v.film_dust > 0;
+    const key = hasAnimated
+      ? `${v.sepia}|${v.bw}|${v.fog}|${v.shake}|${v.halo}|${v.chromatic}|${v.vhs}|${v.retro_dv}|${v.film_grain}|${v.vignette}|${v.blur}|${blurIoWeight.toFixed(1)}|${v.light_leak}|${v.film_dust}|${v.strobe}|${timeSec.toFixed(3)}`
+      : `${v.sepia}|${v.bw}|${v.fog}|${v.halo}|${v.chromatic}|${v.vignette}|${v.blur}`;
     if (state.lastVideoFilterKey === key) return;
     state.lastVideoFilterKey = key;
+
+    const pChromatic = Math.max(v.chromatic, v.vhs * 0.55, v.retro_dv * 0.35) / 100;
+    if (pChromatic > 0 && el.fxChromaticRedOffset && el.fxChromaticBlueOffset) {
+      const dx = Math.max(1, Number((5.5 * pChromatic).toFixed(2)));
+      const dy = v.chromatic > 0 ? Number((1.5 * (v.chromatic / 100)).toFixed(2)) : (v.vhs > 0 ? 1 : 0);
+      el.fxChromaticRedOffset.setAttribute('dx', String(-dx));
+      el.fxChromaticRedOffset.setAttribute('dy', String(dy));
+      el.fxChromaticBlueOffset.setAttribute('dx', String(dx));
+      el.fxChromaticBlueOffset.setAttribute('dy', String(-dy));
+    }
+
     if (el.previewVideoLayer) {
       const parts = [];
-      if (sep > 0) parts.push(`sepia(${(sep / 100).toFixed(2)})`);
-      if (bw > 0) parts.push(`grayscale(${(bw / 100).toFixed(2)})`);
-      if (fog > 0) {
-        const p = fog / 100;
-        parts.push(
-          `brightness(${(1 + 0.08 * p).toFixed(4)}) contrast(${(1 - 0.24 * p).toFixed(4)}) saturate(${(1 - 0.32 * p).toFixed(4)})`
-        );
+      let brMul = 1;
+      let conMul = 1;
+      let satMul = 1;
+      if (v.sepia > 0) parts.push(`sepia(${(v.sepia / 100).toFixed(2)})`);
+      if (v.bw > 0) parts.push(`grayscale(${(v.bw / 100).toFixed(2)})`);
+      if (v.fog > 0) {
+        const p = v.fog / 100;
+        brMul *= 1 + 0.08 * p;
+        conMul *= 1 - 0.24 * p;
+        satMul *= 1 - 0.32 * p;
       }
+      if (v.halo > 0) {
+        const p = v.halo / 100;
+        brMul *= 1 + 0.08 * p;
+        conMul *= 1 + 0.04 * p;
+      }
+      if (v.vhs > 0) {
+        const p = v.vhs / 100;
+        brMul *= 1 + 0.04 * p;
+        conMul *= 1 - 0.08 * p;
+        satMul *= 1 - 0.18 * p;
+      }
+      if (v.retro_dv > 0) {
+        const p = v.retro_dv / 100;
+        conMul *= 1 + 0.12 * p;
+        satMul *= 1 + 0.14 * p;
+      }
+      if (v.strobe > 0) {
+        const p = v.strobe / 100;
+        const pulse = Math.pow(Math.max(0, Math.sin(2 * Math.PI * timeSec * 4)), 4);
+        brMul *= 1 + 0.9 * p * pulse;
+        conMul *= 1 + 0.25 * p * pulse;
+      }
+      if (Math.abs(brMul - 1) > 0.002) parts.push(`brightness(${brMul.toFixed(4)})`);
+      if (Math.abs(conMul - 1) > 0.002) parts.push(`contrast(${conMul.toFixed(4)})`);
+      if (Math.abs(satMul - 1) > 0.002) parts.push(`saturate(${satMul.toFixed(4)})`);
+      const totalBlurPx = (v.blur / 100) * 10 + (blurIoWeight / 100) * 12;
+      if (totalBlurPx > 0.05) parts.push(`blur(${totalBlurPx.toFixed(2)}px)`);
+      if (pChromatic > 0) parts.push('url(#fx-chromatic-filter)');
       el.previewVideoLayer.style.filter = parts.join(' ');
+
+      if (v.shake > 0) {
+        const p = v.shake / 100;
+        const amp = 14 * p;
+        const sx = (amp * (0.65 * Math.sin(timeSec * 37) + 0.35 * Math.cos(timeSec * 61))).toFixed(2);
+        const sy = (amp * (0.65 * Math.cos(timeSec * 43) + 0.35 * Math.sin(timeSec * 71))).toFixed(2);
+        el.previewVideoLayer.style.transform = `scale(${(1 + 0.06 * p).toFixed(3)}) translate3d(${sx}px, ${sy}px, 0)`;
+      } else if (el.previewVideoLayer.style.transform) {
+        el.previewVideoLayer.style.transform = '';
+      }
     }
+
     if (el.previewFilterOverlay) {
-      el.previewFilterOverlay.classList.toggle('is-fog', fog > 0);
-      el.previewFilterOverlay.style.opacity = fog > 0 ? (fog / 100).toFixed(2) : '0';
+      el.previewFilterOverlay.classList.toggle('is-fog', v.fog > 0);
+      el.previewFilterOverlay.style.opacity = v.fog > 0 ? (v.fog / 100).toFixed(2) : '0';
+    }
+
+    const needCanvas =
+      v.vignette > 0 || v.halo > 0 || v.vhs > 0 || v.retro_dv > 0 ||
+      v.film_grain > 0 || v.light_leak > 0 || v.film_dust > 0 || v.strobe > 0;
+    if (el.previewFxCanvas) {
+      el.previewFxCanvas.classList.toggle('hidden', !needCanvas);
+      if (needCanvas && el.previewFxCanvas.getContext) {
+        const cv = el.previewFxCanvas;
+        const ctx = cv.getContext('2d');
+        if (ctx) {
+          const w = cv.width || 320;
+          const h = cv.height || 180;
+          ctx.clearRect(0, 0, w, h);
+
+          if (v.halo > 0 && ctx.createRadialGradient) {
+            const p = v.halo / 100;
+            const g = ctx.createRadialGradient(w * 0.5, h * 0.45, w * 0.05, w * 0.5, h * 0.5, w * 0.65);
+            g.addColorStop(0, `rgba(255, 248, 220, ${(0.28 * p).toFixed(3)})`);
+            g.addColorStop(0.55, `rgba(255, 232, 180, ${(0.14 * p).toFixed(3)})`);
+            g.addColorStop(1, 'rgba(255, 220, 150, 0)');
+            ctx.fillStyle = g;
+            ctx.fillRect(0, 0, w, h);
+          }
+
+          if (v.light_leak > 0 && ctx.createRadialGradient) {
+            const p = v.light_leak / 100;
+            const x1 = w * (0.12 + 0.1 * Math.sin(Math.PI * timeSec));
+            const g1 = ctx.createRadialGradient(x1, h * 0.45, 4, x1, h * 0.45, w * 0.55);
+            g1.addColorStop(0, `rgba(255, 118, 38, ${(0.62 * p).toFixed(3)})`);
+            g1.addColorStop(0.55, `rgba(255, 72, 24, ${(0.22 * p).toFixed(3)})`);
+            g1.addColorStop(1, 'rgba(255, 60, 0, 0)');
+            ctx.fillStyle = g1;
+            ctx.fillRect(0, 0, w, h);
+
+            const x2 = w * (0.88 - 0.08 * Math.cos(Math.PI * timeSec));
+            const g2 = ctx.createRadialGradient(x2, h * 0.55, 4, x2, h * 0.55, w * 0.48);
+            g2.addColorStop(0, `rgba(220, 72, 185, ${(0.45 * p).toFixed(3)})`);
+            g2.addColorStop(1, 'rgba(180, 40, 140, 0)');
+            ctx.fillStyle = g2;
+            ctx.fillRect(0, 0, w, h);
+          }
+
+          if (v.vhs > 0) {
+            const p = v.vhs / 100;
+            ctx.fillStyle = `rgba(0, 0, 0, ${(0.32 * p).toFixed(3)})`;
+            for (let y = 0; y < h; y += 3) ctx.fillRect(0, y, w, 1);
+            const barY = ((timeSec * 48) % h);
+            ctx.fillStyle = `rgba(255, 255, 255, ${(0.12 * p).toFixed(3)})`;
+            ctx.fillRect(0, barY, w, 4);
+          }
+
+          const grainPow = Math.max(v.film_grain, v.vhs * 0.7, v.retro_dv * 0.45) / 100;
+          if (grainPow > 0) {
+            const count = Math.round(90 * grainPow);
+            const seed = Math.floor(timeSec * 24) * 1664525 + 1013904223;
+            let s = seed >>> 0;
+            const rand = () => {
+              s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+              return s / 4294967296;
+            };
+            ctx.fillStyle = `rgba(255, 255, 255, ${(0.16 * grainPow).toFixed(3)})`;
+            for (let i = 0; i < count; i += 1) {
+              ctx.fillRect(Math.floor(rand() * w), Math.floor(rand() * h), 2, 1);
+            }
+          }
+
+          if (v.film_dust > 0) {
+            const p = v.film_dust / 100;
+            let s = (Math.floor(timeSec * 12) * 2246822519 + 3266489917) >>> 0;
+            const rand = () => {
+              s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+              return s / 4294967296;
+            };
+            ctx.fillStyle = `rgba(245, 240, 232, ${(0.72 * p).toFixed(3)})`;
+            for (let i = 0; i < 18; i += 1) {
+              const rx = Math.floor(rand() * w);
+              const ry = Math.floor(rand() * h);
+              ctx.fillRect(rx, ry, rand() > 0.7 ? 2 : 1, rand() > 0.7 ? 2 : 1);
+            }
+            const scX = Math.floor(rand() * w);
+            ctx.fillStyle = `rgba(245, 240, 232, ${(0.38 * p).toFixed(3)})`;
+            ctx.fillRect(scX, 0, 1, h);
+          }
+
+          const vigPow = Math.max(v.vignette, v.retro_dv * 0.45) / 100;
+          if (vigPow > 0 && ctx.createRadialGradient) {
+            const g = ctx.createRadialGradient(w * 0.5, h * 0.5, w * 0.22, w * 0.5, h * 0.5, w * 0.62);
+            g.addColorStop(0, 'rgba(0, 0, 0, 0)');
+            g.addColorStop(1, `rgba(0, 0, 0, ${(0.82 * vigPow).toFixed(3)})`);
+            ctx.fillStyle = g;
+            ctx.fillRect(0, 0, w, h);
+          }
+
+          if (v.strobe > 0) {
+            const p = v.strobe / 100;
+            const pulse = Math.pow(Math.max(0, Math.sin(2 * Math.PI * timeSec * 4)), 4);
+            if (pulse > 0.01) {
+              ctx.fillStyle = `rgba(255, 255, 255, ${(0.45 * p * pulse).toFixed(3)})`;
+              ctx.fillRect(0, 0, w, h);
+            }
+          }
+        }
+      }
     }
   }
 
@@ -10767,6 +11025,121 @@
     return '';
   }
 
+  function clearSlotTransitionVisuals(slot) {
+    const player = slot === 'A' ? el.videoPlayerA : el.videoPlayerB;
+    if (!player || !player.style) return;
+    player.style.opacity = '';
+    player.style.clipPath = '';
+    player.style.maskImage = '';
+    player.style.webkitMaskImage = '';
+    player.style.zIndex = '';
+  }
+
+  function applyOverlapTransitionPreview(slotA, slotB, clipA, clipB, type, progress) {
+    const playerA = slotA === 'A' ? el.videoPlayerA : el.videoPlayerB;
+    const playerB = slotB === 'A' ? el.videoPlayerA : el.videoPlayerB;
+    clearSlotTransitionVisuals(slotA);
+    clearSlotTransitionVisuals(slotB);
+    const p = Math.max(0, Math.min(1, Number(progress) || 0));
+    const e = easeInOutCubic(p);
+
+    if (isSlideTransition(type)) {
+      applyVideoSlotMirror(slotA, clipA, getSlideTransformForType(type, p, false), '');
+      applyVideoSlotMirror(slotB, clipB, getSlideTransformForType(type, p, true), '');
+      return;
+    }
+    if (isWhipTransition(type)) {
+      const slideType = type.replace('whip_', 'slide_');
+      const blurPx = (14 * Math.sin(Math.PI * p)).toFixed(2);
+      applyVideoSlotMirror(slotA, clipA, getSlideTransformForType(slideType, p, false), `blur(${blurPx}px)`);
+      applyVideoSlotMirror(slotB, clipB, getSlideTransformForType(slideType, p, true), `blur(${blurPx}px)`);
+      return;
+    }
+    if (type === 'zoom_in') {
+      playerA.style.zIndex = '1';
+      playerB.style.zIndex = '2';
+      playerA.style.opacity = (1 - e).toFixed(3);
+      playerB.style.opacity = e.toFixed(3);
+      applyVideoSlotMirror(slotA, clipA, `scale(${(1 + 0.55 * e).toFixed(3)})`, `blur(${(3 * e).toFixed(2)}px)`);
+      applyVideoSlotMirror(slotB, clipB, `scale(${(0.7 + 0.3 * e).toFixed(3)})`, '');
+      return;
+    }
+    if (type === 'zoom_out') {
+      playerA.style.zIndex = '2';
+      playerB.style.zIndex = '1';
+      playerA.style.opacity = (1 - e).toFixed(3);
+      playerB.style.opacity = '1';
+      applyVideoSlotMirror(slotA, clipA, `scale(${(1 - 0.32 * e).toFixed(3)})`, `blur(${(2.5 * e).toFixed(2)}px)`);
+      applyVideoSlotMirror(slotB, clipB, `scale(${(1.42 - 0.42 * e).toFixed(3)})`, '');
+      return;
+    }
+    if (type === 'glitch') {
+      const flip = p >= 0.5;
+      const jitX = Math.round(14 * Math.sin(p * 47));
+      playerA.style.opacity = flip ? '0' : '1';
+      playerB.style.opacity = flip ? '1' : '0';
+      const gx = `contrast(1.22) saturate(1.35) hue-rotate(${Math.round(40 * Math.sin(p * 31))}deg)`;
+      applyVideoSlotMirror(slotA, clipA, `translate3d(${jitX}px, 0, 0)`, gx);
+      applyVideoSlotMirror(slotB, clipB, `translate3d(${-jitX}px, 0, 0)`, gx);
+      return;
+    }
+    if (type === 'dissolve') {
+      playerA.style.zIndex = '1';
+      playerB.style.zIndex = '2';
+      playerA.style.opacity = '1';
+      playerB.style.opacity = e.toFixed(3);
+      applyVideoSlotMirror(slotA, clipA, '', '');
+      applyVideoSlotMirror(slotB, clipB, '', '');
+      return;
+    }
+    if (type === 'circle_open') {
+      playerA.style.zIndex = '1';
+      playerB.style.zIndex = '2';
+      playerB.style.clipPath = `circle(${(e * 78).toFixed(2)}% at 50% 50%)`;
+      applyVideoSlotMirror(slotA, clipA, '', '');
+      applyVideoSlotMirror(slotB, clipB, '', '');
+      return;
+    }
+    if (type === 'circle_close') {
+      playerB.style.zIndex = '1';
+      playerA.style.zIndex = '2';
+      playerA.style.clipPath = `circle(${((1 - e) * 78).toFixed(2)}% at 50% 50%)`;
+      applyVideoSlotMirror(slotA, clipA, '', '');
+      applyVideoSlotMirror(slotB, clipB, '', '');
+      return;
+    }
+    if (type === 'radial') {
+      playerA.style.zIndex = '1';
+      playerB.style.zIndex = '2';
+      const deg = (e * 360).toFixed(1);
+      const mask = `conic-gradient(#000 0deg ${deg}deg, transparent ${deg}deg 360deg)`;
+      playerB.style.maskImage = mask;
+      playerB.style.webkitMaskImage = mask;
+      applyVideoSlotMirror(slotA, clipA, '', '');
+      applyVideoSlotMirror(slotB, clipB, '', '');
+      return;
+    }
+    if (type === 'pixelize') {
+      const blurAmt = (16 * Math.sin(Math.PI * p)).toFixed(2);
+      playerA.style.zIndex = '1';
+      playerB.style.zIndex = '2';
+      playerA.style.opacity = (1 - e).toFixed(3);
+      playerB.style.opacity = e.toFixed(3);
+      applyVideoSlotMirror(slotA, clipA, '', `blur(${blurAmt}px)`);
+      applyVideoSlotMirror(slotB, clipB, '', `blur(${blurAmt}px)`);
+      return;
+    }
+    if (type === 'squeeze') {
+      const sxA = Math.max(0.01, 1 - e).toFixed(3);
+      const sxB = Math.max(0.01, e).toFixed(3);
+      applyVideoSlotMirror(slotA, clipA, `translate3d(${(-e * 50).toFixed(2)}%, 0, 0) scaleX(${sxA})`, '');
+      applyVideoSlotMirror(slotB, clipB, `translate3d(${((1 - e) * 50).toFixed(2)}%, 0, 0) scaleX(${sxB})`, '');
+      return;
+    }
+    applyVideoSlotMirror(slotA, clipA, '', '');
+    applyVideoSlotMirror(slotB, clipB, '', '');
+  }
+
   function getActiveSlideAtFrame(frame, timelineSec = null) {
     if (!state.project) return null;
     const t1 = state.project.tracks?.track1 || [];
@@ -10774,7 +11147,7 @@
       const clipA = t1[i];
       const clipB = t1[i + 1];
       const t = getAdjacentTransition(clipA.id, clipB.id);
-      if (t && isSlideTransition(t.type)) {
+      if (t && isOverlapTransition(t.type)) {
         const r = Math.max(1, Math.round(Number(t.rampFrames) || 1));
         const endA = (clipA.timelineStartFrame || 0) + getClipDurationFrames(clipA, 'track1');
         const overlapStartFrame = endA - r;
@@ -11064,8 +11437,7 @@
       playerB.classList.add('active', 'sliding');
       playerB.classList.remove('blending', 'preloading');
 
-      applyVideoSlotMirror(slotA, clipA, getSlideTransformForType(type, progress, false), '');
-      applyVideoSlotMirror(slotB, clipB, getSlideTransformForType(type, progress, true), '');
+      applyOverlapTransitionPreview(slotA, slotB, clipA, clipB, type, progress);
 
       playerA.pause();
       playerB.pause();
@@ -11079,6 +11451,8 @@
 
     const speedInfo = getActiveSpeedBurstAtFrame(clampedFrame);
     if (speedInfo) {
+      clearSlotTransitionVisuals('A');
+      clearSlotTransitionVisuals('B');
       if (el.previewStage) el.previewStage.style.background = '';
       state.pausedSwapTarget = null;
       state.pendingSwapClipId = null;
@@ -11110,6 +11484,8 @@
 
     const transInfo = getActiveTransformAtFrame(clampedFrame);
     if (transInfo) {
+      clearSlotTransitionVisuals('A');
+      clearSlotTransitionVisuals('B');
       if (el.previewStage) el.previewStage.style.background = '';
       state.pausedSwapTarget = null;
       state.pendingSwapClipId = null;
@@ -11138,6 +11514,8 @@
       return;
     }
 
+    clearSlotTransitionVisuals('A');
+    clearSlotTransitionVisuals('B');
     el.videoPlayerA.classList.remove('blending', 'sliding');
     el.videoPlayerB.classList.remove('blending', 'sliding');
 
@@ -11410,7 +11788,7 @@
 
     const fadeInfo = getActiveFadeOverlayAtFrame(frame);
     applyFadeOverlay(fadeInfo);
-    applyVideoFiltersOverlay(getActiveVideoFiltersAtFrame(frame));
+    applyVideoFiltersOverlay(getActiveVideoFiltersAtFrame(frame, timelineSec));
 
     const slideInfo = getActiveSlideAtFrame(frame, timelineSec);
     const speedInfo = slideInfo ? null : getActiveSpeedBurstAtFrame(frame, timelineSec);
@@ -11433,8 +11811,7 @@
       playerB.classList.add('active', 'sliding');
       playerB.classList.remove('blending', 'preloading');
 
-      applyVideoSlotMirror(slotA, clipA, getSlideTransformForType(type, progress, false), '');
-      applyVideoSlotMirror(slotB, clipB, getSlideTransformForType(type, progress, true), '');
+      applyOverlapTransitionPreview(slotA, slotB, clipA, clipB, type, progress);
 
       const elapsedA = Math.max(0, timelineSec - (clipA.timelineStartFrame || 0) / FPS);
       const elapsedB = Math.max(0, timelineSec - (clipB.timelineStartFrame || 0) / FPS);
@@ -11444,6 +11821,8 @@
       setPreviewClipBadge(`${srcA?.name || 'Clip A'} ⇄ ${srcB?.name || 'Clip B'} • ${getTransitionDisplayLabel(type)}`);
       if (state.lastRenderedColorClipId !== clipA.id) renderColorGradingPanel();
     } else if (speedInfo) {
+      clearSlotTransitionVisuals('A');
+      clearSlotTransitionVisuals('B');
       if (el.previewStage) el.previewStage.style.background = '';
       state.pendingSwapClipId = null;
       state.pendingSwapSince = 0;
@@ -11477,6 +11856,8 @@
       setPreviewClipBadge(`${src?.name || 'Clip'} • ${burstLabel}`);
       if (state.lastRenderedColorClipId !== clip.id) renderColorGradingPanel();
     } else if (transInfo) {
+      clearSlotTransitionVisuals('A');
+      clearSlotTransitionVisuals('B');
       if (el.previewStage) el.previewStage.style.background = '';
       state.pendingSwapClipId = null;
       state.pendingSwapSince = 0;
@@ -11524,6 +11905,8 @@
 
       setPreviewClipBadge(`${srcA?.name || 'Clip A'} ⟷ ${srcB?.name || 'Clip B'} • 50/50 Transform`);
     } else if (fadeInfo && fadeInfo.isCenter) {
+      clearSlotTransitionVisuals('A');
+      clearSlotTransitionVisuals('B');
       if (el.previewStage) el.previewStage.style.background = '';
       state.pendingSwapClipId = null;
       state.pendingSwapSince = 0;
@@ -11541,6 +11924,8 @@
 
       setPreviewClipBadge(fadeInfo.color === '#FFFFFF' ? 'Fade White (Center)' : 'Fade Black (Center)');
     } else {
+      clearSlotTransitionVisuals('A');
+      clearSlotTransitionVisuals('B');
       el.videoPlayerA.classList.remove('blending', 'sliding');
       el.videoPlayerB.classList.remove('blending', 'sliding');
 
@@ -11887,7 +12272,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.5.21').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.6.0').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -14915,6 +15300,12 @@
       if (type === 'slide_right') return 'slide_left';
       if (type === 'slide_up') return 'slide_down';
       if (type === 'slide_down') return 'slide_up';
+      if (type === 'whip_left') return 'whip_right';
+      if (type === 'whip_right') return 'whip_left';
+      if (type === 'whip_up') return 'whip_down';
+      if (type === 'whip_down') return 'whip_up';
+      if (type === 'zoom_in') return 'zoom_out';
+      if (type === 'zoom_out') return 'zoom_in';
       return type;
     };
 
@@ -15213,9 +15604,11 @@
         openFxMenuPopover(clickFrame, el.filterLane, e.clientX);
       });
     }
-    if (el.fxAddFogBtn) el.fxAddFogBtn.onclick = () => addVideoFilter('fog', state.fxMenuTargetFrame);
-    if (el.fxAddSepiaBtn) el.fxAddSepiaBtn.onclick = () => addVideoFilter('sepia', state.fxMenuTargetFrame);
-    if (el.fxAddBwBtn) el.fxAddBwBtn.onclick = () => addVideoFilter('bw', state.fxMenuTargetFrame);
+    if (el.fxMenuPopover) {
+      Array.from(el.fxMenuPopover.querySelectorAll('[data-filter-type]')).forEach((btn) => {
+        btn.onclick = () => addVideoFilter(btn.dataset.filterType, state.fxMenuTargetFrame);
+      });
+    }
     if (el.fxCtxDeleteBtn) {
       el.fxCtxDeleteBtn.onclick = () => {
         const fid = state.fxContextFilterId;

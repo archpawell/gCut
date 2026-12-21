@@ -22,18 +22,35 @@ const AUDIO_TRACK_KEYS = ['track0', 'track2', 'track3', 'track4'];
 const ALL_TRACK_KEYS = ['track1', 'track0', 'track2', 'track3', 'track4'];
 const FADE_TRANSITIONS = new Set(['fade_black', 'fade_white']);
 const SLIDE_TRANSITIONS = new Set(['slide_left', 'slide_right', 'slide_up', 'slide_down']);
+const WHIP_TRANSITIONS = new Set(['whip_left', 'whip_right', 'whip_up', 'whip_down']);
+const ZOOM_TRANSITIONS = new Set(['zoom_in', 'zoom_out']);
+const XFADE_TRANSITIONS_MAP = {
+  dissolve: 'fade',
+  circle_open: 'circleopen',
+  circle_close: 'circleclose',
+  radial: 'radial',
+  pixelize: 'pixelize',
+  squeeze: 'squeezeh',
+};
+const OVERLAP_TRANSITIONS = new Set([
+  ...SLIDE_TRANSITIONS,
+  ...WHIP_TRANSITIONS,
+  ...ZOOM_TRANSITIONS,
+  'glitch',
+  ...Object.keys(XFADE_TRANSITIONS_MAP),
+]);
 const ALLOWED_TRACK_TRANSITIONS = new Set([
   'transform',
-  'fade_black',
-  'fade_white',
-  'slide_left',
-  'slide_right',
-  'slide_up',
-  'slide_down',
   'fast_forward',
   'fast_backward',
+  ...FADE_TRANSITIONS,
+  ...OVERLAP_TRANSITIONS,
 ]);
-const ALLOWED_VIDEO_FILTERS = new Set(['fog', 'sepia', 'bw']);
+const ALLOWED_VIDEO_FILTERS = new Set([
+  'fog', 'sepia', 'bw',
+  'shake', 'halo', 'chromatic', 'vhs', 'retro_dv', 'film_grain',
+  'vignette', 'blur', 'blur_io', 'light_leak', 'film_dust', 'strobe',
+]);
 const ALLOWED_TARGET_FPS = new Set([24, 48]);
 const ALLOWED_INTERP_ENGINES = new Set(['ffmpeg', 'rife']);
 const ALLOWED_FORCED_48_MODES = new Set(['ffmpeg', 'rife', 'keep24']);
@@ -1407,7 +1424,7 @@ function getTransitionNetDelta(trans) {
   const r = Math.max(1, Math.round(Number(typeof trans === 'object' ? trans.rampFrames : 1) || 1));
   if (transType === 'transform') return -1;
   if (FADE_TRANSITIONS.has(transType)) return 1;
-  if (SLIDE_TRANSITIONS.has(transType)) return -r;
+  if (OVERLAP_TRANSITIONS.has(transType)) return -r;
   if (transType === 'fast_forward') return -6 * r;
   if (transType === 'fast_backward') return r;
   return 0;
@@ -1472,12 +1489,13 @@ function resolveTrack1LayoutAndTransitions(track1, rawTransitions) {
         type: cType,
         rampFrames: Math.max(1, rf > 0 ? rf : 1),
       });
-    } else if (SLIDE_TRANSITIONS.has(cType) && a.durationFrames >= 4 && b.durationFrames >= 4) {
+    } else if (OVERLAP_TRANSITIONS.has(cType) && a.durationFrames >= 4 && b.durationFrames >= 4) {
+      const defR = WHIP_TRANSITIONS.has(cType) || cType === 'glitch' ? 8 : ZOOM_TRANSITIONS.has(cType) ? 10 : 12;
       junctionRaw.push({
         fromClipId: a.id,
         toClipId: b.id,
         type: cType,
-        rampFrames: Math.max(2, Math.min(48, rf > 0 ? rf : 12)),
+        rampFrames: Math.max(2, Math.min(48, rf > 0 ? rf : defR)),
       });
     } else if (cType === 'fast_forward' && a.durationFrames >= 9 && b.durationFrames >= 9) {
       junctionRaw.push({
@@ -1528,7 +1546,7 @@ function resolveTrack1LayoutAndTransitions(track1, rawTransitions) {
     let bReservedRight = b.rightTransitionFrames;
     if (bNext) {
       if (FADE_TRANSITIONS.has(bNext.type)) bReservedRight = 1;
-      else if (SLIDE_TRANSITIONS.has(bNext.type)) bReservedRight = 2;
+      else if (OVERLAP_TRANSITIONS.has(bNext.type)) bReservedRight = 2;
       else if (bNext.type === 'fast_forward') bReservedRight = 8;
     }
     const availA = a.durationFrames - 1 - a.leftTransitionFrames;
@@ -1544,7 +1562,7 @@ function resolveTrack1LayoutAndTransitions(track1, rawTransitions) {
       ramp = Math.max(1, Math.min(t.rampFrames, maxRamp));
       a.rightTransitionFrames = ramp;
       b.leftTransitionFrames = ramp;
-    } else if (SLIDE_TRANSITIONS.has(tType)) {
+    } else if (OVERLAP_TRANSITIONS.has(tType)) {
       const maxRamp = Math.min(48, availA, availB);
       if (maxRamp < 2) {
         resolvedTransitions.push(null);
@@ -2753,7 +2771,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.5.21',
+    version: '1.6.0',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -2761,7 +2779,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.5.21').replace(/^v/i, '').trim() || '1.5.21';
+        const version = String(data.version || '1.6.0').replace(/^v/i, '').trim() || '1.6.0';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -5794,7 +5812,14 @@ function sliceFiltersForWindow(normFilters, windowStartFrame, windowEndFrame) {
     const sF = Math.max(0, flt.startFrame - windowStartFrame);
     const eF = Math.min(chunkFrames, flt.startFrame + flt.durationFrames - windowStartFrame);
     if (eF <= sF) continue;
-    localFilters.push({ type: flt.type, opacity: op, startFrame: sF, endFrame: eF });
+    localFilters.push({
+      type: flt.type,
+      opacity: op,
+      startFrame: sF,
+      endFrame: eF,
+      origStartFrame: flt.startFrame - windowStartFrame,
+      origDurationFrames: Math.max(1, flt.durationFrames),
+    });
   }
   return localFilters;
 }
@@ -5836,6 +5861,8 @@ function computeExportChunkHash(encodingSig, chunkDurationFrames, chunkClips, ch
     opacity: f.opacity,
     startFrame: f.startFrame,
     endFrame: f.endFrame,
+    origStartFrame: f.origStartFrame !== undefined ? f.origStartFrame : f.startFrame,
+    origDurationFrames: f.origDurationFrames !== undefined ? f.origDurationFrames : Math.max(1, f.endFrame - f.startFrame),
   }));
   const audioSig = localAudioJobs.map((aj) => {
     const srcPath = aj.source?.path || '';
@@ -6130,25 +6157,66 @@ function buildSegmentFfmpegSpec({
           `color=c=${fadeColor}:s=${outW}x${outH}:r=${outFps}:d=0.1,trim=start_frame=0:end_frame=${fpsMult},setpts=PTS-STARTPTS,setsar=1,format=yuv420p[vcenter_${i}]`
         );
         vConcatPads.push(`[v_right_${i}]`, `[vcenter_${i}]`);
-      } else if (nextTrans && SLIDE_TRANSITIONS.has(nextTrans.type)) {
+      } else if (nextTrans && OVERLAP_TRANSITIONS.has(nextTrans.type)) {
         const nFrames = nextTrans.rampFrames * fpsMult;
-        const d1 = nFrames + 1;
-        const easeExpr = `if(lt((n+1)/${d1},0.5),4*pow((n+1)/${d1},3),1-pow(-2*(n+1)/${d1}+2,3)/2)`;
-        if (nextTrans.type === 'slide_left') {
+        const durSec = (nFrames / outFps).toFixed(6);
+        const ntType = nextTrans.type;
+        if (SLIDE_TRANSITIONS.has(ntType) || WHIP_TRANSITIONS.has(ntType)) {
+          const d1 = nFrames + 1;
+          const easeExpr = `if(lt((n+1)/${d1},0.5),4*pow((n+1)/${d1},3),1-pow(-2*(n+1)/${d1}+2,3)/2)`;
+          const isWhip = WHIP_TRANSITIONS.has(ntType);
+          const baseDir = isWhip ? ntType.replace('whip_', 'slide_') : ntType;
+          const blurTail = isWhip
+            ? baseDir === 'slide_left' || baseDir === 'slide_right'
+              ? `,avgblur=sizeX=${Math.max(6, Math.min(48, Math.floor(outW / 48)))}:sizeY=1`
+              : `,avgblur=sizeX=1:sizeY=${Math.max(6, Math.min(48, Math.floor(outH / 32)))}`
+            : '';
+          if (baseDir === 'slide_left') {
+            filterLines.push(
+              `[v_right_${i}][v_left_${i + 1}]hstack=inputs=2,crop=w=${outW}:h=${outH}:x='${outW}*(${easeExpr})':y=0${blurTail},setpts=PTS-STARTPTS,format=yuv420p[vtrans_${i}]`
+            );
+          } else if (baseDir === 'slide_right') {
+            filterLines.push(
+              `[v_left_${i + 1}][v_right_${i}]hstack=inputs=2,crop=w=${outW}:h=${outH}:x='${outW}*(1-(${easeExpr}))':y=0${blurTail},setpts=PTS-STARTPTS,format=yuv420p[vtrans_${i}]`
+            );
+          } else if (baseDir === 'slide_up') {
+            filterLines.push(
+              `[v_right_${i}][v_left_${i + 1}]vstack=inputs=2,crop=w=${outW}:h=${outH}:x=0:y='${outH}*(${easeExpr})'${blurTail},setpts=PTS-STARTPTS,format=yuv420p[vtrans_${i}]`
+            );
+          } else {
+            filterLines.push(
+              `[v_left_${i + 1}][v_right_${i}]vstack=inputs=2,crop=w=${outW}:h=${outH}:x=0:y='${outH}*(1-(${easeExpr}))'${blurTail},setpts=PTS-STARTPTS,format=yuv420p[vtrans_${i}]`
+            );
+          }
+        } else if (ntType === 'zoom_in') {
           filterLines.push(
-            `[v_right_${i}][v_left_${i + 1}]hstack=inputs=2,crop=w=${outW}:h=${outH}:x='${outW}*(${easeExpr})':y=0,setpts=PTS-STARTPTS[vtrans_${i}]`
+            `[v_right_${i}][v_left_${i + 1}]xfade=transition=zoomin:duration=${durSec}:offset=0,` +
+            `tpad=stop_mode=clone:stop=2,fps=${outFps},trim=start_frame=0:end_frame=${nFrames},` +
+            `setpts=PTS-STARTPTS,format=yuv420p[vtrans_${i}]`
           );
-        } else if (nextTrans.type === 'slide_right') {
+        } else if (ntType === 'zoom_out') {
+          filterLines.push(`[v_left_${i + 1}]reverse,setpts=PTS-STARTPTS[vz_b_${i}]`);
+          filterLines.push(`[v_right_${i}]reverse,setpts=PTS-STARTPTS[vz_a_${i}]`);
           filterLines.push(
-            `[v_left_${i + 1}][v_right_${i}]hstack=inputs=2,crop=w=${outW}:h=${outH}:x='${outW}*(1-(${easeExpr}))':y=0,setpts=PTS-STARTPTS[vtrans_${i}]`
+            `[vz_b_${i}][vz_a_${i}]xfade=transition=zoomin:duration=${durSec}:offset=0,` +
+            `tpad=stop_mode=clone:stop=2,fps=${outFps},trim=start_frame=0:end_frame=${nFrames},` +
+            `reverse,setpts=PTS-STARTPTS,format=yuv420p[vtrans_${i}]`
           );
-        } else if (nextTrans.type === 'slide_up') {
+        } else if (ntType === 'glitch') {
+          const sx = Math.max(6, Math.floor(outW / 120));
+          const sy = Math.max(2, Math.floor(outH / 320));
           filterLines.push(
-            `[v_right_${i}][v_left_${i + 1}]vstack=inputs=2,crop=w=${outW}:h=${outH}:x=0:y='${outH}*(${easeExpr})',setpts=PTS-STARTPTS[vtrans_${i}]`
+            `[v_right_${i}][v_left_${i + 1}]xfade=transition=hlslice:duration=${durSec}:offset=0,` +
+            `tpad=stop_mode=clone:stop=2,fps=${outFps},trim=start_frame=0:end_frame=${nFrames},` +
+            `setpts=PTS-STARTPTS,format=gbrp,rgbashift=rh=-${sx}:bh=${sx}:rv=${sy}:bv=-${sy},` +
+            `noise=alls=18:allf=t+u,eq=contrast=1.15:saturation=1.22,format=yuv420p[vtrans_${i}]`
           );
         } else {
+          const xfName = XFADE_TRANSITIONS_MAP[ntType] || 'fade';
           filterLines.push(
-            `[v_left_${i + 1}][v_right_${i}]vstack=inputs=2,crop=w=${outW}:h=${outH}:x=0:y='${outH}*(1-(${easeExpr}))',setpts=PTS-STARTPTS[vtrans_${i}]`
+            `[v_right_${i}][v_left_${i + 1}]xfade=transition=${xfName}:duration=${durSec}:offset=0,` +
+            `tpad=stop_mode=clone:stop=2,fps=${outFps},trim=start_frame=0:end_frame=${nFrames},` +
+            `setpts=PTS-STARTPTS,format=yuv420p[vtrans_${i}]`
           );
         }
         vConcatPads.push(`[vtrans_${i}]`);
@@ -6167,8 +6235,11 @@ function buildSegmentFfmpegSpec({
     }
   }
 
-  const filterByOp = { fog: new Map(), sepia: new Map(), bw: new Map() };
+  const filterByOp = {};
+  for (const k of ALLOWED_VIDEO_FILTERS) filterByOp[k] = new Map();
+  const blurIoSegments = [];
   for (const flt of localFilters) {
+    if (!ALLOWED_VIDEO_FILTERS.has(flt.type)) continue;
     const op = Number.isFinite(flt.opacity) ? flt.opacity : 100;
     if (op <= 0) continue;
     const sF = Math.max(0, flt.startFrame);
@@ -6176,13 +6247,18 @@ function buildSegmentFfmpegSpec({
     if (eF <= sF) continue;
     const t0 = sF / FPS;
     const t1 = Math.max(t0 + 0.001, (eF - 0.05) / FPS);
-    if (!filterByOp[flt.type].has(op)) filterByOp[flt.type].set(op, []);
-    filterByOp[flt.type].get(op).push(`between(t,${t0.toFixed(6)},${t1.toFixed(6)})`);
+    const segExpr = `between(t,${t0.toFixed(6)},${t1.toFixed(6)})`;
+    if (flt.type === 'blur_io') {
+      const origSf = flt.origStartFrame !== undefined ? flt.origStartFrame : sF;
+      const origDf = Math.max(1, flt.origDurationFrames !== undefined ? flt.origDurationFrames : eF - sF);
+      blurIoSegments.push({ op, segExpr, tOrig0: origSf / FPS, origDur: origDf / FPS });
+    } else {
+      if (!filterByOp[flt.type].has(op)) filterByOp[flt.type].set(op, []);
+      filterByOp[flt.type].get(op).push(segExpr);
+    }
   }
-  const sepiaByOp = filterByOp.sepia;
-  const bwByOp = filterByOp.bw;
-  const fogByOp = filterByOp.fog;
-  const hasAnyFilter = sepiaByOp.size > 0 || bwByOp.size > 0 || fogByOp.size > 0;
+  const hasAnyFilter =
+    blurIoSegments.length > 0 || Object.values(filterByOp).some((m) => m.size > 0);
   const vConcatOut = hasAnyFilter ? '[vout_raw]' : '[vout]';
 
   if (vConcatPads.length === 1) {
@@ -6193,7 +6269,7 @@ function buildSegmentFfmpegSpec({
 
   if (hasAnyFilter) {
     const fxChain = [];
-    for (const [op, exprs] of sepiaByOp.entries()) {
+    for (const [op, exprs] of filterByOp.sepia.entries()) {
       const expr = exprs.join('+');
       if (op === 100) {
         fxChain.push(`colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131:0:enable='${expr}'`);
@@ -6211,7 +6287,7 @@ function buildSegmentFfmpegSpec({
         fxChain.push(`colorchannelmixer=${rr}:${rg}:${rb}:0:${gr}:${gg}:${gb}:0:${br}:${bg}:${bb}:0:enable='${expr}'`);
       }
     }
-    for (const [op, exprs] of bwByOp.entries()) {
+    for (const [op, exprs] of filterByOp.bw.entries()) {
       const expr = exprs.join('+');
       if (op === 100) {
         fxChain.push(`hue=s=0:enable='${expr}'`);
@@ -6219,7 +6295,7 @@ function buildSegmentFfmpegSpec({
         fxChain.push(`hue=s=${Math.max(0, 1 - op / 100).toFixed(2)}:enable='${expr}'`);
       }
     }
-    for (const [op, exprs] of fogByOp.entries()) {
+    for (const [op, exprs] of filterByOp.fog.entries()) {
       const expr = exprs.join('+');
       const p = op / 100;
       if (op === 100) {
@@ -6230,29 +6306,209 @@ function buildSegmentFfmpegSpec({
         );
       }
     }
-    if (fogByOp.size > 0) {
-      filterLines.push(`[vout_raw]${fxChain.join(',')},format=yuv420p[v_fog_base_0]`);
-      const fogItems = Array.from(fogByOp.entries());
-      fogItems.forEach(([op, exprs], k) => {
-        const expr = exprs.join('+');
-        const p = op / 100;
-        const veilPad = k === 0 ? 'v_fog_veil' : `v_fog_veil_${k}`;
-        const inPad = `v_fog_base_${k}`;
-        const outPad = k === fogItems.length - 1 ? 'vout' : `v_fog_base_${k + 1}`;
-        const alphaExpr =
-          op === 100
-            ? `clip(255*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,165)`
-            : `clip(255*${p.toFixed(4)}*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,${Math.max(1, Math.round(165 * p))})`;
+    for (const [op, exprs] of filterByOp.vignette.entries()) {
+      const expr = exprs.join('+');
+      const p = op / 100;
+      fxChain.push(`vignette=angle=${(0.25 + 0.70 * p).toFixed(3)}:mode=forward:enable='${expr}'`);
+    }
+    for (const [op, exprs] of filterByOp.film_grain.entries()) {
+      const expr = exprs.join('+');
+      const p = op / 100;
+      fxChain.push(`noise=alls=${Math.max(2, Math.round(24 * p))}:allf=t+u:enable='${expr}'`);
+    }
+    for (const [op, exprs] of filterByOp.blur.entries()) {
+      const expr = exprs.join('+');
+      const p = op / 100;
+      const sigma = Math.max(0.8, 12.0 * p * (outW / 1920.0));
+      fxChain.push(`gblur=sigma=${sigma.toFixed(2)}:steps=2:enable='${expr}'`);
+    }
+    for (const [op, exprs] of filterByOp.chromatic.entries()) {
+      const expr = exprs.join('+');
+      const p = op / 100;
+      const dx = Math.max(2, Math.round((outW / 140.0) * p));
+      const dy = Math.max(1, Math.round((outH / 360.0) * p));
+      fxChain.push(`format=gbrp,rgbashift=rh=-${dx}:bh=${dx}:rv=${dy}:bv=-${dy}:enable='${expr}',format=yuv420p`);
+    }
+    for (const [op, exprs] of filterByOp.retro_dv.entries()) {
+      const expr = exprs.join('+');
+      const p = op / 100;
+      const dvDx = Math.max(1, Math.round((outW / 380.0) * p));
+      fxChain.push(
+        `format=gbrp,rgbashift=rh=-${dvDx}:bh=${dvDx}:enable='${expr}',format=yuv420p,` +
+        `eq=contrast=${(1 + 0.12 * p).toFixed(3)}:saturation=${(1 + 0.14 * p).toFixed(3)}:gamma_r=${(1 + 0.08 * p).toFixed(3)}:gamma_b=${(1 - 0.06 * p).toFixed(3)}:enable='${expr}',` +
+        `unsharp=5:5:${(0.80 * p).toFixed(2)}:3:3:0.0:enable='${expr}',` +
+        `noise=alls=${Math.max(2, Math.round(11 * p))}:allf=t+u:enable='${expr}',` +
+        `vignette=angle=${(0.32 * p).toFixed(3)}:enable='${expr}'`
+      );
+    }
+    for (const [op, exprs] of filterByOp.strobe.entries()) {
+      const expr = exprs.join('+');
+      const p = op / 100;
+      fxChain.push(
+        `eq=eval=frame:brightness='${(0.55 * p).toFixed(3)}*pow(max(0,sin(2*PI*t*4)),4)':` +
+        `contrast='1+${(0.25 * p).toFixed(3)}*pow(max(0,sin(2*PI*t*4)),4)':enable='${expr}'`
+      );
+    }
+
+    const fxStages = [];
+    if (fxChain.length > 0) {
+      const chainStr = fxChain.join(',');
+      fxStages.push((inp, outp) => filterLines.push(`[${inp}]${chainStr},format=yuv420p[${outp}]`));
+    }
+
+    Array.from(filterByOp.fog.entries()).forEach(([op, exprs], k) => {
+      const expr = exprs.join('+');
+      const p = op / 100;
+      const veilPad = k === 0 ? 'v_fog_veil' : `v_fog_veil_${k}`;
+      const alphaExpr =
+        op === 100
+          ? `clip(255*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,165)`
+          : `clip(255*${p.toFixed(4)}*(0.14+0.34*min(1,hypot((X/W-0.5)*2,(Y/H-0.38)*2))+0.32*pow(Y/H,1.6)),0,${Math.max(1, Math.round(165 * p))})`;
+      fxStages.push((inp, outp) => {
         filterLines.push(
           `color=c=black@0.0:s=160x90:r=${outFps}:d=0.1,format=rgba,` +
           `geq=r='220':g='232':b='244':a='${alphaExpr}',` +
-          `trim=start_frame=0:end_frame=1,scale=${outW}:${outH}:flags=bilinear[${veilPad}]`
+          `trim=start_frame=0:end_frame=1,scale=${outW}:${outH}:flags=bilinear,setsar=1[${veilPad}]`
         );
-        filterLines.push(`[${inPad}][${veilPad}]overlay=0:0:repeatlast=1:enable='${expr}',format=yuv420p[${outPad}]`);
+        filterLines.push(`[${inp}][${veilPad}]overlay=0:0:repeatlast=1:enable='${expr}',format=yuv420p[${outp}]`);
       });
-    } else {
-      filterLines.push(`[vout_raw]${fxChain.join(',')},format=yuv420p[vout]`);
-    }
+    });
+
+    Array.from(filterByOp.halo.entries()).forEach(([op, exprs], k) => {
+      const expr = exprs.join('+');
+      const p = op / 100;
+      const sigma = Math.max(4.0, 22.0 * (outW / 1920.0));
+      fxStages.push((inp, outp) => {
+        const bp = `vfx_hb_${k}`;
+        const hp = `vfx_hh_${k}`;
+        const gp = `vfx_hg_${k}`;
+        filterLines.push(`[${inp}]split=2[${bp}][${hp}]`);
+        filterLines.push(
+          `[${hp}]lutyuv=y='if(gt(val,165),(val-165)*2.4,0)':u=128:v=128:enable='${expr}',` +
+          `gblur=sigma=${sigma.toFixed(2)}:steps=2:enable='${expr}'[${gp}]`
+        );
+        filterLines.push(
+          `[${bp}][${gp}]blend=all_mode=screen:all_opacity=${(0.85 * p).toFixed(3)}:enable='${expr}',format=yuv420p[${outp}]`
+        );
+      });
+    });
+
+    Array.from(filterByOp.shake.entries()).forEach(([op, exprs], k) => {
+      const expr = exprs.join('+');
+      const p = op / 100;
+      const margin = Math.max(8, Math.floor(Math.round(outW * 0.035 * p) / 2) * 2);
+      const amp = Math.max(2, margin - 2);
+      const sw = outW + 2 * margin;
+      const sh = outH + 2 * margin;
+      fxStages.push((inp, outp) => {
+        const bp = `vfx_skb_${k}`;
+        const sp = `vfx_sks_${k}`;
+        const cp = `vfx_skc_${k}`;
+        filterLines.push(`[${inp}]split=2[${bp}][${sp}]`);
+        filterLines.push(
+          `[${sp}]scale=${sw}:${sh}:flags=bilinear,` +
+          `crop=w=${outW}:h=${outH}:x='${margin}+${amp}*(0.65*sin(t*37)+0.35*cos(t*61))':` +
+          `y='${margin}+${amp}*(0.65*cos(t*43)+0.35*sin(t*71))',setsar=1[${cp}]`
+        );
+        filterLines.push(`[${bp}][${cp}]overlay=0:0:enable='${expr}',format=yuv420p[${outp}]`);
+      });
+    });
+
+    Array.from(filterByOp.vhs.entries()).forEach(([op, exprs], k) => {
+      const expr = exprs.join('+');
+      const p = op / 100;
+      const vdx = Math.max(2, Math.round((outW / 320.0) * p));
+      const slA = Math.max(12, Math.round(95 * p));
+      fxStages.push((inp, outp) => {
+        const bp = `vfx_vb_${k}`;
+        const sp = `vfx_vs_${k}`;
+        const s1 = `vfx_v1_${k}`;
+        const sl = `vfx_vsl_${k}`;
+        const s2 = `vfx_v2_${k}`;
+        filterLines.push(`[${inp}]split=2[${bp}][${sp}]`);
+        filterLines.push(
+          `[${sp}]eq=contrast=${(1 - 0.08 * p).toFixed(3)}:saturation=${(1 - 0.18 * p).toFixed(3)}:brightness=${(0.03 * p).toFixed(3)}:enable='${expr}',` +
+          `format=gbrp,rgbashift=rh=-${vdx}:bh=${vdx}:rv=1:bv=-1:enable='${expr}',format=yuv420p,` +
+          `noise=alls=${Math.max(4, Math.round(20 * p))}:allf=t+u:enable='${expr}'[${s1}]`
+        );
+        filterLines.push(
+          `color=c=black@0.0:s=16x${outH}:r=${outFps}:d=0.1,format=rgba,` +
+          `geq=r='0':g='0':b='0':a='if(eq(mod(Y,4),0),${slA},0)',` +
+          `trim=start_frame=0:end_frame=1,scale=${outW}:${outH}:flags=neighbor,setsar=1[${sl}]`
+        );
+        filterLines.push(`[${s1}][${sl}]overlay=0:0:repeatlast=1[${s2}]`);
+        filterLines.push(`[${bp}][${s2}]overlay=0:0:enable='${expr}',format=yuv420p[${outp}]`);
+      });
+    });
+
+    blurIoSegments.forEach(({ op, segExpr, tOrig0, origDur }, k) => {
+      const p = op / 100;
+      const sigma = Math.max(1.0, 14.0 * p * (outW / 1920.0));
+      fxStages.push((inp, outp) => {
+        const oPad = `vfx_bio_o_${k}`;
+        const bPad = `vfx_bio_b_${k}`;
+        const gPad = `vfx_bio_g_${k}`;
+        filterLines.push(`[${inp}]split=2[${oPad}][${bPad}]`);
+        filterLines.push(`[${bPad}]gblur=sigma=${sigma.toFixed(2)}:steps=2:enable='${segExpr}'[${gPad}]`);
+        filterLines.push(
+          `[${oPad}][${gPad}]blend=all_expr='A*(1-sin(PI*clip((T-(${tOrig0.toFixed(6)}))/${origDur.toFixed(6)},0,1)))+` +
+          `B*sin(PI*clip((T-(${tOrig0.toFixed(6)}))/${origDur.toFixed(6)},0,1))':enable='${segExpr}',format=yuv420p[${outp}]`
+        );
+      });
+    });
+
+    const loopFrames = 2 * outFps;
+    Array.from(filterByOp.light_leak.entries()).forEach(([op, exprs], k) => {
+      const expr = exprs.join('+');
+      const p = op / 100;
+      const d1 = '((X/W-0.12-0.10*sin(PI*T))*(X/W-0.12-0.10*sin(PI*T))/0.09+(Y/H-0.45)*(Y/H-0.45)/0.35)';
+      const d2 = '((X/W-0.88+0.08*cos(PI*T))*(X/W-0.88+0.08*cos(PI*T))/0.08+(Y/H-0.55)*(Y/H-0.55)/0.35)';
+      fxStages.push((inp, outp) => {
+        const llp = `vfx_ll_${k}`;
+        filterLines.push(
+          `color=c=black:s=96x54:r=${outFps}:d=2,format=gbrp,` +
+          `geq=r='clip(255*(0.85*exp(-${d1})+0.55*exp(-${d2})),0,255)':` +
+          `g='clip(255*(0.38*exp(-${d1})+0.18*exp(-${d2})),0,255)':` +
+          `b='clip(255*(0.10*exp(-${d1})+0.45*exp(-${d2})),0,255)',` +
+          `trim=start_frame=0:end_frame=${loopFrames},loop=loop=-1:size=${loopFrames}:start=0,` +
+          `scale=${outW}:${outH}:flags=bilinear,setsar=1,format=yuv420p[${llp}]`
+        );
+        filterLines.push(
+          `[${inp}][${llp}]blend=all_mode=screen:all_opacity=${(0.78 * p).toFixed(3)}:shortest=1:enable='${expr}',format=yuv420p[${outp}]`
+        );
+      });
+    });
+
+    Array.from(filterByOp.film_dust.entries()).forEach(([op, exprs], k) => {
+      const expr = exprs.join('+');
+      const p = op / 100;
+      fxStages.push((inp, outp) => {
+        const d1 = `vfx_fd1_${k}`;
+        const d2 = `vfx_fd2_${k}`;
+        const ds = `vfx_fds_${k}`;
+        const dr = `vfx_fdr_${k}`;
+        const dust = `vfx_fd_${k}`;
+        filterLines.push(
+          `color=c=black:s=320x180:r=${outFps}:d=2,format=gray,noise=alls=100:allf=t+u,split=2[${d1}][${d2}]`
+        );
+        filterLines.push(`[${d1}]lutyuv=y='if(gt(val,250),235,0)'[${ds}]`);
+        filterLines.push(`[${d2}]lutyuv=y='if(gt(val,253),220,0)',avgblur=sizeX=1:sizeY=18[${dr}]`);
+        filterLines.push(
+          `[${ds}][${dr}]blend=all_mode=lighten,trim=start_frame=0:end_frame=${loopFrames},` +
+          `loop=loop=-1:size=${loopFrames}:start=0,scale=${outW}:${outH}:flags=bilinear,setsar=1,format=yuv420p[${dust}]`
+        );
+        filterLines.push(
+          `[${inp}][${dust}]blend=all_mode=screen:all_opacity=${(0.65 * p).toFixed(3)}:shortest=1:enable='${expr}',format=yuv420p[${outp}]`
+        );
+      });
+    });
+
+    let curPad = 'vout_raw';
+    fxStages.forEach((fnStage, idxS) => {
+      const nxtPad = idxS === fxStages.length - 1 ? 'vout' : `vfx_s_${idxS}`;
+      fnStage(curPad, nxtPad);
+      curPad = nxtPad;
+    });
   }
 
   const aSegPads = [];

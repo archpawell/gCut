@@ -1,11 +1,22 @@
 {
-  "version": "1.5.21",
+  "version": "1.6.0",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.6.0",
+      "type": "minor",
+      "date": "2026-12-21",
+      "title": "Tier 1 CapCut-Style Transitions & Video FX Pack (Native Local FFmpeg)",
+      "changes": [
+        "Added 13 new native FFmpeg transitions with live browser previews: Pull In / Pull Out (Zoom Cut), 4-direction Whip Pan (motion-blurred slide), Glitch / RGB Cut, Cross Dissolve, Circle Open / Circle Close, Radial, Pixelize, and Squeeze",
+        "Added 12 new FX Track video filters with live browser previews and 0%–100% intensity control: Camera / Beat Shake, Halo / Dreamy Glow (Bloom), Chromatic Aberration (RGB Split), Retro VHS, Retro DV, Film Grain, Vignette, Gaussian / Lens Blur, Blur In-Out, Light Leaks / Film Burn, Film Dust & Scratches, and Strobe / Flash Pulse",
+        "Updated local Material Symbols Rounded icon font bundle to 108 icons (~28 KB) for the new transition options"
+      ]
+    },
     {
       "version": "1.5.21",
       "type": "tiny",

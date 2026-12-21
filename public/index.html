@@ -11,8 +11,8 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&display=swap"
     rel="stylesheet"
   />
-  <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261221b" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=20261221b" />
+  <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261221c" crossorigin />
+  <link rel="stylesheet" href="/styles.css?v=20261221c" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -30,7 +30,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.5.21</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.6.0</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -194,6 +194,7 @@
                 </div>
                 <audio id="sourceAudioPlayer" preload="auto"></audio>
                 <div id="previewFilterOverlay" class="preview-filter-overlay"></div>
+                <canvas id="previewFxCanvas" class="preview-fx-canvas hidden" width="320" height="180"></canvas>
                 <div id="previewTransitionOverlay" class="preview-transition-overlay"></div>
                 <div id="previewEmptyOverlay" class="preview-empty">
                   <span class="material-symbols-rounded">videocam_off</span>
@@ -455,9 +456,21 @@
               <label class="ctrl-label">
                 <span>Filter Type</span>
                 <select id="filterTypeSelect" class="select-sm">
-                  <option value="fog">Fog</option>
+                  <option value="fog">Fog (Mist Veil)</option>
                   <option value="sepia">Sepia</option>
                   <option value="bw">Black &amp; White</option>
+                  <option value="vignette">Vignette</option>
+                  <option value="shake">Camera / Beat Shake</option>
+                  <option value="halo">Halo / Dreamy Glow</option>
+                  <option value="chromatic">Chromatic Aberration</option>
+                  <option value="vhs">Retro VHS</option>
+                  <option value="retro_dv">Retro DV</option>
+                  <option value="film_grain">Film Grain</option>
+                  <option value="blur">Gaussian / Lens Blur</option>
+                  <option value="blur_io">Blur In-Out</option>
+                  <option value="light_leak">Light Leaks / Film Burn</option>
+                  <option value="film_dust">Film Dust &amp; Scratches</option>
+                  <option value="strobe">Strobe / Flash Pulse</option>
                 </select>
               </label>
               <label class="ctrl-label" title="Filter intensity / transparency (0% = off, 100% = full effect, 5% step)">
@@ -1081,6 +1094,13 @@
           <small id="transOptTransformHint">Blends last &amp; first frame (-1f duration)</small>
         </span>
       </button>
+      <button type="button" id="transOptDissolveBtn" class="transition-opt-btn" data-transition-type="dissolve">
+        <span class="material-symbols-rounded">transition_dissolve</span>
+        <span class="transition-opt-text">
+          <strong>Cross Dissolve</strong>
+          <small class="transition-opt-hint">Smooth crossfade</small>
+        </span>
+      </button>
       <button type="button" id="transOptFadeBlackBtn" class="transition-opt-btn" data-transition-type="fade_black">
         <span class="material-symbols-rounded">contrast</span>
         <span class="transition-opt-text">
@@ -1095,6 +1115,99 @@
           <small id="transOptFadeWhiteHint">Symmetrical ramp + 1f white (+1f duration)</small>
         </span>
       </button>
+      <div class="transition-section-label">Zoom Cut (CapCut)</div>
+      <div class="transition-grid-2">
+        <button type="button" class="transition-opt-btn" data-transition-type="zoom_in">
+          <span class="material-symbols-rounded">zoom_in</span>
+          <span class="transition-opt-text">
+            <strong>Pull In</strong>
+            <small class="transition-opt-hint">Zoom push</small>
+          </span>
+        </button>
+        <button type="button" class="transition-opt-btn" data-transition-type="zoom_out">
+          <span class="material-symbols-rounded">zoom_out</span>
+          <span class="transition-opt-text">
+            <strong>Pull Out</strong>
+            <small class="transition-opt-hint">Zoom pull</small>
+          </span>
+        </button>
+      </div>
+      <div class="transition-section-label">Whip Pan (Motion Blur)</div>
+      <div class="transition-grid-2">
+        <button type="button" class="transition-opt-btn" data-transition-type="whip_left">
+          <span class="material-symbols-rounded">keyboard_double_arrow_left</span>
+          <span class="transition-opt-text">
+            <strong>Whip Left</strong>
+            <small class="transition-opt-hint">Blurred left</small>
+          </span>
+        </button>
+        <button type="button" class="transition-opt-btn" data-transition-type="whip_right">
+          <span class="material-symbols-rounded">keyboard_double_arrow_right</span>
+          <span class="transition-opt-text">
+            <strong>Whip Right</strong>
+            <small class="transition-opt-hint">Blurred right</small>
+          </span>
+        </button>
+        <button type="button" class="transition-opt-btn" data-transition-type="whip_up">
+          <span class="material-symbols-rounded">keyboard_double_arrow_up</span>
+          <span class="transition-opt-text">
+            <strong>Whip Up</strong>
+            <small class="transition-opt-hint">Blurred up</small>
+          </span>
+        </button>
+        <button type="button" class="transition-opt-btn" data-transition-type="whip_down">
+          <span class="material-symbols-rounded">keyboard_double_arrow_down</span>
+          <span class="transition-opt-text">
+            <strong>Whip Down</strong>
+            <small class="transition-opt-hint">Blurred down</small>
+          </span>
+        </button>
+      </div>
+      <div class="transition-section-label">Glitch &amp; Shapes (xfade)</div>
+      <div class="transition-grid-2">
+        <button type="button" class="transition-opt-btn" data-transition-type="glitch">
+          <span class="material-symbols-rounded">bolt</span>
+          <span class="transition-opt-text">
+            <strong>Glitch / RGB</strong>
+            <small class="transition-opt-hint">Slice + RGB split</small>
+          </span>
+        </button>
+        <button type="button" class="transition-opt-btn" data-transition-type="circle_open">
+          <span class="material-symbols-rounded">radio_button_unchecked</span>
+          <span class="transition-opt-text">
+            <strong>Circle Open</strong>
+            <small class="transition-opt-hint">Iris expand</small>
+          </span>
+        </button>
+        <button type="button" class="transition-opt-btn" data-transition-type="circle_close">
+          <span class="material-symbols-rounded">adjust</span>
+          <span class="transition-opt-text">
+            <strong>Circle Close</strong>
+            <small class="transition-opt-hint">Iris collapse</small>
+          </span>
+        </button>
+        <button type="button" class="transition-opt-btn" data-transition-type="radial">
+          <span class="material-symbols-rounded">donut_large</span>
+          <span class="transition-opt-text">
+            <strong>Radial</strong>
+            <small class="transition-opt-hint">Clock wipe</small>
+          </span>
+        </button>
+        <button type="button" class="transition-opt-btn" data-transition-type="pixelize">
+          <span class="material-symbols-rounded">grid_on</span>
+          <span class="transition-opt-text">
+            <strong>Pixelize</strong>
+            <small class="transition-opt-hint">Mosaic fade</small>
+          </span>
+        </button>
+        <button type="button" class="transition-opt-btn" data-transition-type="squeeze">
+          <span class="material-symbols-rounded">compress</span>
+          <span class="transition-opt-text">
+            <strong>Squeeze</strong>
+            <small class="transition-opt-hint">Horizontal crush</small>
+          </span>
+        </button>
+      </div>
       <div class="transition-section-label">Slide (Simultaneous Push)</div>
       <div class="transition-grid-2">
         <button type="button" id="transOptSlideLeftBtn" class="transition-opt-btn" data-transition-type="slide_left">
@@ -1161,18 +1274,78 @@
   <!-- Video Filters (FX) Add Menu Popover -->
   <div id="fxMenuPopover" class="fx-menu-popover hidden" role="menu" aria-label="Add Video Filter">
     <div class="fx-menu-header">Add Video Filter (+1.0s)</div>
-    <button id="fxAddFogBtn" type="button" class="context-menu-btn" role="menuitem" data-filter-type="fog">
-      <span class="fx-swatch fx-fog"></span>
-      <span>Fog (Mist Veil)</span>
-    </button>
-    <button id="fxAddSepiaBtn" type="button" class="context-menu-btn" role="menuitem" data-filter-type="sepia">
-      <span class="fx-swatch fx-sepia"></span>
-      <span>Sepia</span>
-    </button>
-    <button id="fxAddBwBtn" type="button" class="context-menu-btn" role="menuitem" data-filter-type="bw">
-      <span class="fx-swatch fx-bw"></span>
-      <span>Black &amp; White</span>
-    </button>
+    <div class="fx-menu-section">Atmosphere &amp; Color</div>
+    <div class="fx-menu-grid">
+      <button id="fxAddFogBtn" type="button" class="context-menu-btn" role="menuitem" data-filter-type="fog">
+        <span class="fx-swatch fx-fog"></span>
+        <span>Fog</span>
+      </button>
+      <button id="fxAddSepiaBtn" type="button" class="context-menu-btn" role="menuitem" data-filter-type="sepia">
+        <span class="fx-swatch fx-sepia"></span>
+        <span>Sepia</span>
+      </button>
+      <button id="fxAddBwBtn" type="button" class="context-menu-btn" role="menuitem" data-filter-type="bw">
+        <span class="fx-swatch fx-bw"></span>
+        <span>B&amp;W</span>
+      </button>
+      <button type="button" class="context-menu-btn" role="menuitem" data-filter-type="vignette">
+        <span class="fx-swatch fx-vignette"></span>
+        <span>Vignette</span>
+      </button>
+    </div>
+    <div class="fx-menu-section">Motion &amp; Flash</div>
+    <div class="fx-menu-grid">
+      <button type="button" class="context-menu-btn" role="menuitem" data-filter-type="shake">
+        <span class="fx-swatch fx-shake"></span>
+        <span>Shake</span>
+      </button>
+      <button type="button" class="context-menu-btn" role="menuitem" data-filter-type="strobe">
+        <span class="fx-swatch fx-strobe"></span>
+        <span>Strobe</span>
+      </button>
+      <button type="button" class="context-menu-btn" role="menuitem" data-filter-type="blur">
+        <span class="fx-swatch fx-blur"></span>
+        <span>Lens Blur</span>
+      </button>
+      <button type="button" class="context-menu-btn" role="menuitem" data-filter-type="blur_io">
+        <span class="fx-swatch fx-blur_io"></span>
+        <span>Blur In-Out</span>
+      </button>
+    </div>
+    <div class="fx-menu-section">Glow &amp; Optical</div>
+    <div class="fx-menu-grid">
+      <button type="button" class="context-menu-btn" role="menuitem" data-filter-type="halo">
+        <span class="fx-swatch fx-halo"></span>
+        <span>Halo Glow</span>
+      </button>
+      <button type="button" class="context-menu-btn" role="menuitem" data-filter-type="chromatic">
+        <span class="fx-swatch fx-chromatic"></span>
+        <span>RGB Split</span>
+      </button>
+      <button type="button" class="context-menu-btn" role="menuitem" data-filter-type="light_leak">
+        <span class="fx-swatch fx-light_leak"></span>
+        <span>Light Leak</span>
+      </button>
+    </div>
+    <div class="fx-menu-section">Retro &amp; Film</div>
+    <div class="fx-menu-grid">
+      <button type="button" class="context-menu-btn" role="menuitem" data-filter-type="vhs">
+        <span class="fx-swatch fx-vhs"></span>
+        <span>Retro VHS</span>
+      </button>
+      <button type="button" class="context-menu-btn" role="menuitem" data-filter-type="retro_dv">
+        <span class="fx-swatch fx-retro_dv"></span>
+        <span>Retro DV</span>
+      </button>
+      <button type="button" class="context-menu-btn" role="menuitem" data-filter-type="film_grain">
+        <span class="fx-swatch fx-film_grain"></span>
+        <span>Film Grain</span>
+      </button>
+      <button type="button" class="context-menu-btn" role="menuitem" data-filter-type="film_dust">
+        <span class="fx-swatch fx-film_dust"></span>
+        <span>Film Dust</span>
+      </button>
+    </div>
   </div>
 
   <!-- Video Filter (FX) Segment Right-Click Context Menu -->
@@ -1815,9 +1988,18 @@
       <filter id="clip-rgb-filter-b" color-interpolation-filters="sRGB">
         <feColorMatrix id="clipRgbMatrixB" type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 1 0" />
       </filter>
+      <filter id="fx-chromatic-filter" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
+        <feColorMatrix in="SourceGraphic" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="rOnly" />
+        <feColorMatrix in="SourceGraphic" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="gOnly" />
+        <feColorMatrix in="SourceGraphic" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="bOnly" />
+        <feOffset id="fxChromaticRedOffset" in="rOnly" dx="-4" dy="1" result="rShift" />
+        <feOffset id="fxChromaticBlueOffset" in="bOnly" dx="4" dy="-1" result="bShift" />
+        <feBlend in="rShift" in2="gOnly" mode="screen" result="rg" />
+        <feBlend in="rg" in2="bShift" mode="screen" />
+      </filter>
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261221b"></script>
+  <script src="/app.js?v=20261221c"></script>
 </body>
 </html>
