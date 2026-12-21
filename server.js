@@ -43,9 +43,12 @@ const ALLOWED_TRACK_TRANSITIONS = new Set([
   'transform',
   'fast_forward',
   'fast_backward',
+  'ai_morph',
   ...FADE_TRANSITIONS,
   ...OVERLAP_TRANSITIONS,
 ]);
+const ALLOWED_MORPH_ENGINES = new Set(['auto', 'rife', 'ffmpeg']);
+const AI_MORPH_CACHE_SCHEMA = 'ai_morph_v1';
 const ALLOWED_VIDEO_FILTERS = new Set([
   'fog', 'sepia', 'bw',
   'shake', 'halo', 'chromatic', 'vhs', 'retro_dv', 'film_grain',
@@ -68,6 +71,7 @@ const TOOL_TMP_UPLOAD_DIR = path.join(os.tmpdir(), 'gcut_tool_uploads');
 const MASTER_TMP_UPLOAD_DIR = path.join(os.tmpdir(), 'gcut_master_uploads');
 const masterJobs = new Map();
 const masterUploads = new Map();
+const aiMorphInflight = new Map();
 
 const MONTAGE_ROOT = path.join(os.homedir(), 'Documents', 'MontageStudio');
 const PROJECTS_ROOT = path.join(MONTAGE_ROOT, 'projects');
@@ -1232,6 +1236,24 @@ function normalizeForced48Engine(val) {
   return ALLOWED_FORCED_48_MODES.has(clean) ? clean : null;
 }
 
+function normalizeMorphEngine(val) {
+  const clean = String(val || 'auto').trim().toLowerCase();
+  return ALLOWED_MORPH_ENGINES.has(clean) ? clean : 'auto';
+}
+
+function copyAiMorphMetaFields(srcObj, dstObj) {
+  dstObj.morphEngine = normalizeMorphEngine(srcObj?.morphEngine);
+  for (const k of ['bridgeHash', 'bridgeEngineUsed', 'bridgeClientKey']) {
+    if (typeof srcObj?.[k] === 'string' && srcObj[k].trim()) {
+      dstObj[k] = srcObj[k].trim();
+    }
+  }
+  if (srcObj?.bridgeMeta && typeof srcObj.bridgeMeta === 'object') {
+    dstObj.bridgeMeta = JSON.parse(JSON.stringify(srcObj.bridgeMeta));
+  }
+  return dstObj;
+}
+
 function checkProject48ExportReadiness(project, pathsObj) {
   if (normalizeTargetFps(project?.targetFps) !== 48) {
     return {
@@ -1427,6 +1449,7 @@ function getTransitionNetDelta(trans) {
   if (OVERLAP_TRANSITIONS.has(transType)) return -r;
   if (transType === 'fast_forward') return -6 * r;
   if (transType === 'fast_backward') return r;
+  if (transType === 'ai_morph') return r;
   return 0;
 }
 
@@ -1511,6 +1534,15 @@ function resolveTrack1LayoutAndTransitions(track1, rawTransitions) {
         type: 'fast_backward',
         rampFrames: Math.max(2, Math.min(16, rf > 0 ? rf : 6)),
       });
+    } else if (cType === 'ai_morph' && a.durationFrames >= 1 && b.durationFrames >= 1) {
+      const mObj = {
+        fromClipId: a.id,
+        toClipId: b.id,
+        type: 'ai_morph',
+        rampFrames: Math.max(2, Math.min(24, rf > 0 ? rf : 8)),
+      };
+      copyAiMorphMetaFields(candidate, mObj);
+      junctionRaw.push(mObj);
     } else {
       junctionRaw.push(null);
     }
@@ -1525,8 +1557,8 @@ function resolveTrack1LayoutAndTransitions(track1, rawTransitions) {
       continue;
     }
     const tType = t.type;
-    if (tType === 'transform') {
-      resolvedTransitions.push(t);
+    if (tType === 'transform' || tType === 'ai_morph') {
+      resolvedTransitions.push({ ...t });
       continue;
     }
     const a = clips[i];
@@ -1952,10 +1984,23 @@ function normalizeProjectData(project) {
             typeof t.toClipId === 'string' &&
             ALLOWED_TRACK_TRANSITIONS.has(t.type)
         )
-        .map((t) => ({
-          ...t,
-          rampFrames: Math.max(1, Math.round(Number(t.rampFrames) || 1)),
-        }))
+        .map((t) => {
+          if (t.type === 'ai_morph') {
+            const rf = Math.round(Number(t.rampFrames) || 0);
+            const tc = {
+              fromClipId: t.fromClipId,
+              toClipId: t.toClipId,
+              type: 'ai_morph',
+              rampFrames: Math.max(2, Math.min(24, rf > 0 ? rf : 8)),
+            };
+            copyAiMorphMetaFields(t, tc);
+            return tc;
+          }
+          return {
+            ...t,
+            rampFrames: Math.max(1, Math.round(Number(t.rampFrames) || 1)),
+          };
+        })
     : [];
   project.filters = normalizeVideoFilters(project.filters);
   return project;
@@ -2771,7 +2816,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.6.0',
+    version: '1.7.0',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -2779,7 +2824,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.6.0').replace(/^v/i, '').trim() || '1.6.0';
+        const version = String(data.version || '1.7.0').replace(/^v/i, '').trim() || '1.7.0';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -5258,6 +5303,524 @@ app.post('/api/projects/:id/interpolate-in-use', async (req, res) => {
   }
 });
 
+function resolveEffectiveMorphEngine(requested) {
+  const req = normalizeMorphEngine(requested);
+  if (req === 'auto') return rifePath && rifeModelDir ? 'rife' : 'ffmpeg';
+  if (req === 'rife') {
+    if (!rifePath || !rifeModelDir) {
+      const err = new Error(
+        'RIFE AI engine selected, but rife-ncnn-vulkan or model files were not found. Switch AI Morph engine to Auto or FFmpeg.'
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+    return 'rife';
+  }
+  return 'ffmpeg';
+}
+
+function buildClipGradeVfParts(clip) {
+  const parts = [];
+  if (clip?.mirrored) parts.push('hflip');
+  const exposure = clampColorGrade(clip?.exposure);
+  const saturation = clampColorGrade(clip?.saturation);
+  const contrast = clampColorGrade(clip?.contrast);
+  const hue = clampHueGrade(clip?.hue);
+  const red = clampColorGrade(clip?.red);
+  const green = clampColorGrade(clip?.green);
+  const blue = clampColorGrade(clip?.blue);
+  if (exposure !== 0) {
+    const expFactor = (1 + exposure / 100).toFixed(3);
+    parts.push('format=yuv420p', `lutyuv=y='clip(16+(val-16)*${expFactor},16,235)'`);
+  }
+  if (contrast !== 0 || saturation !== 0) {
+    parts.push(`eq=contrast=${(1 + contrast / 100).toFixed(3)}:saturation=${(1 + saturation / 100).toFixed(3)}`);
+  }
+  if (hue !== 0) parts.push(`hue=h=${hue}`);
+  if (red !== 0 || green !== 0 || blue !== 0) {
+    const rG = Math.max(0, 1 + red / 100).toFixed(3);
+    const gG = Math.max(0, 1 + green / 100).toFixed(3);
+    const bG = Math.max(0, 1 + blue / 100).toFixed(3);
+    parts.push(`colorchannelmixer=rr=${rG}:gg=${gG}:bb=${bG}`, 'format=yuv420p');
+  }
+  return parts;
+}
+
+function resolveClipVideoInput(pathsObj, clip, source, targetFps, interpEngine) {
+  const clipForced = normalizeForced48Engine(clip?.forced48Engine);
+  const clipEngine = clipForced || normalizeInterpolationEngine(interpEngine);
+  if (targetFps === 48 && clipForced === 'keep24') {
+    return { videoPath: source?.path || '', is48: false, engine: 'keep24' };
+  }
+  if (targetFps === 48 && isSourceNatively48fps(source)) {
+    return { videoPath: source?.path || '', is48: true, engine: null };
+  }
+  if (targetFps === 48 && !isSourceNatively48fps(source)) {
+    const cache48 = getSource48CachePath(pathsObj, source.id, clipEngine);
+    if (fs.existsSync(cache48) && fs.statSync(cache48).size > 0) {
+      return { videoPath: cache48, is48: true, engine: clipEngine };
+    }
+    return { videoPath: source?.path || '', is48: false, engine: null };
+  }
+  return { videoPath: source?.path || '', is48: false, engine: null };
+}
+
+function computeAiMorphCanvasSize(srcA, srcB) {
+  const wA = Math.max(0, Math.round(Number(srcA?.width) || 0));
+  const hA = Math.max(0, Math.round(Number(srcA?.height) || 0));
+  const wB = Math.max(0, Math.round(Number(srcB?.width) || 0));
+  if (wA <= 0 || hA <= 0) return { bw: 1920, bh: 1080 };
+  let bw = Math.min(3840, Math.max(wA, wB));
+  bw = Math.max(2, Math.floor(bw / 2) * 2);
+  let bh = Math.round(bw * (hA / wA));
+  if (bh > 2160) {
+    bh = 2160;
+    bw = Math.round(bh * (wA / hA));
+    bw = Math.max(2, Math.min(3840, Math.floor(bw / 2) * 2));
+  }
+  bh = Math.max(2, Math.floor(bh / 2) * 2);
+  return { bw, bh };
+}
+
+function computeAiMorphHash({
+  clipA,
+  srcA,
+  clipB,
+  srcB,
+  rampFrames,
+  outFps,
+  effectiveEngine,
+  videoIs48A = false,
+  videoEngA = null,
+  videoIs48B = false,
+  videoEngB = null,
+}) {
+  const { bw, bh } = computeAiMorphCanvasSize(srcA, srcB);
+  const clipSig = (clip, src, is48, vEng) => {
+    const srcPath = src?.path || '';
+    const spd = Number(clip?.speed);
+    const speed = spd > 0 ? spd : 1;
+    const inF = Math.max(0, Math.round(Number(clip?.inFrame) || 0));
+    const rawOut = Number(clip?.outFrame) || 0;
+    const outF = Math.max(inF + 1, Math.round(rawOut > 0 ? rawOut : inF + 1));
+    return {
+      sourcePath: srcPath ? path.resolve(String(srcPath)) : '',
+      sourceStat: getFileStatSig(srcPath),
+      videoInputIs48: Boolean(is48),
+      videoInputEngine: vEng || null,
+      inFrame: inF,
+      outFrame: outF,
+      speed: Number(speed.toFixed(6)),
+      reversed: Boolean(clip?.reversed),
+      mirrored: Boolean(clip?.mirrored),
+      exposure: clampColorGrade(clip?.exposure),
+      saturation: clampColorGrade(clip?.saturation),
+      contrast: clampColorGrade(clip?.contrast),
+      hue: clampHueGrade(clip?.hue),
+      red: clampColorGrade(clip?.red),
+      green: clampColorGrade(clip?.green),
+      blue: clampColorGrade(clip?.blue),
+    };
+  };
+  const payload = {
+    schema: AI_MORPH_CACHE_SCHEMA,
+    clipA: clipSig(clipA, srcA, videoIs48A, videoEngA),
+    clipB: clipSig(clipB, srcB, videoIs48B, videoEngB),
+    rampFrames: Math.max(2, Math.min(24, Math.round(Number(rampFrames) || 8))),
+    outFps: outFps === 48 ? 48 : 24,
+    effectiveEngine,
+    rifeModelName: effectiveEngine === 'rife' && rifeModelDir ? path.basename(rifeModelDir) : null,
+    bw,
+    bh,
+  };
+  return crypto.createHash('sha256').update(canonicalJsonStringify(payload), 'utf8').digest('hex').slice(0, 20);
+}
+
+function computeEasedMorphTimesteps(totalFrames) {
+  const m = Math.max(1, Math.round(Number(totalFrames) || 1));
+  const out = [];
+  for (let k = 1; k <= m; k += 1) {
+    const u = k / (m + 1);
+    const t = 0.3 * u + 0.7 * (0.5 - 0.5 * Math.cos(Math.PI * u));
+    out.push(Math.max(0.01, Math.min(0.99, t)));
+  }
+  return out;
+}
+
+async function extractClipBoundaryFrame(videoPath, is48, clip, whichEnd, outFps, bw, bh, outPng) {
+  const inFps = is48 ? 48 : FPS;
+  const fpsMult = outFps === 48 ? 2 : 1;
+  const inF = Math.max(0, Math.round(Number(clip?.inFrame) || 0));
+  const rawOut = Number(clip?.outFrame) || 0;
+  const outF = Math.max(inF + 1, Math.round(rawOut > 0 ? rawOut : inF + 1));
+  const spd = Number(clip?.speed);
+  const speed = spd > 0 ? spd : 1;
+  const rev = Boolean(clip?.reversed);
+  const dur24 = getPostSpeedDurationFrames(inF, outF, speed);
+  const durOut = Math.max(1, dur24 * fpsMult);
+  const inSec = inF / FPS;
+  const maxSec = Math.max(inSec, outF / FPS - 1 / inFps);
+  let targetSec = inSec;
+  if (whichEnd === 'first') {
+    targetSec = rev ? maxSec : inSec;
+  } else {
+    const relSec = ((durOut - 1) / outFps) * speed;
+    targetSec = rev
+      ? Math.max(inSec, Math.min(maxSec, outF / FPS - relSec - 1 / inFps))
+      : Math.max(inSec, Math.min(maxSec, inSec + relSec));
+  }
+  const vfParts = [
+    ...buildClipGradeVfParts(clip),
+    `scale=${bw}:${bh}:flags=lanczos:force_original_aspect_ratio=decrease`,
+    `pad=${bw}:${bh}:(ow-iw)/2:(oh-ih)/2:black`,
+    'setsar=1',
+    'format=rgb24',
+  ];
+  const vfStr = vfParts.join(',');
+  const res = await spawnAsync(ffmpegPath, [
+    '-y', '-hide_banner', '-loglevel', 'error',
+    '-ss', Math.max(0, targetSec).toFixed(6),
+    '-i', videoPath,
+    '-frames:v', '1',
+    '-vf', vfStr,
+    outPng,
+  ]);
+  if (res.code === 0 && fs.existsSync(outPng) && fs.statSync(outPng).size > 0) return;
+  const nearEof = (whichEnd === 'last' && !rev) || (whichEnd === 'first' && rev);
+  const retryArgs = nearEof
+    ? ['-y', '-hide_banner', '-loglevel', 'error', '-sseof', '-0.15', '-i', videoPath, '-update', '1', '-frames:v', '1', '-vf', vfStr, outPng]
+    : ['-y', '-hide_banner', '-loglevel', 'error', '-ss', '0', '-i', videoPath, '-frames:v', '1', '-vf', vfStr, outPng];
+  const retryRes = await spawnAsync(ffmpegPath, retryArgs);
+  if (retryRes.code !== 0 || !fs.existsSync(outPng) || fs.statSync(outPng).size === 0) {
+    throw new Error((retryRes.stderr || res.stderr || '').trim() || `Failed extracting ${whichEnd} boundary frame`);
+  }
+}
+
+async function generateAiMorphFramesRifeDoubling(frameA, frameB, outFramesDir, totalFrames) {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gcut_morph_rife_d_'));
+  try {
+    let curDir = path.join(workDir, 'pass_0');
+    fs.mkdirSync(curDir, { recursive: true });
+    fs.copyFileSync(frameA, path.join(curDir, '00000001.png'));
+    fs.copyFileSync(frameB, path.join(curDir, '00000002.png'));
+    let curCount = 2;
+    const depth = Math.min(5, Math.max(2, Math.ceil(Math.log2(Math.max(2, totalFrames + 1))) + 1));
+
+    for (let pIdx = 0; pIdx < depth; pIdx += 1) {
+      const nextDir = path.join(workDir, `pass_${pIdx + 1}`);
+      fs.mkdirSync(nextDir, { recursive: true });
+      const res = await spawnAsync(rifePath, ['-i', curDir, '-o', nextDir, '-m', rifeModelDir, '-f', '%08d.png', '-j', '2:2:2']);
+      if (res.code !== 0) {
+        throw new Error((res.stderr || res.stdout || '').trim() || `rife-ncnn-vulkan doubling failed with code ${res.code}`);
+      }
+      let outFiles = fs.readdirSync(nextDir).filter((f) => f.toLowerCase().endsWith('.png')).sort();
+      const expectedSpan = Math.max(2, 2 * curCount - 1);
+      if (outFiles.length > expectedSpan) {
+        for (const extra of outFiles.slice(expectedSpan)) fs.unlinkSync(path.join(nextDir, extra));
+        outFiles = outFiles.slice(0, expectedSpan);
+      }
+      curDir = nextDir;
+      curCount = outFiles.length;
+      if (curCount < 3) throw new Error('RIFE doubling produced fewer than 3 frames');
+    }
+
+    const finalFiles = fs.readdirSync(curDir).filter((f) => f.toLowerCase().endsWith('.png')).sort();
+    const kTotal = finalFiles.length;
+    const tList = computeEasedMorphTimesteps(totalFrames);
+    fs.mkdirSync(outFramesDir, { recursive: true });
+    tList.forEach((tVal, i) => {
+      const pick = Math.max(1, Math.min(kTotal - 2, Math.round(tVal * (kTotal - 1))));
+      fs.copyFileSync(path.join(curDir, finalFiles[pick]), path.join(outFramesDir, `${String(i + 1).padStart(8, '0')}.png`));
+    });
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+async function generateAiMorphFramesRife(frameA, frameB, outFramesDir, totalFrames) {
+  if (!rifePath || !rifeModelDir) throw new Error('RIFE AI engine is unavailable');
+  fs.mkdirSync(outFramesDir, { recursive: true });
+  const modelName = path.basename(rifeModelDir).toLowerCase();
+  if (modelName.includes('v4')) {
+    const tList = computeEasedMorphTimesteps(totalFrames);
+    let useDoubling = false;
+    for (let k = 0; k < tList.length; k += 1) {
+      const outPng = path.join(outFramesDir, `${String(k + 1).padStart(8, '0')}.png`);
+      const res = await spawnAsync(rifePath, ['-0', frameA, '-1', frameB, '-o', outPng, '-m', rifeModelDir, '-s', tList[k].toFixed(6)]);
+      if (res.code !== 0 || !fs.existsSync(outPng) || fs.statSync(outPng).size === 0) {
+        if (k === 0) {
+          useDoubling = true;
+          break;
+        }
+        throw new Error((res.stderr || res.stdout || '').trim() || `rife-ncnn-vulkan frame ${k + 1} failed`);
+      }
+    }
+    if (!useDoubling) return;
+    for (const f of fs.readdirSync(outFramesDir)) {
+      if (f.toLowerCase().endsWith('.png')) fs.unlinkSync(path.join(outFramesDir, f));
+    }
+  }
+  await generateAiMorphFramesRifeDoubling(frameA, frameB, outFramesDir, totalFrames);
+}
+
+async function generateAiMorphFramesFfmpeg(frameA, frameB, outFramesDir, totalFrames) {
+  if (!ffmpegPath) throw new Error('FFmpeg not found. Install via: brew install ffmpeg');
+  const m = Math.max(1, Math.round(Number(totalFrames) || 1));
+  fs.mkdirSync(outFramesDir, { recursive: true });
+  const fc =
+    `[0:v]format=yuv420p,split=2[a0][a1];` +
+    `[1:v]format=yuv420p,split=2[b0][b1];` +
+    `[a0][a1][b0][b1]concat=n=4:v=1:a=0,settb=1/1000,setpts=N*1000,` +
+    `minterpolate=fps=${m + 1}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=none,` +
+    `trim=start_frame=${m + 2}:end_frame=${2 * m + 2},setpts=PTS-STARTPTS`;
+  const res = await spawnAsync(ffmpegPath, [
+    '-y', '-hide_banner', '-loglevel', 'error',
+    '-i', frameA,
+    '-i', frameB,
+    '-filter_complex', fc,
+    path.join(outFramesDir, '%08d.png'),
+  ]);
+  if (res.code !== 0) {
+    throw new Error((res.stderr || '').trim() || `FFmpeg minterpolate morph failed with code ${res.code}`);
+  }
+  let produced = fs.readdirSync(outFramesDir).filter((f) => f.toLowerCase().endsWith('.png')).sort();
+  if (!produced.length) throw new Error('FFmpeg minterpolate morph yielded 0 frames');
+  if (produced.length > m) {
+    for (const extra of produced.slice(m)) fs.unlinkSync(path.join(outFramesDir, extra));
+    produced = produced.slice(0, m);
+  }
+  while (produced.length < m) {
+    const dst = `${String(produced.length + 1).padStart(8, '0')}.png`;
+    fs.copyFileSync(path.join(outFramesDir, produced[produced.length - 1]), path.join(outFramesDir, dst));
+    produced.push(dst);
+  }
+}
+
+async function ensureAiMorphBridge({
+  pathsObj,
+  clipA,
+  srcA,
+  clipB,
+  srcB,
+  rampFrames,
+  outFps,
+  morphEngine = 'auto',
+  interpEngine = 'ffmpeg',
+  force = false,
+  explicitVideoA = null,
+  explicitVideoB = null,
+}) {
+  ensureProjectDirs(pathsObj);
+  const reqEngine = normalizeMorphEngine(morphEngine);
+  const effEngine = resolveEffectiveMorphEngine(reqEngine);
+  const safeRamp = Math.max(2, Math.min(24, Math.round(Number(rampFrames) || 8)));
+  const safeOutFps = outFps === 48 ? 48 : 24;
+  const fpsMult = safeOutFps === 48 ? 2 : 1;
+  const totalFrames = safeRamp * fpsMult;
+  const { bw, bh } = computeAiMorphCanvasSize(srcA, srcB);
+
+  const vA = explicitVideoA || resolveClipVideoInput(pathsObj, clipA, srcA, safeOutFps, interpEngine);
+  const vB = explicitVideoB || resolveClipVideoInput(pathsObj, clipB, srcB, safeOutFps, interpEngine);
+  if (!vA.videoPath || !fs.existsSync(vA.videoPath)) {
+    const err = new Error(`Missing video file for Clip A: ${srcA?.name || 'Clip A'}`);
+    err.statusCode = 400;
+    throw err;
+  }
+  if (!vB.videoPath || !fs.existsSync(vB.videoPath)) {
+    const err = new Error(`Missing video file for Clip B: ${srcB?.name || 'Clip B'}`);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const bridgeHash = computeAiMorphHash({
+    clipA,
+    srcA,
+    clipB,
+    srcB,
+    rampFrames: safeRamp,
+    outFps: safeOutFps,
+    effectiveEngine: effEngine,
+    videoIs48A: vA.is48,
+    videoEngA: vA.engine,
+    videoIs48B: vB.is48,
+    videoEngB: vB.engine,
+  });
+
+  const videoFile = `bridge_${bridgeHash}.mp4`;
+  const previewFile = `bridge_${bridgeHash}_preview.jpg`;
+  const metaFile = `bridge_${bridgeHash}.json`;
+  const videoPath = path.join(pathsObj.cacheDir, videoFile);
+  const previewPath = path.join(pathsObj.cacheDir, previewFile);
+  const metaPath = path.join(pathsObj.cacheDir, metaFile);
+  const previewUrl = `/api/projects/${encodeURIComponent(pathsObj.id)}/cache/${encodeURIComponent(previewFile)}`;
+
+  if (!force && aiMorphInflight.has(bridgeHash)) {
+    return aiMorphInflight.get(bridgeHash);
+  }
+
+  const runPromise = (async () => {
+    if (
+      !force &&
+      fs.existsSync(videoPath) && fs.statSync(videoPath).size > 0 &&
+      fs.existsSync(previewPath) && fs.statSync(previewPath).size > 0 &&
+      fs.existsSync(metaPath) && fs.statSync(metaPath).size > 0
+    ) {
+      try {
+        const cached = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+        if (cached && cached.hash === bridgeHash) {
+          return { ...cached, cached: true, previewUrl };
+        }
+      } catch {
+        // Rebuild corrupt cache metadata
+      }
+    }
+
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gcut_morph_'));
+    const tok = crypto.randomBytes(3).toString('hex');
+    const tmpMp4 = path.join(pathsObj.cacheDir, `.tmp_bridge_${bridgeHash}_${tok}.mp4`);
+    const tmpJpg = path.join(pathsObj.cacheDir, `.tmp_bridge_${bridgeHash}_${tok}.jpg`);
+    const tmpJson = path.join(pathsObj.cacheDir, `.tmp_bridge_${bridgeHash}_${tok}.json`);
+    try {
+      const frameA = path.join(workDir, 'frame_a.png');
+      const frameB = path.join(workDir, 'frame_b.png');
+      const framesDir = path.join(workDir, 'frames');
+      fs.mkdirSync(framesDir, { recursive: true });
+
+      await extractClipBoundaryFrame(vA.videoPath, vA.is48, clipA, 'last', safeOutFps, bw, bh, frameA);
+      await extractClipBoundaryFrame(vB.videoPath, vB.is48, clipB, 'first', safeOutFps, bw, bh, frameB);
+
+      let engineUsed = effEngine;
+      if (effEngine === 'rife') {
+        try {
+          await generateAiMorphFramesRife(frameA, frameB, framesDir, totalFrames);
+        } catch (err) {
+          if (reqEngine !== 'auto') throw err;
+          for (const f of fs.readdirSync(framesDir)) {
+            if (f.toLowerCase().endsWith('.png')) fs.unlinkSync(path.join(framesDir, f));
+          }
+          engineUsed = 'ffmpeg';
+          await generateAiMorphFramesFfmpeg(frameA, frameB, framesDir, totalFrames);
+        }
+      } else {
+        await generateAiMorphFramesFfmpeg(frameA, frameB, framesDir, totalFrames);
+      }
+
+      const encRes = await spawnAsync(ffmpegPath, [
+        '-y', '-hide_banner', '-loglevel', 'error',
+        '-framerate', String(safeOutFps),
+        '-i', path.join(framesDir, '%08d.png'),
+        '-frames:v', String(totalFrames),
+        '-c:v', 'libx264', '-preset', 'fast', '-crf', '12',
+        '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+        '-video_track_timescale', String(safeOutFps * 1000),
+        '-an', tmpMp4,
+      ]);
+      if (encRes.code !== 0 || !fs.existsSync(tmpMp4) || fs.statSync(tmpMp4).size === 0) {
+        throw new Error((encRes.stderr || '').trim() || 'Failed encoding AI Morph bridge MP4');
+      }
+
+      const cellW = Math.max(2, Math.floor(Math.min(640, bw) / 2) * 2);
+      const cellH = Math.max(2, Math.floor(Math.round(cellW * (bh / bw)) / 2) * 2);
+      const cols = Math.min(8, totalFrames);
+      const rows = Math.ceil(totalFrames / cols);
+      const sprRes = await spawnAsync(ffmpegPath, [
+        '-y', '-hide_banner', '-loglevel', 'error',
+        '-framerate', String(safeOutFps),
+        '-i', path.join(framesDir, '%08d.png'),
+        '-frames:v', String(totalFrames),
+        '-vf', `scale=${cellW}:${cellH}:flags=bilinear,tile=${cols}x${rows}`,
+        '-q:v', '4',
+        tmpJpg,
+      ]);
+      if (sprRes.code !== 0 || !fs.existsSync(tmpJpg) || fs.statSync(tmpJpg).size === 0) {
+        throw new Error((sprRes.stderr || '').trim() || 'Failed generating AI Morph preview sprite');
+      }
+
+      const meta = {
+        cached: false,
+        hash: bridgeHash,
+        engineUsed,
+        fps: safeOutFps,
+        frames: totalFrames,
+        cols,
+        rows,
+        cellW,
+        cellH,
+        width: bw,
+        height: bh,
+        videoFile,
+        previewFile,
+        previewUrl,
+      };
+      fs.writeFileSync(tmpJson, JSON.stringify(meta, null, 2), 'utf8');
+      fs.renameSync(tmpMp4, videoPath);
+      fs.renameSync(tmpJpg, previewPath);
+      fs.renameSync(tmpJson, metaPath);
+      return meta;
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+      for (const tp of [tmpMp4, tmpJpg, tmpJson]) {
+        try {
+          if (fs.existsSync(tp)) fs.unlinkSync(tp);
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    }
+  })();
+
+  aiMorphInflight.set(bridgeHash, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    if (aiMorphInflight.get(bridgeHash) === runPromise) {
+      aiMorphInflight.delete(bridgeHash);
+    }
+  }
+}
+
+app.post('/api/projects/:id/transitions/ai-morph', async (req, res) => {
+  if (!ffmpegPath) return res.status(400).json({ error: 'FFmpeg not found. Install via: brew install ffmpeg' });
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj || !fs.existsSync(pathsObj.jsonFile)) {
+    return res.status(pathsObj ? 404 : 400).json({ error: pathsObj ? 'Project not found' : 'Invalid project id' });
+  }
+  try {
+    const body = req.body || {};
+    const project = readProjectJson(pathsObj);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    const sourceMap = new Map((project.sources || []).filter((s) => s && s.id).map((s) => [s.id, s]));
+    const t1 = project.tracks?.track1 || [];
+    const clipA = body.clipA || (body.fromClipId ? t1.find((c) => c.id === body.fromClipId) : null);
+    const clipB = body.clipB || (body.toClipId ? t1.find((c) => c.id === body.toClipId) : null);
+    if (!clipA || !clipB) return res.status(400).json({ error: 'Adjacent clips clipA and clipB are required' });
+    const srcA = sourceMap.get(clipA.sourceId);
+    const srcB = sourceMap.get(clipB.sourceId);
+    if (!srcA || !srcB) return res.status(404).json({ error: 'Source metadata not found for adjacent clip(s)' });
+    const rampFrames = Math.max(2, Math.min(24, Math.round(Number(body.rampFrames) || 8)));
+    const morphEngine = normalizeMorphEngine(body.morphEngine);
+    const targetFps = normalizeTargetFps(body.targetFps !== undefined ? body.targetFps : project.targetFps);
+    const interpEngine = normalizeInterpolationEngine(
+      body.interpolationEngine !== undefined ? body.interpolationEngine : project.interpolationEngine
+    );
+    const meta = await ensureAiMorphBridge({
+      pathsObj,
+      clipA,
+      srcA,
+      clipB,
+      srcB,
+      rampFrames,
+      outFps: targetFps,
+      morphEngine,
+      interpEngine,
+      force: Boolean(body.force),
+    });
+    res.status(200).json(meta);
+  } catch (err) {
+    res.status(err.statusCode || 500).json({ error: err.message });
+  }
+});
+
 app.get('/api/projects/:id/interpolate', (req, res) => {
   const jobs = [];
   for (const j of interpJobs.values()) {
@@ -5855,7 +6418,18 @@ function computeExportChunkHash(encodingSig, chunkDurationFrames, chunkClips, ch
     };
   });
 
-  const transSig = chunkTransitions.map((t) => (t ? { type: t.type, rampFrames: t.rampFrames } : null));
+  const transSig = chunkTransitions.map((t) =>
+    t
+      ? t.type === 'ai_morph'
+        ? {
+            type: t.type,
+            rampFrames: t.rampFrames,
+            morphEngine: normalizeMorphEngine(t.morphEngine),
+            bridgeHash: t.bridgeHash || '',
+          }
+        : { type: t.type, rampFrames: t.rampFrames }
+      : null
+  );
   const filtersSig = localFilters.map((f) => ({
     type: f.type,
     opacity: f.opacity,
@@ -5940,6 +6514,19 @@ function buildSegmentFfmpegSpec({
     copy.audioInputIdx = idx;
     audioUseCount.set(idx, (audioUseCount.get(idx) || 0) + 1);
     return copy;
+  });
+
+  const tEntries = chunkTransitions.map((t) => {
+    if (t && t.type === 'ai_morph') {
+      const tCopy = { ...t };
+      const bPath = tCopy.bridgeVideoPath || '';
+      const bHash = tCopy.bridgeHash || bPath;
+      const idx = ensureInput(`bridge::${bHash}`, bPath);
+      tCopy.bridgeInputIdx = idx;
+      videoUseCount.set(idx, (videoUseCount.get(idx) || 0) + 1);
+      return tCopy;
+    }
+    return t;
   });
 
   const filterLines = [];
@@ -6066,7 +6653,7 @@ function buildSegmentFfmpegSpec({
     const rightOut = clip.rightTransitionFrames * fpsMult;
     const hasLeft = leftOut > 0;
     const hasRight = rightOut > 0;
-    const outTransI = i < chunkTransitions.length ? chunkTransitions[i] : null;
+    const outTransI = i < tEntries.length ? tEntries[i] : null;
     const hasFbRight = Boolean(outTransI && outTransI.type === 'fast_backward');
     const sliceCount = (hasLeft ? 1 : 0) + 1 + (hasRight ? 1 : 0) + (hasFbRight ? 1 : 0);
 
@@ -6089,7 +6676,7 @@ function buildSegmentFfmpegSpec({
     const rightStart = durOut - rightOut;
 
     if (hasLeft) {
-      const inTrans = chunkTransitions[i - 1];
+      const inTrans = tEntries[i - 1];
       if (inTrans && FADE_TRANSITIONS.has(inTrans.type)) {
         const fadeColor = inTrans.type === 'fade_white' ? 'white' : 'black';
         const ramp = leftEnd;
@@ -6138,14 +6725,14 @@ function buildSegmentFfmpegSpec({
   const vConcatPads = [];
   for (let i = 0; i < vEntries.length; i += 1) {
     if (i > 0) {
-      const prevTrans = chunkTransitions[i - 1];
+      const prevTrans = tEntries[i - 1];
       if (prevTrans && FADE_TRANSITIONS.has(prevTrans.type)) {
         vConcatPads.push(`[v_left_${i}]`);
       }
     }
     vConcatPads.push(`[v_body_${i}]`);
     if (i < vEntries.length - 1) {
-      const nextTrans = chunkTransitions[i];
+      const nextTrans = tEntries[i];
       if (nextTrans && nextTrans.type === 'transform') {
         filterLines.push(
           `[v_right_${i}][v_left_${i + 1}]blend=all_expr='(A+B)/2',setpts=PTS-STARTPTS[vtrans_${i}]`
@@ -6231,6 +6818,16 @@ function buildSegmentFfmpegSpec({
         vConcatPads.push(`[vff_a_${i}]`, `[vff_b_${i}]`);
       } else if (nextTrans && nextTrans.type === 'fast_backward') {
         vConcatPads.push(`[v_fb_${i}]`);
+      } else if (nextTrans && nextTrans.type === 'ai_morph') {
+        const bPad = nextVideoPad(nextTrans.bridgeInputIdx);
+        const bridgeFramesOut = nextTrans.rampFrames * fpsMult;
+        filterLines.push(
+          `${bPad}fps=${outFps},scale=${outW}:${outH}:flags=lanczos:force_original_aspect_ratio=decrease,` +
+          `pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p,` +
+          `tpad=stop_mode=clone:stop=2,trim=start_frame=0:end_frame=${bridgeFramesOut},` +
+          `setpts=PTS-STARTPTS[vbridge_${i}]`
+        );
+        vConcatPads.push(`[vbridge_${i}]`);
       }
     }
   }
@@ -6893,6 +7490,31 @@ function buildExportPipeline(project, pathsObj, options) {
   const outFilename = `${safeBaseName}_${timestamp}.mp4`;
   const outPath = path.join(pathsObj.exportsDir, outFilename);
 
+  for (let btI = 0; btI < junctionTransitions.length; btI += 1) {
+    const bt = junctionTransitions[btI];
+    if (!bt || bt.type !== 'ai_morph') continue;
+    const ca = t1Resolved[btI];
+    const cb = t1Resolved[btI + 1];
+    const effMorphEng = resolveEffectiveMorphEngine(bt.morphEngine);
+    const bh = computeAiMorphHash({
+      clipA: ca,
+      srcA: ca.source,
+      clipB: cb,
+      srcB: cb.source,
+      rampFrames: bt.rampFrames,
+      outFps,
+      effectiveEngine: effMorphEng,
+      videoIs48A: Boolean(ca.videoInputIs48),
+      videoEngA: ca.effectiveInterpEngine || null,
+      videoIs48B: Boolean(cb.videoInputIs48),
+      videoEngB: cb.effectiveInterpEngine || null,
+    });
+    bt.bridgeHash = bh;
+    bt.bridgeVideoPath = path.join(pathsObj.cacheDir, `bridge_${bh}.mp4`);
+    bt.effectiveMorphEngine = effMorphEng;
+    bt._morphPairIdx = btI;
+  }
+
   const targetChunkSec = getExportChunkTargetSeconds();
   const targetChunkFrames = Math.max(24, Math.round(targetChunkSec * FPS));
   const graceChunkFrames = Math.max(24, Math.round(targetChunkFrames * 0.3));
@@ -6923,6 +7545,8 @@ function buildExportPipeline(project, pathsObj, options) {
       const chunkPlans = [];
       const rifeTasks = [];
       const rifeSeenIds = new Set();
+      const aiMorphTasks = [];
+      const morphSeenHashes = new Set();
 
       for (const ch of chunks) {
         const localFilters = sliceFiltersForWindow(normFilters, ch.startFrame, ch.endFrame);
@@ -6950,6 +7574,30 @@ function buildExportPipeline(project, pathsObj, options) {
                   sourcePath: c.source.path,
                   cachePath: cache48,
                   cacheFile: path.basename(cache48),
+                });
+              }
+            }
+          }
+          for (const bt of ch.junctionTransitions) {
+            if (bt && bt.type === 'ai_morph') {
+              const bh = bt.bridgeHash || '';
+              const bp = bt.bridgeVideoPath || '';
+              const pIdx = bt._morphPairIdx;
+              if (bp && !(fs.existsSync(bp) && fs.statSync(bp).size > 0) && !morphSeenHashes.has(bh) && pIdx !== undefined) {
+                morphSeenHashes.add(bh);
+                const ca = t1Resolved[pIdx];
+                const cb = t1Resolved[pIdx + 1];
+                aiMorphTasks.push({
+                  hash: bh,
+                  cachePath: bp,
+                  clipA: ca,
+                  sourceA: ca.source,
+                  clipB: cb,
+                  sourceB: cb.source,
+                  rampFrames: bt.rampFrames,
+                  outFps,
+                  morphEngine: bt.morphEngine || 'auto',
+                  interpEngine,
                 });
               }
             }
@@ -7001,6 +7649,7 @@ function buildExportPipeline(project, pathsObj, options) {
         targetFps,
         interpolationEngine: interpEngine,
         rifeTasks,
+        aiMorphTasks,
         pathsObj,
       };
     }
@@ -7020,6 +7669,33 @@ function buildExportPipeline(project, pathsObj, options) {
       });
     }
   });
+
+  const aiMorphTasks = [];
+  const morphSeenHashes = new Set();
+  for (const bt of junctionTransitions) {
+    if (bt && bt.type === 'ai_morph') {
+      const bh = bt.bridgeHash || '';
+      const bp = bt.bridgeVideoPath || '';
+      const pIdx = bt._morphPairIdx;
+      if (bp && !(fs.existsSync(bp) && fs.statSync(bp).size > 0) && !morphSeenHashes.has(bh) && pIdx !== undefined) {
+        morphSeenHashes.add(bh);
+        const ca = t1Resolved[pIdx];
+        const cb = t1Resolved[pIdx + 1];
+        aiMorphTasks.push({
+          hash: bh,
+          cachePath: bp,
+          clipA: ca,
+          sourceA: ca.source,
+          clipB: cb,
+          sourceB: cb.source,
+          rampFrames: bt.rampFrames,
+          outFps,
+          morphEngine: bt.morphEngine || 'auto',
+          interpEngine,
+        });
+      }
+    }
+  }
 
   const safeTotalFrames = Math.max(1, totalTrack1Frames);
   const localFilters = sliceFiltersForWindow(normFilters, 0, safeTotalFrames);
@@ -7065,6 +7741,7 @@ function buildExportPipeline(project, pathsObj, options) {
     targetFps,
     interpolationEngine: interpEngine,
     rifeTasks,
+    aiMorphTasks,
     pathsObj,
   };
 }
@@ -7097,7 +7774,7 @@ app.post('/api/projects/:id/export', (req, res) => {
       id: jobId,
       projectId: pathsObj.id,
       status: 'running',
-      stage: plan.rifeTasks.length > 0 ? 'rife' : 'encoding',
+      stage: plan.rifeTasks.length > 0 ? 'rife' : (plan.aiMorphTasks?.length > 0 ? 'ai_morph' : 'encoding'),
       percent: 0,
       filename: plan.outFilename,
       outPath: plan.outPath,
@@ -7199,8 +7876,20 @@ app.post('/api/projects/:id/export', (req, res) => {
           return;
         }
         const rifeTasks = plan.rifeTasks || [];
+        const aiMorphTasks = plan.aiMorphTasks || [];
         const isChunked = Boolean(plan.chunked);
-        const ffmpegBasePct = rifeTasks.length > 0 ? (isChunked ? 55 : 60) : 0;
+        let rifeEndPct = 0;
+        let ffmpegBasePct = 0;
+        if (rifeTasks.length > 0 && aiMorphTasks.length > 0) {
+          rifeEndPct = 45;
+          ffmpegBasePct = isChunked ? 55 : 60;
+        } else if (rifeTasks.length > 0) {
+          rifeEndPct = isChunked ? 55 : 60;
+          ffmpegBasePct = rifeEndPct;
+        } else if (aiMorphTasks.length > 0) {
+          rifeEndPct = 0;
+          ffmpegBasePct = 25;
+        }
 
         if (rifeTasks.length > 0) {
           const totalTasks = rifeTasks.length;
@@ -7213,7 +7902,7 @@ app.post('/api/projects/:id/export', (req, res) => {
             if (!(fs.existsSync(task.cachePath) && fs.statSync(task.cachePath).size > 0)) {
               await runSource48Generation(plan.pathsObj, plan.pathsObj.id, task.sourceId, 'rife', (subPct) => {
                 if (rt.cancelled || job.status !== 'running') return;
-                const overall = Math.min(ffmpegBasePct - 1, Math.round(((tIdx + subPct / 100) / totalTasks) * ffmpegBasePct));
+                const overall = Math.min(rifeEndPct - 1, Math.round(((tIdx + subPct / 100) / totalTasks) * rifeEndPct));
                 job.stage = 'rife';
                 job.percent = Math.max(job.percent, overall);
               });
@@ -7222,10 +7911,55 @@ app.post('/api/projects/:id/export', (req, res) => {
               markCancelledAndCleanup();
               return;
             }
-            const doneOverall = Math.min(ffmpegBasePct, Math.round(((tIdx + 1) / totalTasks) * ffmpegBasePct));
+            const doneOverall = Math.min(rifeEndPct, Math.round(((tIdx + 1) / totalTasks) * rifeEndPct));
             if (job.status === 'running') {
               job.stage = 'rife';
               job.percent = Math.max(job.percent, doneOverall);
+            }
+          }
+        }
+
+        if (aiMorphTasks.length > 0) {
+          const morphSpan = ffmpegBasePct - rifeEndPct;
+          const totalM = aiMorphTasks.length;
+          for (let mIdx = 0; mIdx < totalM; mIdx += 1) {
+            if (rt.cancelled) {
+              markCancelledAndCleanup();
+              return;
+            }
+            const task = aiMorphTasks[mIdx];
+            if (job.status === 'running') {
+              job.stage = 'ai_morph';
+              job.percent = Math.max(job.percent, rifeEndPct + Math.round((mIdx / totalM) * morphSpan));
+            }
+            await ensureAiMorphBridge({
+              pathsObj: plan.pathsObj,
+              clipA: task.clipA,
+              srcA: task.sourceA,
+              clipB: task.clipB,
+              srcB: task.sourceB,
+              rampFrames: task.rampFrames,
+              outFps: task.outFps,
+              morphEngine: task.morphEngine,
+              interpEngine: task.interpEngine,
+              explicitVideoA: {
+                videoPath: task.clipA.videoInputPath,
+                is48: Boolean(task.clipA.videoInputIs48),
+                engine: task.clipA.effectiveInterpEngine || null,
+              },
+              explicitVideoB: {
+                videoPath: task.clipB.videoInputPath,
+                is48: Boolean(task.clipB.videoInputIs48),
+                engine: task.clipB.effectiveInterpEngine || null,
+              },
+            });
+            if (rt.cancelled) {
+              markCancelledAndCleanup();
+              return;
+            }
+            if (job.status === 'running') {
+              job.stage = 'ai_morph';
+              job.percent = Math.max(job.percent, Math.min(ffmpegBasePct, rifeEndPct + Math.round(((mIdx + 1) / totalM) * morphSpan)));
             }
           }
         }

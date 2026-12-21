@@ -1,11 +1,22 @@
 {
-  "version": "1.6.0",
+  "version": "1.7.0",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.7.0",
+      "type": "minor",
+      "date": "2026-12-22",
+      "title": "AI Morph Bridge (Seamless Seam Frame Generator)",
+      "changes": [
+        "Added AI Morph Bridge junction transition (Insert Extra Frames, 2–24f at 24p / 4–48f at 48p, default 8f) that synthesizes smooth intermediate frames between adjacent clips without trimming either clip",
+        "Uses local GPU RIFE AI (rife-ncnn-vulkan) with ease-in-out timing and automatic FFmpeg optical-flow (minterpolate) fallback, cached per seam hash in project cache/",
+        "Added instant lag-free timeline preview and frame-by-frame scrubbing via sprite-sheet canvas overlay (keeping both video players preloaded for zero black flashes) plus seamless 24p/48p and chunked MP4 export"
+      ]
+    },
     {
       "version": "1.6.0",
       "type": "minor",

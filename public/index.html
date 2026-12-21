@@ -12,7 +12,7 @@
     rel="stylesheet"
   />
   <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261221c" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=20261221c" />
+  <link rel="stylesheet" href="/styles.css?v=20261222a" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -30,7 +30,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.6.0</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.7.0</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -191,6 +191,7 @@
                 <div id="previewVideoLayer" class="preview-video-layer">
                   <video id="videoPlayerA" class="stage-video active" playsinline preload="auto"></video>
                   <video id="videoPlayerB" class="stage-video" playsinline preload="auto"></video>
+                  <canvas id="previewBridgeCanvas" class="stage-bridge-canvas hidden"></canvas>
                 </div>
                 <audio id="sourceAudioPlayer" preload="auto"></audio>
                 <div id="previewFilterOverlay" class="preview-filter-overlay"></div>
@@ -1115,6 +1116,14 @@
           <small id="transOptFadeWhiteHint">Symmetrical ramp + 1f white (+1f duration)</small>
         </span>
       </button>
+      <div class="transition-section-label">AI Seamless Bridge (Insert Extra Frames)</div>
+      <button type="button" id="transOptAiMorphBtn" class="transition-opt-btn" data-transition-type="ai_morph">
+        <span class="material-symbols-rounded">auto_awesome</span>
+        <span class="transition-opt-text">
+          <strong>AI Morph Bridge</strong>
+          <small id="transOptAiMorphHint">Generates +8 smooth frames between clips</small>
+        </span>
+      </button>
       <div class="transition-section-label">Zoom Cut (CapCut)</div>
       <div class="transition-grid-2">
         <button type="button" class="transition-opt-btn" data-transition-type="zoom_in">
@@ -1268,6 +1277,26 @@
         <button type="button" id="transitionRampPlusBtn" class="btn btn-outlined btn-sm" title="+1 frame">+</button>
         <span class="transition-ramp-unit">f</span>
       </div>
+    </div>
+    <div id="transitionAiMorphRow" class="transition-ai-morph-row hidden">
+      <div class="ai-morph-presets" role="group" aria-label="AI Morph frame presets">
+        <button type="button" class="ai-morph-preset-btn" data-morph-frames="4">4f</button>
+        <button type="button" class="ai-morph-preset-btn" data-morph-frames="8">8f</button>
+        <button type="button" class="ai-morph-preset-btn" data-morph-frames="12">12f</button>
+        <button type="button" class="ai-morph-preset-btn" data-morph-frames="16">16f</button>
+      </div>
+      <div class="ai-morph-controls">
+        <select id="transitionAiMorphEngineSelect" class="input-select-sm" title="AI Morph Engine">
+          <option value="auto">Auto (RIFE → FFmpeg)</option>
+          <option value="rife">RIFE AI (GPU)</option>
+          <option value="ffmpeg">FFmpeg Optical Flow</option>
+        </select>
+        <button type="button" id="transitionAiMorphRegenBtn" class="btn btn-outlined btn-sm" title="Regenerate AI Morph frames">
+          <span class="material-symbols-rounded">autorenew</span>
+          <span>Regenerate</span>
+        </button>
+      </div>
+      <span id="transitionAiMorphStatus" class="ai-morph-status"></span>
     </div>
   </div>
 
@@ -2000,6 +2029,6 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261221c"></script>
+  <script src="/app.js?v=20261222a"></script>
 </body>
 </html>

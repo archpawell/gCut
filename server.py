@@ -63,10 +63,12 @@ XFADE_TRANSITIONS_MAP = {
 }
 OVERLAP_TRANSITIONS = set(SLIDE_TRANSITIONS) | set(WHIP_TRANSITIONS) | set(ZOOM_TRANSITIONS) | {'glitch'} | set(XFADE_TRANSITIONS_MAP.keys())
 ALLOWED_TRACK_TRANSITIONS = (
-    {'transform', 'fast_forward', 'fast_backward'}
+    {'transform', 'fast_forward', 'fast_backward', 'ai_morph'}
     | set(FADE_TRANSITIONS)
     | OVERLAP_TRANSITIONS
 )
+ALLOWED_MORPH_ENGINES = {'auto', 'rife', 'ffmpeg'}
+AI_MORPH_CACHE_SCHEMA = 'ai_morph_v1'
 ALLOWED_VIDEO_FILTERS = {
     'fog', 'sepia', 'bw',
     'shake', 'halo', 'chromatic', 'vhs', 'retro_dv', 'film_grain',
@@ -101,6 +103,8 @@ master_jobs_lock = threading.Lock()
 master_jobs = {}
 master_uploads_lock = threading.Lock()
 master_uploads = {}
+ai_morph_inflight_lock = threading.Lock()
+ai_morph_inflight_locks = {}
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PUBLIC_DIR = os.path.join(APP_DIR, 'public')
@@ -109,7 +113,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.6.0',
+        'version': '1.7.0',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -118,7 +122,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.6.0').lstrip('vV').strip() or '1.6.0'
+                ver = str(data.get('version') or '1.7.0').lstrip('vV').strip() or '1.7.0'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -1636,6 +1640,23 @@ def normalize_forced_48_engine(val):
     return clean if clean in ALLOWED_FORCED_48_MODES else None
 
 
+def normalize_morph_engine(val):
+    clean = str(val or 'auto').strip().lower()
+    return clean if clean in ALLOWED_MORPH_ENGINES else 'auto'
+
+
+def _copy_ai_morph_meta_fields(src_dict, dst_dict):
+    dst_dict['morphEngine'] = normalize_morph_engine(src_dict.get('morphEngine'))
+    for key in ('bridgeHash', 'bridgeEngineUsed', 'bridgeClientKey'):
+        val = src_dict.get(key)
+        if isinstance(val, str) and val.strip():
+            dst_dict[key] = val.strip()
+    meta = src_dict.get('bridgeMeta')
+    if isinstance(meta, dict):
+        dst_dict['bridgeMeta'] = copy.deepcopy(meta)
+    return dst_dict
+
+
 def check_project_48_export_readiness(project, paths_obj):
     if normalize_target_fps(project.get('targetFps')) != 48:
         return {
@@ -1852,6 +1873,8 @@ def get_transition_net_delta(trans):
         return -6 * r
     if trans_type == 'fast_backward':
         return r
+    if trans_type == 'ai_morph':
+        return r
     return 0
 
 
@@ -1953,6 +1976,15 @@ def resolve_track1_layout_and_transitions(track1, raw_transitions):
                 'type': 'fast_backward',
                 'rampFrames': max(2, min(16, rf if rf > 0 else 6)),
             })
+        elif c_type == 'ai_morph' and a['durationFrames'] >= 1 and b['durationFrames'] >= 1:
+            m_obj = {
+                'fromClipId': a_id,
+                'toClipId': b_id,
+                'type': 'ai_morph',
+                'rampFrames': max(2, min(24, rf if rf > 0 else 8)),
+            }
+            _copy_ai_morph_meta_fields(candidate, m_obj)
+            junction_raw.append(m_obj)
         else:
             junction_raw.append(None)
 
@@ -1963,8 +1995,8 @@ def resolve_track1_layout_and_transitions(track1, raw_transitions):
             resolved_transitions.append(None)
             continue
         t_type = t['type']
-        if t_type == 'transform':
-            resolved_transitions.append(t)
+        if t_type == 'transform' or t_type == 'ai_morph':
+            resolved_transitions.append(dict(t))
             continue
         a = clips[i]
         b = clips[i + 1]
@@ -2366,7 +2398,12 @@ def normalize_project_data(project):
                 and t.get('type') in ALLOWED_TRACK_TRANSITIONS
             ):
                 tc = dict(t)
-                tc['rampFrames'] = max(1, js_round(to_number(t.get('rampFrames'), 1)))
+                if tc.get('type') == 'ai_morph':
+                    rf = js_round(to_number(t.get('rampFrames'), 8))
+                    tc['rampFrames'] = max(2, min(24, rf if rf > 0 else 8))
+                    _copy_ai_morph_meta_fields(t, tc)
+                else:
+                    tc['rampFrames'] = max(1, js_round(to_number(t.get('rampFrames'), 1)))
                 norm_trans.append(tc)
     project['transitions'] = norm_trans
     project['filters'] = normalize_video_filters(project.get('filters'))
@@ -3900,7 +3937,16 @@ def _compute_export_chunk_hash(encoding_sig, chunk_duration_frames, chunk_clips,
         })
 
     trans_sig = [
-        {'type': t['type'], 'rampFrames': t['rampFrames']} if t else None
+        (
+            {
+                'type': t['type'],
+                'rampFrames': t['rampFrames'],
+                'morphEngine': normalize_morph_engine(t.get('morphEngine')),
+                'bridgeHash': t.get('bridgeHash') or '',
+            }
+            if t and t.get('type') == 'ai_morph'
+            else ({'type': t['type'], 'rampFrames': t['rampFrames']} if t else None)
+        )
         for t in chunk_transitions
     ]
 
@@ -3994,6 +4040,19 @@ def _build_segment_ffmpeg_spec(
         aj_copy['audioInputIdx'] = idx
         audio_use_count[idx] = audio_use_count.get(idx, 0) + 1
         a_entries.append(aj_copy)
+
+    t_entries = []
+    for t in chunk_transitions:
+        if t and t.get('type') == 'ai_morph':
+            t_copy = dict(t)
+            b_path = t_copy.get('bridgeVideoPath') or ''
+            b_hash = t_copy.get('bridgeHash') or b_path
+            idx = ensure_input('bridge::' + b_hash, b_path)
+            t_copy['bridgeInputIdx'] = idx
+            video_use_count[idx] = video_use_count.get(idx, 0) + 1
+            t_entries.append(t_copy)
+        else:
+            t_entries.append(t)
 
     filter_lines = []
     video_pad_cursor = {}
@@ -4106,7 +4165,7 @@ def _build_segment_ffmpeg_spec(
         right_out = clip['rightTransitionFrames'] * fps_mult
         has_left = left_out > 0
         has_right = right_out > 0
-        out_trans_i = chunk_transitions[i] if i < len(chunk_transitions) else None
+        out_trans_i = t_entries[i] if i < len(t_entries) else None
         has_fb_right = bool(out_trans_i and out_trans_i['type'] == 'fast_backward')
         slice_count = (1 if has_left else 0) + 1 + (1 if has_right else 0) + (1 if has_fb_right else 0)
 
@@ -4131,7 +4190,7 @@ def _build_segment_ffmpeg_spec(
         right_start = dur_out - right_out
 
         if has_left:
-            in_trans = chunk_transitions[i - 1]
+            in_trans = t_entries[i - 1]
             if in_trans and in_trans['type'] in FADE_TRANSITIONS:
                 fade_color = 'white' if in_trans['type'] == 'fade_white' else 'black'
                 ramp = left_end
@@ -4188,12 +4247,12 @@ def _build_segment_ffmpeg_spec(
     v_concat_pads = []
     for i in range(len(v_entries)):
         if i > 0:
-            prev_trans = chunk_transitions[i - 1]
+            prev_trans = t_entries[i - 1]
             if prev_trans and prev_trans['type'] in FADE_TRANSITIONS:
                 v_concat_pads.append('[v_left_{}]'.format(i))
         v_concat_pads.append('[v_body_{}]'.format(i))
         if i < len(v_entries) - 1:
-            next_trans = chunk_transitions[i]
+            next_trans = t_entries[i]
             if next_trans and next_trans['type'] == 'transform':
                 filter_lines.append(
                     "[v_right_{i}][v_left_{n}]blend=all_expr='(A+B)/2',setpts=PTS-STARTPTS[vtrans_{i}]".format(
@@ -4304,6 +4363,18 @@ def _build_segment_ffmpeg_spec(
                 v_concat_pads.extend(['[vff_a_{}]'.format(i), '[vff_b_{}]'.format(i)])
             elif next_trans and next_trans['type'] == 'fast_backward':
                 v_concat_pads.append('[v_fb_{}]'.format(i))
+            elif next_trans and next_trans['type'] == 'ai_morph':
+                b_pad = next_video_pad(next_trans['bridgeInputIdx'])
+                bridge_frames_out = next_trans['rampFrames'] * fps_mult
+                filter_lines.append(
+                    '{b_pad}fps={fps},scale={w}:{h}:flags=lanczos:force_original_aspect_ratio=decrease,'
+                    'pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p,'
+                    'tpad=stop_mode=clone:stop=2,trim=start_frame=0:end_frame={bf},'
+                    'setpts=PTS-STARTPTS[vbridge_{i}]'.format(
+                        b_pad=b_pad, fps=out_fps, w=out_w, h=out_h, bf=bridge_frames_out, i=i
+                    )
+                )
+                v_concat_pads.append('[vbridge_{}]'.format(i))
 
     filter_by_op = {k: {} for k in ALLOWED_VIDEO_FILTERS}
     blur_io_segments = []
@@ -5032,6 +5103,24 @@ def build_export_pipeline(project, paths_obj, options):
             clip['needsInlineMinterpolate'] = False
             rife_needed_by_clip.append(False)
 
+        for bt_i, bt in enumerate(junction_transitions):
+            if not (bt and bt.get('type') == 'ai_morph'):
+                continue
+            ca = t1_resolved[bt_i]
+            cb = t1_resolved[bt_i + 1]
+            eff_morph_eng = _resolve_effective_morph_engine(bt.get('morphEngine'))
+            bh = _compute_ai_morph_hash(
+                ca, ca['source'], cb, cb['source'],
+                bt['rampFrames'], out_fps, eff_morph_eng,
+                bool(ca.get('videoInputIs48')), ca.get('effectiveInterpEngine'),
+                bool(cb.get('videoInputIs48')), cb.get('effectiveInterpEngine'),
+            )
+            bp = os.path.join(paths_obj['cacheDir'], 'bridge_{}.mp4'.format(bh))
+            bt['bridgeHash'] = bh
+            bt['bridgeVideoPath'] = bp
+            bt['effectiveMorphEngine'] = eff_morph_eng
+            bt['_morphPairIdx'] = bt_i
+
     target_chunk_sec = get_export_chunk_target_seconds()
     target_chunk_frames = max(24, js_round(target_chunk_sec * FPS))
     grace_chunk_frames = max(24, js_round(target_chunk_frames * 0.3))
@@ -5062,6 +5151,8 @@ def build_export_pipeline(project, paths_obj, options):
             chunk_plans = []
             rife_tasks = []
             rife_seen_ids = set()
+            ai_morph_tasks = []
+            morph_seen_hashes = set()
 
             for ch in chunks:
                 local_filters = _slice_filters_for_window(norm_filters, ch['startFrame'], ch['endFrame'])
@@ -5089,6 +5180,27 @@ def build_export_pipeline(project, paths_obj, options):
                                     'sourcePath': c['source']['path'],
                                     'cachePath': cache_48,
                                     'cacheFile': os.path.basename(cache_48),
+                                })
+                    for bt in ch['junctionTransitions']:
+                        if bt and bt.get('type') == 'ai_morph':
+                            bh = bt.get('bridgeHash') or ''
+                            bp = bt.get('bridgeVideoPath') or ''
+                            p_idx = bt.get('_morphPairIdx')
+                            if bp and not (os.path.isfile(bp) and os.path.getsize(bp) > 0) and bh not in morph_seen_hashes and p_idx is not None:
+                                morph_seen_hashes.add(bh)
+                                ca = t1_resolved[p_idx]
+                                cb = t1_resolved[p_idx + 1]
+                                ai_morph_tasks.append({
+                                    'hash': bh,
+                                    'cachePath': bp,
+                                    'clipA': ca,
+                                    'sourceA': ca['source'],
+                                    'clipB': cb,
+                                    'sourceB': cb['source'],
+                                    'rampFrames': bt['rampFrames'],
+                                    'outFps': out_fps,
+                                    'morphEngine': bt.get('morphEngine') or 'auto',
+                                    'interpEngine': interp_engine,
                                 })
 
                 seg_spec = _build_segment_ffmpeg_spec(
@@ -5134,6 +5246,7 @@ def build_export_pipeline(project, paths_obj, options):
                 'targetFps': target_fps,
                 'interpolationEngine': interp_engine,
                 'rifeTasks': rife_tasks,
+                'aiMorphTasks': ai_morph_tasks,
                 'pathsObj': paths_obj,
             }
 
@@ -5151,6 +5264,30 @@ def build_export_pipeline(project, paths_obj, options):
                     'sourcePath': src['path'],
                     'cachePath': clip['videoInputPath'],
                     'cacheFile': os.path.basename(clip['videoInputPath']),
+                })
+
+    ai_morph_tasks = []
+    morph_seen_hashes = set()
+    for bt in junction_transitions:
+        if bt and bt.get('type') == 'ai_morph':
+            bh = bt.get('bridgeHash') or ''
+            bp = bt.get('bridgeVideoPath') or ''
+            p_idx = bt.get('_morphPairIdx')
+            if bp and not (os.path.isfile(bp) and os.path.getsize(bp) > 0) and bh not in morph_seen_hashes and p_idx is not None:
+                morph_seen_hashes.add(bh)
+                ca = t1_resolved[p_idx]
+                cb = t1_resolved[p_idx + 1]
+                ai_morph_tasks.append({
+                    'hash': bh,
+                    'cachePath': bp,
+                    'clipA': ca,
+                    'sourceA': ca['source'],
+                    'clipB': cb,
+                    'sourceB': cb['source'],
+                    'rampFrames': bt['rampFrames'],
+                    'outFps': out_fps,
+                    'morphEngine': bt.get('morphEngine') or 'auto',
+                    'interpEngine': interp_engine,
                 })
 
     local_filters = _slice_filters_for_window(norm_filters, 0, max(1, total_track1_frames))
@@ -5197,6 +5334,7 @@ def build_export_pipeline(project, paths_obj, options):
         'targetFps': target_fps,
         'interpolationEngine': interp_engine,
         'rifeTasks': rife_tasks,
+        'aiMorphTasks': ai_morph_tasks,
         'pathsObj': paths_obj,
     }
 
@@ -5237,6 +5375,526 @@ def _run_ffmpeg_monitored(job_id, ffmpeg_args, cancel_event, on_time_cb=None):
     return code, stderr_tail
 
 
+def _get_ai_morph_lock(bridge_hash):
+    with ai_morph_inflight_lock:
+        lk = ai_morph_inflight_locks.get(bridge_hash)
+        if lk is None:
+            lk = threading.Lock()
+            ai_morph_inflight_locks[bridge_hash] = lk
+        return lk
+
+
+def _resolve_effective_morph_engine(requested):
+    req = normalize_morph_engine(requested)
+    if req == 'auto':
+        return 'rife' if (rife_path and rife_model_dir) else 'ffmpeg'
+    if req == 'rife':
+        if not (rife_path and rife_model_dir):
+            raise ValueError(
+                'RIFE AI engine selected, but rife-ncnn-vulkan or model files were not found. '
+                'Switch AI Morph engine to Auto or FFmpeg.'
+            )
+        return 'rife'
+    return 'ffmpeg'
+
+
+def _build_clip_grade_vf_parts(clip):
+    parts = []
+    if bool(clip.get('mirrored')):
+        parts.append('hflip')
+    exposure = clamp_color_grade(clip.get('exposure'))
+    saturation = clamp_color_grade(clip.get('saturation'))
+    contrast = clamp_color_grade(clip.get('contrast'))
+    hue = clamp_hue_grade(clip.get('hue'))
+    red = clamp_color_grade(clip.get('red'))
+    green = clamp_color_grade(clip.get('green'))
+    blue = clamp_color_grade(clip.get('blue'))
+    if exposure != 0:
+        exp_factor = '{:.3f}'.format(1.0 + exposure / 100.0)
+        parts.extend([
+            'format=yuv420p',
+            "lutyuv=y='clip(16+(val-16)*{},16,235)'".format(exp_factor),
+        ])
+    if contrast != 0 or saturation != 0:
+        con_factor = '{:.3f}'.format(1.0 + contrast / 100.0)
+        sat_factor = '{:.3f}'.format(1.0 + saturation / 100.0)
+        parts.append('eq=contrast={}:saturation={}'.format(con_factor, sat_factor))
+    if hue != 0:
+        parts.append('hue=h={}'.format(hue))
+    if red != 0 or green != 0 or blue != 0:
+        r_gain = max(0.0, 1.0 + red / 100.0)
+        g_gain = max(0.0, 1.0 + green / 100.0)
+        b_gain = max(0.0, 1.0 + blue / 100.0)
+        parts.extend([
+            'colorchannelmixer=rr={:.3f}:gg={:.3f}:bb={:.3f}'.format(r_gain, g_gain, b_gain),
+            'format=yuv420p',
+        ])
+    return parts
+
+
+def _resolve_clip_video_input(paths_obj, clip, source, target_fps, interp_engine):
+    clip_forced = normalize_forced_48_engine(clip.get('forced48Engine'))
+    clip_engine = clip_forced or normalize_interpolation_engine(interp_engine)
+    if target_fps == 48 and clip_forced == 'keep24':
+        return source.get('path') or '', False, 'keep24'
+    if target_fps == 48 and is_source_natively_48fps(source):
+        return source.get('path') or '', True, None
+    if target_fps == 48 and not is_source_natively_48fps(source):
+        cache_48 = get_source_48_cache_path(paths_obj, source['id'], clip_engine)
+        if os.path.isfile(cache_48) and os.path.getsize(cache_48) > 0:
+            return cache_48, True, clip_engine
+        return source.get('path') or '', False, None
+    return source.get('path') or '', False, None
+
+
+def _compute_ai_morph_canvas_size(src_a, src_b):
+    w_a = max(0, js_round(to_number((src_a or {}).get('width'), 0)))
+    h_a = max(0, js_round(to_number((src_a or {}).get('height'), 0)))
+    w_b = max(0, js_round(to_number((src_b or {}).get('width'), 0)))
+    if w_a <= 0 or h_a <= 0:
+        return 1920, 1080
+    bw = min(3840, max(w_a, w_b))
+    bw = max(2, (bw // 2) * 2)
+    bh = js_round(bw * (float(h_a) / float(w_a)))
+    if bh > 2160:
+        bh = 2160
+        bw = js_round(bh * (float(w_a) / float(h_a)))
+        bw = max(2, min(3840, (bw // 2) * 2))
+    bh = max(2, (bh // 2) * 2)
+    return bw, bh
+
+
+def _compute_ai_morph_hash(
+    clip_a,
+    src_a,
+    clip_b,
+    src_b,
+    ramp_frames,
+    out_fps,
+    effective_engine,
+    video_is_48_a=False,
+    video_eng_a=None,
+    video_is_48_b=False,
+    video_eng_b=None,
+):
+    bw, bh = _compute_ai_morph_canvas_size(src_a, src_b)
+
+    def _clip_sig(clip, src, is_48, v_eng):
+        src_path = (src or {}).get('path') or ''
+        spd = to_number(clip.get('speed'), 1.0)
+        speed = spd if spd > 0 else 1.0
+        in_f = max(0, js_round(to_number(clip.get('inFrame'), 0)))
+        raw_out = to_number(clip.get('outFrame'), 0)
+        out_f = max(in_f + 1, js_round(raw_out if raw_out > 0 else in_f + 1))
+        return {
+            'sourcePath': os.path.abspath(str(src_path)) if src_path else '',
+            'sourceStat': _get_file_stat_sig(src_path),
+            'videoInputIs48': bool(is_48),
+            'videoInputEngine': v_eng,
+            'inFrame': in_f,
+            'outFrame': out_f,
+            'speed': round(float(speed), 6),
+            'reversed': bool(clip.get('reversed')),
+            'mirrored': bool(clip.get('mirrored')),
+            'exposure': clamp_color_grade(clip.get('exposure')),
+            'saturation': clamp_color_grade(clip.get('saturation')),
+            'contrast': clamp_color_grade(clip.get('contrast')),
+            'hue': clamp_hue_grade(clip.get('hue')),
+            'red': clamp_color_grade(clip.get('red')),
+            'green': clamp_color_grade(clip.get('green')),
+            'blue': clamp_color_grade(clip.get('blue')),
+        }
+
+    payload = {
+        'schema': AI_MORPH_CACHE_SCHEMA,
+        'clipA': _clip_sig(clip_a, src_a, video_is_48_a, video_eng_a),
+        'clipB': _clip_sig(clip_b, src_b, video_is_48_b, video_eng_b),
+        'rampFrames': max(2, min(24, js_round(to_number(ramp_frames, 8)))),
+        'outFps': 48 if out_fps == 48 else 24,
+        'effectiveEngine': effective_engine,
+        'rifeModelName': os.path.basename(rife_model_dir) if (effective_engine == 'rife' and rife_model_dir) else None,
+        'bw': bw,
+        'bh': bh,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()[:20]
+
+
+def _extract_clip_boundary_frame(video_path, is_48, clip, which_end, out_fps, bw, bh, out_png, cancel_event=None, job_id=None):
+    if not ffmpeg_path:
+        raise RuntimeError('FFmpeg not found. Install via: brew install ffmpeg')
+    in_fps = 48.0 if is_48 else float(FPS)
+    fps_mult = 2 if out_fps == 48 else 1
+    in_f = max(0, js_round(to_number(clip.get('inFrame'), 0)))
+    raw_out = to_number(clip.get('outFrame'), 0)
+    out_f = max(in_f + 1, js_round(raw_out if raw_out > 0 else in_f + 1))
+    spd = to_number(clip.get('speed'), 1.0)
+    speed = spd if spd > 0 else 1.0
+    reversed_flag = bool(clip.get('reversed'))
+
+    dur_24 = get_post_speed_duration_frames(in_f, out_f, speed)
+    dur_out = max(1, dur_24 * fps_mult)
+    in_sec = in_f / float(FPS)
+    max_sec = max(in_sec, (out_f / float(FPS)) - (1.0 / in_fps))
+
+    if which_end == 'first':
+        target_sec = max_sec if reversed_flag else in_sec
+    else:
+        rel_sec = ((dur_out - 1) / float(out_fps)) * speed
+        if reversed_flag:
+            target_sec = max(in_sec, min(max_sec, (out_f / float(FPS)) - rel_sec - (1.0 / in_fps)))
+        else:
+            target_sec = max(in_sec, min(max_sec, in_sec + rel_sec))
+
+    vf_parts = _build_clip_grade_vf_parts(clip)
+    vf_parts.extend([
+        'scale={}:{}:flags=lanczos:force_original_aspect_ratio=decrease'.format(bw, bh),
+        'pad={}:{}:(ow-iw)/2:(oh-ih)/2:black'.format(bw, bh),
+        'setsar=1',
+        'format=rgb24',
+    ])
+    vf_str = ','.join(vf_parts)
+
+    args = [
+        ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+        '-ss', '{:.6f}'.format(max(0.0, target_sec)),
+        '-i', video_path,
+        '-frames:v', '1',
+        '-vf', vf_str,
+        out_png,
+    ]
+    res = _run_cancellable_capture(args, timeout_sec=120, cancel_event=cancel_event, job_id=job_id)
+    if res.returncode == 0 and os.path.isfile(out_png) and os.path.getsize(out_png) > 0:
+        return
+
+    near_eof = (which_end == 'last' and not reversed_flag) or (which_end == 'first' and reversed_flag)
+    if near_eof:
+        retry_args = [
+            ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+            '-sseof', '-0.15',
+            '-i', video_path,
+            '-update', '1',
+            '-frames:v', '1',
+            '-vf', vf_str,
+            out_png,
+        ]
+    else:
+        retry_args = [
+            ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+            '-ss', '0',
+            '-i', video_path,
+            '-frames:v', '1',
+            '-vf', vf_str,
+            out_png,
+        ]
+    retry_res = _run_cancellable_capture(retry_args, timeout_sec=120, cancel_event=cancel_event, job_id=job_id)
+    if retry_res.returncode != 0 or not os.path.isfile(out_png) or os.path.getsize(out_png) == 0:
+        err_msg = (retry_res.stderr or res.stderr).decode('utf-8', errors='replace').strip()
+        raise RuntimeError(err_msg or 'Failed extracting {} boundary frame from {}'.format(which_end, os.path.basename(video_path)))
+
+
+def _compute_eased_morph_timesteps(total_frames):
+    out = []
+    m = max(1, int(total_frames))
+    for k in range(1, m + 1):
+        u = float(k) / float(m + 1)
+        t = 0.30 * u + 0.70 * (0.5 - 0.5 * math.cos(math.pi * u))
+        out.append(max(0.01, min(0.99, t)))
+    return out
+
+
+def _generate_ai_morph_frames_rife_doubling(frame_a, frame_b, out_frames_dir, total_frames, cancel_event=None, job_id=None):
+    work_dir = tempfile.mkdtemp(prefix='gcut_morph_rife_d_')
+    try:
+        cur_dir = os.path.join(work_dir, 'pass_0')
+        os.makedirs(cur_dir, exist_ok=True)
+        shutil.copy2(frame_a, os.path.join(cur_dir, '00000001.png'))
+        shutil.copy2(frame_b, os.path.join(cur_dir, '00000002.png'))
+        cur_count = 2
+        depth = min(5, max(2, int(math.ceil(math.log2(max(2, total_frames + 1)))) + 1))
+
+        for p_idx in range(depth):
+            if cancel_event is not None and cancel_event.is_set():
+                raise _ExportCancelledError('Export cancelled by user')
+            next_dir = os.path.join(work_dir, 'pass_{}'.format(p_idx + 1))
+            os.makedirs(next_dir, exist_ok=True)
+            rife_args = [
+                rife_path,
+                '-i', cur_dir,
+                '-o', next_dir,
+                '-m', rife_model_dir,
+                '-f', '%08d.png',
+                '-j', '2:2:2',
+            ]
+            res = _run_cancellable_capture(rife_args, timeout_sec=600, cancel_event=cancel_event, job_id=job_id)
+            if res.returncode != 0:
+                err_txt = (res.stderr or res.stdout).decode('utf-8', errors='replace').strip()
+                raise RuntimeError(err_txt or 'rife-ncnn-vulkan doubling failed with code {}'.format(res.returncode))
+            out_files = sorted(f for f in os.listdir(next_dir) if f.lower().endswith('.png'))
+            expected_span = max(2, 2 * cur_count - 1)
+            if len(out_files) > expected_span:
+                for extra in out_files[expected_span:]:
+                    os.unlink(os.path.join(next_dir, extra))
+                out_files = out_files[:expected_span]
+            cur_dir = next_dir
+            cur_count = len(out_files)
+            if cur_count < 3:
+                raise RuntimeError('RIFE doubling produced fewer than 3 frames')
+
+        final_files = sorted(f for f in os.listdir(cur_dir) if f.lower().endswith('.png'))
+        k_total = len(final_files)
+        t_list = _compute_eased_morph_timesteps(total_frames)
+        os.makedirs(out_frames_dir, exist_ok=True)
+        for out_idx, t_val in enumerate(t_list, start=1):
+            pick = max(1, min(k_total - 2, js_round(t_val * (k_total - 1))))
+            shutil.copy2(
+                os.path.join(cur_dir, final_files[pick]),
+                os.path.join(out_frames_dir, '{:08d}.png'.format(out_idx)),
+            )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _generate_ai_morph_frames_rife(frame_a, frame_b, out_frames_dir, total_frames, cancel_event=None, job_id=None):
+    if not (rife_path and rife_model_dir):
+        raise RuntimeError('RIFE AI engine is unavailable')
+    os.makedirs(out_frames_dir, exist_ok=True)
+    model_name = os.path.basename(rife_model_dir).lower()
+    if 'v4' in model_name:
+        t_list = _compute_eased_morph_timesteps(total_frames)
+        use_doubling = False
+        for k, t_k in enumerate(t_list, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise _ExportCancelledError('Export cancelled by user')
+            out_png = os.path.join(out_frames_dir, '{:08d}.png'.format(k))
+            rife_args = [
+                rife_path,
+                '-0', frame_a,
+                '-1', frame_b,
+                '-o', out_png,
+                '-m', rife_model_dir,
+                '-s', '{:.6f}'.format(t_k),
+            ]
+            res = _run_cancellable_capture(rife_args, timeout_sec=180, cancel_event=cancel_event, job_id=job_id)
+            if res.returncode != 0 or not os.path.isfile(out_png) or os.path.getsize(out_png) == 0:
+                if k == 1:
+                    use_doubling = True
+                    break
+                err_txt = (res.stderr or res.stdout).decode('utf-8', errors='replace').strip()
+                raise RuntimeError(err_txt or 'rife-ncnn-vulkan frame {} failed'.format(k))
+        if not use_doubling:
+            return
+        for fname in os.listdir(out_frames_dir):
+            if fname.lower().endswith('.png'):
+                os.unlink(os.path.join(out_frames_dir, fname))
+
+    _generate_ai_morph_frames_rife_doubling(frame_a, frame_b, out_frames_dir, total_frames, cancel_event=cancel_event, job_id=job_id)
+
+
+def _generate_ai_morph_frames_ffmpeg(frame_a, frame_b, out_frames_dir, total_frames, cancel_event=None, job_id=None):
+    if not ffmpeg_path:
+        raise RuntimeError('FFmpeg not found. Install via: brew install ffmpeg')
+    m = max(1, int(total_frames))
+    os.makedirs(out_frames_dir, exist_ok=True)
+    fc = (
+        '[0:v]format=yuv420p,split=2[a0][a1];'
+        '[1:v]format=yuv420p,split=2[b0][b1];'
+        '[a0][a1][b0][b1]concat=n=4:v=1:a=0,settb=1/1000,setpts=N*1000,'
+        'minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=none,'
+        'trim=start_frame={sf}:end_frame={ef},setpts=PTS-STARTPTS'
+    ).format(fps=m + 1, sf=m + 2, ef=2 * m + 2)
+    args = [
+        ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+        '-i', frame_a,
+        '-i', frame_b,
+        '-filter_complex', fc,
+        os.path.join(out_frames_dir, '%08d.png'),
+    ]
+    res = _run_cancellable_capture(args, timeout_sec=600, cancel_event=cancel_event, job_id=job_id)
+    if res.returncode != 0:
+        err_txt = res.stderr.decode('utf-8', errors='replace').strip()
+        raise RuntimeError(err_txt or 'FFmpeg minterpolate morph failed with code {}'.format(res.returncode))
+    produced = sorted(f for f in os.listdir(out_frames_dir) if f.lower().endswith('.png'))
+    if not produced:
+        raise RuntimeError('FFmpeg minterpolate morph yielded 0 frames')
+    if len(produced) > m:
+        for extra in produced[m:]:
+            os.unlink(os.path.join(out_frames_dir, extra))
+        produced = produced[:m]
+    while len(produced) < m:
+        dst_name = '{:08d}.png'.format(len(produced) + 1)
+        shutil.copy2(os.path.join(out_frames_dir, produced[-1]), os.path.join(out_frames_dir, dst_name))
+        produced.append(dst_name)
+
+
+def _ensure_ai_morph_bridge(
+    paths_obj,
+    clip_a,
+    src_a,
+    clip_b,
+    src_b,
+    ramp_frames,
+    out_fps,
+    morph_engine='auto',
+    interp_engine='ffmpeg',
+    force=False,
+    cancel_event=None,
+    job_id=None,
+    explicit_video_a=None,
+    explicit_video_b=None,
+):
+    ensure_project_dirs(paths_obj)
+    req_engine = normalize_morph_engine(morph_engine)
+    eff_engine = _resolve_effective_morph_engine(req_engine)
+    safe_ramp = max(2, min(24, js_round(to_number(ramp_frames, 8))))
+    safe_out_fps = 48 if out_fps == 48 else 24
+    fps_mult = 2 if safe_out_fps == 48 else 1
+    total_frames = safe_ramp * fps_mult
+    bw, bh = _compute_ai_morph_canvas_size(src_a, src_b)
+
+    if explicit_video_a is not None:
+        v_path_a, v_is_48_a, v_eng_a = explicit_video_a
+    else:
+        v_path_a, v_is_48_a, v_eng_a = _resolve_clip_video_input(paths_obj, clip_a, src_a, safe_out_fps, interp_engine)
+    if explicit_video_b is not None:
+        v_path_b, v_is_48_b, v_eng_b = explicit_video_b
+    else:
+        v_path_b, v_is_48_b, v_eng_b = _resolve_clip_video_input(paths_obj, clip_b, src_b, safe_out_fps, interp_engine)
+
+    if not v_path_a or not os.path.isfile(str(v_path_a)):
+        raise ValueError('Missing video file for Clip A: {}'.format((src_a or {}).get('name') or 'Clip A'))
+    if not v_path_b or not os.path.isfile(str(v_path_b)):
+        raise ValueError('Missing video file for Clip B: {}'.format((src_b or {}).get('name') or 'Clip B'))
+
+    bridge_hash = _compute_ai_morph_hash(
+        clip_a, src_a, clip_b, src_b,
+        safe_ramp, safe_out_fps, eff_engine,
+        v_is_48_a, v_eng_a, v_is_48_b, v_eng_b,
+    )
+    video_file = 'bridge_{}.mp4'.format(bridge_hash)
+    preview_file = 'bridge_{}_preview.jpg'.format(bridge_hash)
+    meta_file = 'bridge_{}.json'.format(bridge_hash)
+    video_path = os.path.join(paths_obj['cacheDir'], video_file)
+    preview_path = os.path.join(paths_obj['cacheDir'], preview_file)
+    meta_path = os.path.join(paths_obj['cacheDir'], meta_file)
+    preview_url = '/api/projects/{}/cache/{}'.format(urllib.parse.quote(paths_obj['id']), urllib.parse.quote(preview_file))
+
+    lock = _get_ai_morph_lock(bridge_hash)
+    with lock:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _ExportCancelledError('Export cancelled by user')
+        if (
+            not force
+            and os.path.isfile(video_path) and os.path.getsize(video_path) > 0
+            and os.path.isfile(preview_path) and os.path.getsize(preview_path) > 0
+            and os.path.isfile(meta_path) and os.path.getsize(meta_path) > 0
+        ):
+            try:
+                with open(meta_path, 'r', encoding='utf-8') as f:
+                    cached_meta = json.load(f)
+                if isinstance(cached_meta, dict) and cached_meta.get('hash') == bridge_hash:
+                    cached_meta['cached'] = True
+                    cached_meta['previewUrl'] = preview_url
+                    return cached_meta
+            except Exception:
+                pass
+
+        work_dir = tempfile.mkdtemp(prefix='gcut_morph_')
+        tmp_mp4 = os.path.join(paths_obj['cacheDir'], '.tmp_bridge_{}_{}.mp4'.format(bridge_hash, secrets.token_hex(3)))
+        tmp_jpg = os.path.join(paths_obj['cacheDir'], '.tmp_bridge_{}_{}.jpg'.format(bridge_hash, secrets.token_hex(3)))
+        tmp_json = os.path.join(paths_obj['cacheDir'], '.tmp_bridge_{}_{}.json'.format(bridge_hash, secrets.token_hex(3)))
+        try:
+            frame_a = os.path.join(work_dir, 'frame_a.png')
+            frame_b = os.path.join(work_dir, 'frame_b.png')
+            frames_dir = os.path.join(work_dir, 'frames')
+            os.makedirs(frames_dir, exist_ok=True)
+
+            _extract_clip_boundary_frame(v_path_a, v_is_48_a, clip_a, 'last', safe_out_fps, bw, bh, frame_a, cancel_event=cancel_event, job_id=job_id)
+            _extract_clip_boundary_frame(v_path_b, v_is_48_b, clip_b, 'first', safe_out_fps, bw, bh, frame_b, cancel_event=cancel_event, job_id=job_id)
+
+            engine_used = eff_engine
+            if eff_engine == 'rife':
+                try:
+                    _generate_ai_morph_frames_rife(frame_a, frame_b, frames_dir, total_frames, cancel_event=cancel_event, job_id=job_id)
+                except _ExportCancelledError:
+                    raise
+                except Exception:
+                    if req_engine != 'auto':
+                        raise
+                    for fname in os.listdir(frames_dir):
+                        if fname.lower().endswith('.png'):
+                            os.unlink(os.path.join(frames_dir, fname))
+                    engine_used = 'ffmpeg'
+                    _generate_ai_morph_frames_ffmpeg(frame_a, frame_b, frames_dir, total_frames, cancel_event=cancel_event, job_id=job_id)
+            else:
+                _generate_ai_morph_frames_ffmpeg(frame_a, frame_b, frames_dir, total_frames, cancel_event=cancel_event, job_id=job_id)
+
+            if cancel_event is not None and cancel_event.is_set():
+                raise _ExportCancelledError('Export cancelled by user')
+
+            enc_args = [
+                ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+                '-framerate', str(safe_out_fps),
+                '-i', os.path.join(frames_dir, '%08d.png'),
+                '-frames:v', str(total_frames),
+                '-c:v', 'libx264', '-preset', 'fast', '-crf', '12',
+                '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+                '-video_track_timescale', str(safe_out_fps * 1000),
+                '-an', tmp_mp4,
+            ]
+            enc_res = _run_cancellable_capture(enc_args, timeout_sec=300, cancel_event=cancel_event, job_id=job_id)
+            if enc_res.returncode != 0 or not os.path.isfile(tmp_mp4) or os.path.getsize(tmp_mp4) == 0:
+                raise RuntimeError(enc_res.stderr.decode('utf-8', errors='replace').strip() or 'Failed encoding AI Morph bridge MP4')
+
+            cell_w = max(2, (min(640, bw) // 2) * 2)
+            cell_h = max(2, (js_round(cell_w * (float(bh) / float(bw))) // 2) * 2)
+            cols = min(8, total_frames)
+            rows = int(math.ceil(float(total_frames) / float(cols)))
+            sprite_args = [
+                ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+                '-framerate', str(safe_out_fps),
+                '-i', os.path.join(frames_dir, '%08d.png'),
+                '-frames:v', str(total_frames),
+                '-vf', 'scale={}:{}:flags=bilinear,tile={}x{}'.format(cell_w, cell_h, cols, rows),
+                '-q:v', '4',
+                tmp_jpg,
+            ]
+            spr_res = _run_cancellable_capture(sprite_args, timeout_sec=180, cancel_event=cancel_event, job_id=job_id)
+            if spr_res.returncode != 0 or not os.path.isfile(tmp_jpg) or os.path.getsize(tmp_jpg) == 0:
+                raise RuntimeError(spr_res.stderr.decode('utf-8', errors='replace').strip() or 'Failed generating AI Morph preview sprite')
+
+            meta = {
+                'cached': False,
+                'hash': bridge_hash,
+                'engineUsed': engine_used,
+                'fps': safe_out_fps,
+                'frames': total_frames,
+                'cols': cols,
+                'rows': rows,
+                'cellW': cell_w,
+                'cellH': cell_h,
+                'width': bw,
+                'height': bh,
+                'videoFile': video_file,
+                'previewFile': preview_file,
+                'previewUrl': preview_url,
+            }
+            with open(tmp_json, 'w', encoding='utf-8', newline='\n') as f:
+                json.dump(meta, f, indent=2)
+            os.replace(tmp_mp4, video_path)
+            os.replace(tmp_jpg, preview_path)
+            os.replace(tmp_json, meta_path)
+            return meta
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            for tp in (tmp_mp4, tmp_jpg, tmp_json):
+                if os.path.exists(tp):
+                    try:
+                        os.unlink(tp)
+                    except Exception:
+                        pass
+
+
 def _run_export_worker(job_id, plan):
     cancel_event = None
     temp_cleanup_paths = []
@@ -5248,8 +5906,20 @@ def _run_export_worker(job_id, plan):
         if cancel_event is not None and cancel_event.is_set():
             raise _ExportCancelledError('Export cancelled by user')
         rife_tasks = plan.get('rifeTasks') or []
+        ai_morph_tasks = plan.get('aiMorphTasks') or []
         is_chunked = bool(plan.get('chunked'))
-        ffmpeg_base_pct = (55 if is_chunked else 60) if rife_tasks else 0
+        if rife_tasks and ai_morph_tasks:
+            rife_end_pct = 45
+            ffmpeg_base_pct = 55 if is_chunked else 60
+        elif rife_tasks:
+            rife_end_pct = 55 if is_chunked else 60
+            ffmpeg_base_pct = rife_end_pct
+        elif ai_morph_tasks:
+            rife_end_pct = 0
+            ffmpeg_base_pct = 25
+        else:
+            rife_end_pct = 0
+            ffmpeg_base_pct = 0
 
         if rife_tasks:
             total_tasks = len(rife_tasks)
@@ -5259,7 +5929,7 @@ def _run_export_worker(job_id, plan):
                 cache_path = task['cachePath']
                 if not (os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0):
                     def on_rife_pct(sub_pct, idx=t_idx):
-                        overall = min(ffmpeg_base_pct - 1, js_round(((idx + (sub_pct / 100.0)) / float(total_tasks)) * float(ffmpeg_base_pct)))
+                        overall = min(rife_end_pct - 1, js_round(((idx + (sub_pct / 100.0)) / float(total_tasks)) * float(rife_end_pct)))
                         with export_jobs_lock:
                             job = export_jobs.get(job_id)
                             if job is not None and job.get('status') == 'running':
@@ -5277,12 +5947,47 @@ def _run_export_worker(job_id, plan):
                     )
                 if cancel_event is not None and cancel_event.is_set():
                     raise _ExportCancelledError('Export cancelled by user')
-                done_overall = min(ffmpeg_base_pct, js_round(((t_idx + 1) / float(total_tasks)) * float(ffmpeg_base_pct)))
+                done_overall = min(rife_end_pct, js_round(((t_idx + 1) / float(total_tasks)) * float(rife_end_pct)))
                 with export_jobs_lock:
                     job = export_jobs.get(job_id)
                     if job is not None and job.get('status') == 'running':
                         job['stage'] = 'rife'
                         job['percent'] = max(job['percent'], done_overall)
+
+        if ai_morph_tasks:
+            morph_span = float(ffmpeg_base_pct - rife_end_pct)
+            total_m = len(ai_morph_tasks)
+            for m_idx, task in enumerate(ai_morph_tasks):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _ExportCancelledError('Export cancelled by user')
+                with export_jobs_lock:
+                    job = export_jobs.get(job_id)
+                    if job is not None and job.get('status') == 'running':
+                        job['stage'] = 'ai_morph'
+                        job['percent'] = max(job['percent'], rife_end_pct + js_round((m_idx / float(total_m)) * morph_span))
+                ca = task['clipA']
+                cb = task['clipB']
+                _ensure_ai_morph_bridge(
+                    plan['pathsObj'],
+                    ca,
+                    task['sourceA'],
+                    cb,
+                    task['sourceB'],
+                    task['rampFrames'],
+                    task['outFps'],
+                    morph_engine=task['morphEngine'],
+                    interp_engine=task['interpEngine'],
+                    cancel_event=cancel_event,
+                    job_id=job_id,
+                    explicit_video_a=(ca['videoInputPath'], bool(ca.get('videoInputIs48')), ca.get('effectiveInterpEngine')),
+                    explicit_video_b=(cb['videoInputPath'], bool(cb.get('videoInputIs48')), cb.get('effectiveInterpEngine')),
+                )
+                done_m = min(ffmpeg_base_pct, rife_end_pct + js_round(((m_idx + 1) / float(total_m)) * morph_span))
+                with export_jobs_lock:
+                    job = export_jobs.get(job_id)
+                    if job is not None and job.get('status') == 'running':
+                        job['stage'] = 'ai_morph'
+                        job['percent'] = max(job['percent'], done_m)
 
         if cancel_event is not None and cancel_event.is_set():
             raise _ExportCancelledError('Export cancelled by user')
@@ -6701,6 +7406,7 @@ RE_PROJECT_INTERPOLATE = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/int
 RE_PROJECT_INTERPOLATE_IN_USE = re.compile(r'^/api/projects/([^/]+)/interpolate-in-use$')
 RE_PROJECT_INTERPOLATE_LIST = re.compile(r'^/api/projects/([^/]+)/interpolate$')
 RE_PROJECT_INTERPOLATE_JOB = re.compile(r'^/api/projects/([^/]+)/interpolate/([^/]+)$')
+RE_PROJECT_AI_MORPH = re.compile(r'^/api/projects/([^/]+)/transitions/ai-morph$')
 RE_TOOL_REGISTRY_ITEM = re.compile(r'^/api/tools/registry/([^/]+)$')
 RE_PROJECT_MASTER_START = re.compile(r'^/api/projects/([^/]+)/master/start$')
 RE_PROJECT_MASTER_UPLOAD = re.compile(r'^/api/projects/([^/]+)/master/upload$')
@@ -7114,6 +7820,10 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         m = RE_PROJECT_INTERPOLATE_IN_USE.match(req_path)
         if m:
             return self._handle_interpolate_in_use(urllib.parse.unquote(m.group(1)))
+
+        m = RE_PROJECT_AI_MORPH.match(req_path)
+        if m:
+            return self._handle_generate_ai_morph(urllib.parse.unquote(m.group(1)))
 
         m = RE_PROJECT_EXPORT_CANCEL.match(req_path)
         if m:
@@ -8861,7 +9571,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 'id': job_id,
                 'projectId': paths_obj['id'],
                 'status': 'running',
-                'stage': 'rife' if plan.get('rifeTasks') else 'encoding',
+                'stage': 'rife' if plan.get('rifeTasks') else ('ai_morph' if plan.get('aiMorphTasks') else 'encoding'),
                 'percent': 0,
                 'filename': plan['outFilename'],
                 'outPath': plan['outPath'],
@@ -9547,6 +10257,67 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 'errors': errors,
                 'project': proj_snapshot,
             })
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_generate_ai_morph(self, proj_id):
+        if not ffmpeg_path:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'FFmpeg not found. Install via: brew install ffmpeg'})
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj or not os.path.isfile(paths_obj['jsonFile']):
+            self._drain_request_body()
+            return self.send_json(404 if paths_obj else 400, {'error': 'Project not found' if paths_obj else 'Invalid project id'})
+
+        try:
+            body = self.read_json_body() or {}
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+            sources_list = project.get('sources') if isinstance(project.get('sources'), list) else []
+            source_map = {s.get('id'): s for s in sources_list if isinstance(s, dict) and s.get('id')}
+
+            clip_a = body.get('clipA') if isinstance(body.get('clipA'), dict) else None
+            clip_b = body.get('clipB') if isinstance(body.get('clipB'), dict) else None
+            if not clip_a or not clip_b:
+                t1 = (project.get('tracks') or {}).get('track1') or []
+                from_id = body.get('fromClipId')
+                to_id = body.get('toClipId')
+                if not clip_a and from_id:
+                    clip_a = next((c for c in t1 if c.get('id') == from_id), None)
+                if not clip_b and to_id:
+                    clip_b = next((c for c in t1 if c.get('id') == to_id), None)
+            if not clip_a or not clip_b:
+                return self.send_json(400, {'error': 'Adjacent clips clipA and clipB are required'})
+
+            src_a = source_map.get(clip_a.get('sourceId'))
+            src_b = source_map.get(clip_b.get('sourceId'))
+            if not src_a or not src_b:
+                return self.send_json(404, {'error': 'Source metadata not found for adjacent clip(s)'})
+
+            ramp_frames = max(2, min(24, js_round(to_number(body.get('rampFrames'), 8))))
+            morph_engine = normalize_morph_engine(body.get('morphEngine'))
+            target_fps = normalize_target_fps(body.get('targetFps') if body.get('targetFps') is not None else project.get('targetFps'))
+            interp_engine = normalize_interpolation_engine(
+                body.get('interpolationEngine') if body.get('interpolationEngine') is not None else project.get('interpolationEngine')
+            )
+            force = bool(body.get('force'))
+
+            meta = _ensure_ai_morph_bridge(
+                paths_obj,
+                clip_a,
+                src_a,
+                clip_b,
+                src_b,
+                ramp_frames,
+                target_fps,
+                morph_engine=morph_engine,
+                interp_engine=interp_engine,
+                force=force,
+            )
+            return self.send_json(200, meta)
+        except ValueError as exc:
+            return self.send_json(400, {'error': str(exc)})
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
 

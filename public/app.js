@@ -27,7 +27,23 @@
     ...OVERLAP_TRANSITIONS,
     'fast_forward',
     'fast_backward',
+    'ai_morph',
   ];
+  const ALLOWED_MORPH_ENGINES = ['auto', 'rife', 'ffmpeg'];
+  function normalizeMorphEngine(val) {
+    const clean = String(val || 'auto').trim().toLowerCase();
+    return ALLOWED_MORPH_ENGINES.includes(clean) ? clean : 'auto';
+  }
+  function copyAiMorphMetaFields(srcObj, dstObj) {
+    dstObj.morphEngine = normalizeMorphEngine(srcObj?.morphEngine);
+    for (const k of ['bridgeHash', 'bridgeEngineUsed', 'bridgeClientKey']) {
+      if (typeof srcObj?.[k] === 'string' && srcObj[k].trim()) dstObj[k] = srcObj[k].trim();
+    }
+    if (srcObj?.bridgeMeta && typeof srcObj.bridgeMeta === 'object') {
+      dstObj.bridgeMeta = JSON.parse(JSON.stringify(srcObj.bridgeMeta));
+    }
+    return dstObj;
+  }
   const ALLOWED_VIDEO_FILTERS = [
     'fog', 'sepia', 'bw',
     'shake', 'halo', 'chromatic', 'vhs', 'retro_dv', 'film_grain',
@@ -128,7 +144,7 @@
 
   const state = {
     systemStatus: {
-      version: '1.6.0',
+      version: '1.7.0',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -141,7 +157,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.6.0',
+    appVersion: '1.7.0',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -189,6 +205,12 @@
     peaksCache: new Map(), // sourceId -> number[]
     beatsCache: new Map(), // sourceId -> { beats1, beats2, bpm, durationSec }
     detectingBeatsClipIds: new Set(),
+    bridgePreviewCache: new Map(), // hash -> { status, img, meta }
+    bridgeInflight: new Map(), // pairKey -> reqId
+    bridgeDebounceTimers: new Map(), // pairKey -> timerId
+    bridgeErrors: new Map(), // pairKey -> message
+    bridgeReqSeq: 0,
+    lastBridgeDrawKey: null,
 
     // Audio / Master Clock
     audioCtx: null,
@@ -322,6 +344,7 @@
     fxChromaticBlueOffset: document.getElementById('fxChromaticBlueOffset'),
     videoPlayerA: document.getElementById('videoPlayerA'),
     videoPlayerB: document.getElementById('videoPlayerB'),
+    previewBridgeCanvas: document.getElementById('previewBridgeCanvas'),
     sourceAudioPlayer: document.getElementById('sourceAudioPlayer'),
     sourceAudioOverlay: document.getElementById('sourceAudioOverlay'),
     sourceAudioTitle: document.getElementById('sourceAudioTitle'),
@@ -516,6 +539,12 @@
     transitionRampMinusBtn: document.getElementById('transitionRampMinusBtn'),
     transitionRampInput: document.getElementById('transitionRampInput'),
     transitionRampPlusBtn: document.getElementById('transitionRampPlusBtn'),
+    transOptAiMorphBtn: document.getElementById('transOptAiMorphBtn'),
+    transOptAiMorphHint: document.getElementById('transOptAiMorphHint'),
+    transitionAiMorphRow: document.getElementById('transitionAiMorphRow'),
+    transitionAiMorphEngineSelect: document.getElementById('transitionAiMorphEngineSelect'),
+    transitionAiMorphStatus: document.getElementById('transitionAiMorphStatus'),
+    transitionAiMorphRegenBtn: document.getElementById('transitionAiMorphRegenBtn'),
 
     updateOverlay: document.getElementById('updateOverlay'),
     updateOverlayTitle: document.getElementById('updateOverlayTitle'),
@@ -1179,12 +1208,24 @@
               typeof t.toClipId === 'string' &&
               ALLOWED_TRACK_TRANSITIONS.includes(t.type)
           )
-          .map((t) => ({
-            fromClipId: t.fromClipId,
-            toClipId: t.toClipId,
-            type: t.type,
-            rampFrames: t.type === 'transform' ? 1 : Math.max(1, Math.round(Number(t.rampFrames) || 1)),
-          }))
+          .map((t) => {
+            if (t.type === 'ai_morph') {
+              const rf = Math.round(Number(t.rampFrames) || 0);
+              const out = {
+                fromClipId: t.fromClipId,
+                toClipId: t.toClipId,
+                type: 'ai_morph',
+                rampFrames: Math.max(2, Math.min(24, rf > 0 ? rf : 8)),
+              };
+              return copyAiMorphMetaFields(t, out);
+            }
+            return {
+              fromClipId: t.fromClipId,
+              toClipId: t.toClipId,
+              type: t.type,
+              rampFrames: t.type === 'transform' ? 1 : Math.max(1, Math.round(Number(t.rampFrames) || 1)),
+            };
+          })
       : [];
     project.filters = normalizeVideoFilters(project.filters);
     return project;
@@ -1233,7 +1274,7 @@
   }
 
   function getMinTransitionRampFrames(type) {
-    if (isOverlapTransition(type) || type === 'fast_forward' || type === 'fast_backward') return 2;
+    if (isOverlapTransition(type) || type === 'fast_forward' || type === 'fast_backward' || type === 'ai_morph') return 2;
     return 1;
   }
 
@@ -1250,12 +1291,14 @@
     if (isOverlapTransition(type)) return -r;
     if (type === 'fast_forward') return -6 * r;
     if (type === 'fast_backward') return r;
+    if (type === 'ai_morph') return r;
     return 0;
   }
 
   function getTransitionFootprintFrames(t, side = 'both') {
     if (!t) return 0;
     if (t.type === 'transform') return 1;
+    if (t.type === 'ai_morph') return 0;
     const minR = getMinTransitionRampFrames(t.type);
     const r = Math.max(minR, Math.round(Number(t.rampFrames) || minR));
     if (isFadeTransition(t.type) || isOverlapTransition(t.type)) return r;
@@ -1328,6 +1371,7 @@
     const durA = getClipDurationFrames(clipA, 'track1');
     const durB = getClipDurationFrames(clipB, 'track1');
     if (type === 'transform') return durA >= 3 && durB >= 3 ? 1 : 0;
+    if (type === 'ai_morph') return durA >= 1 && durB >= 1 ? 24 : 0;
     if (type === 'fast_backward') {
       return durB < 1 ? 0 : Math.min(16, Math.floor(durA / 4));
     }
@@ -1348,7 +1392,8 @@
     if (type === 'transform' || type === 'none') return 1;
     const minR = getMinTransitionRampFrames(type);
     let def = 4;
-    if (isWhipTransition(type) || type === 'glitch') def = 8;
+    if (type === 'ai_morph') def = 8;
+    else if (isWhipTransition(type) || type === 'glitch') def = 8;
     else if (isZoomTransition(type)) def = 10;
     else if (isOverlapTransition(type)) def = 12;
     else if (type === 'fast_forward') def = 4;
@@ -1359,6 +1404,7 @@
   function canUseTransitionType(type, durA, durB, maxRampForType) {
     if (type === 'none') return true;
     if (type === 'transform') return durA >= 3 && durB >= 3;
+    if (type === 'ai_morph') return durA >= 1 && durB >= 1 && maxRampForType >= 2;
     if (isFadeTransition(type)) return durA >= 7 && durB >= 7 && maxRampForType >= 1;
     if (isOverlapTransition(type)) return durA >= 4 && durB >= 4 && maxRampForType >= 2;
     if (type === 'fast_forward') return durA >= 9 && durB >= 9 && maxRampForType >= 2;
@@ -1368,6 +1414,8 @@
 
   function getTransitionDisplayLabel(type) {
     switch (type) {
+      case 'ai_morph':
+        return 'AI Morph Bridge';
       case 'transform':
         return 'Transform';
       case 'dissolve':
@@ -2861,6 +2909,7 @@
       syncProjectFpsUI();
       renderSourcesList();
       renderAllTimelineClips();
+      scheduleStaleAiMorphRegens();
       if (!state.isPlaying) syncPreviewAtCurrentFrame();
       closeProjectSettingsModal();
       showToast(
@@ -2911,6 +2960,7 @@
       syncProjectFpsUI();
       renderSourcesList();
       renderAllTimelineClips();
+      scheduleStaleAiMorphRegens();
       if (!state.isPlaying) syncPreviewAtCurrentFrame();
       if (!fromExport) {
         closeProjectSettingsModal();
@@ -2945,6 +2995,12 @@
     const { project } = await apiJson(`/api/projects/${projectId}`);
     state.beatsCache.clear();
     state.detectingBeatsClipIds.clear();
+    for (const timer of state.bridgeDebounceTimers.values()) clearTimeout(timer);
+    state.bridgeDebounceTimers.clear();
+    state.bridgePreviewCache.clear();
+    state.bridgeInflight.clear();
+    state.bridgeErrors.clear();
+    state.lastBridgeDrawKey = null;
     state.project = normalizeProjectModel(project);
     state.selectedClip = null;
     state.selectedTrack1ClipIds = [];
@@ -2980,6 +3036,7 @@
     syncAudioPool();
     syncPreviewAtCurrentFrame();
     resumeProjectInterpolations();
+    scheduleStaleAiMorphRegens();
   }
 
   async function refreshProjectsModalList() {
@@ -4737,13 +4794,15 @@
           const maxR =
             leftTrans.type === 'transform'
               ? (preservedFrames >= 3 && prevFrames >= 3 ? 1 : 0)
-              : isOverlapTransition(leftTrans.type)
-                ? Math.min(48, rawAvail)
-                : leftTrans.type === 'fast_forward'
-                  ? Math.min(12, Math.floor(rawAvail / 4))
-                  : leftTrans.type === 'fast_backward'
-                    ? (preservedFrames >= 1 ? Math.min(16, Math.floor(prevFrames / 4)) : 0)
-                    : rawAvail;
+              : leftTrans.type === 'ai_morph'
+                ? (preservedFrames >= 1 && prevFrames >= 1 ? 24 : 0)
+                : isOverlapTransition(leftTrans.type)
+                  ? Math.min(48, rawAvail)
+                  : leftTrans.type === 'fast_forward'
+                    ? Math.min(12, Math.floor(rawAvail / 4))
+                    : leftTrans.type === 'fast_backward'
+                      ? (preservedFrames >= 1 ? Math.min(16, Math.floor(prevFrames / 4)) : 0)
+                      : rawAvail;
           const ok = canUseTransitionType(leftTrans.type, prevFrames, preservedFrames, maxR);
           const lbl = getTransitionDisplayLabel(leftTrans.type);
           notices.push(ok ? `Incoming ${lbl} preserved` : `Incoming ${lbl} will be removed (clip too short)`);
@@ -4755,13 +4814,15 @@
           const maxR =
             rightTrans.type === 'transform'
               ? (preservedFrames >= 3 && nextFrames >= 3 ? 1 : 0)
-              : isOverlapTransition(rightTrans.type)
-                ? Math.min(48, rawAvail)
-                : rightTrans.type === 'fast_forward'
-                  ? Math.min(12, Math.floor(rawAvail / 4))
-                  : rightTrans.type === 'fast_backward'
-                    ? (nextFrames >= 1 ? Math.min(16, Math.floor(preservedFrames / 4)) : 0)
-                    : rawAvail;
+              : rightTrans.type === 'ai_morph'
+                ? (preservedFrames >= 1 && nextFrames >= 1 ? 24 : 0)
+                : isOverlapTransition(rightTrans.type)
+                  ? Math.min(48, rawAvail)
+                  : rightTrans.type === 'fast_forward'
+                    ? Math.min(12, Math.floor(rawAvail / 4))
+                    : rightTrans.type === 'fast_backward'
+                      ? (nextFrames >= 1 ? Math.min(16, Math.floor(preservedFrames / 4)) : 0)
+                      : rawAvail;
           const ok = canUseTransitionType(rightTrans.type, preservedFrames, nextFrames, maxR);
           const lbl = getTransitionDisplayLabel(rightTrans.type);
           notices.push(ok ? `Outgoing ${lbl} preserved` : `Outgoing ${lbl} will be removed (clip too short)`);
@@ -4916,10 +4977,22 @@
     let newRightFrames = 0;
 
     let candLeft = oldLeftTrans
-      ? { fromClipId: prevClip.id, toClipId: newClip.id, type: oldLeftTrans.type, rampFrames: oldLeftTrans.rampFrames }
+      ? {
+          fromClipId: prevClip.id,
+          toClipId: newClip.id,
+          type: oldLeftTrans.type,
+          rampFrames: oldLeftTrans.rampFrames,
+          ...(oldLeftTrans.type === 'ai_morph' ? { morphEngine: normalizeMorphEngine(oldLeftTrans.morphEngine) } : {}),
+        }
       : null;
     let candRight = oldRightTrans
-      ? { fromClipId: newClip.id, toClipId: nextClip.id, type: oldRightTrans.type, rampFrames: oldRightTrans.rampFrames }
+      ? {
+          fromClipId: newClip.id,
+          toClipId: nextClip.id,
+          type: oldRightTrans.type,
+          rampFrames: oldRightTrans.rampFrames,
+          ...(oldRightTrans.type === 'ai_morph' ? { morphEngine: normalizeMorphEngine(oldRightTrans.morphEngine) } : {}),
+        }
       : null;
 
     if (candLeft && candLeft.type === 'transform') {
@@ -4948,11 +5021,12 @@
       const prevDur = getClipDurationFrames(prevClip, 'track1');
       const prevLeftReserved = getClipTransitionInfo(prevClip.id).leftTransitionFrames;
       const newReservedRight = candRight
-        ? (candRight.type === 'fast_forward' ? 8 : isOverlapTransition(candRight.type) ? 2 : candRight.type === 'fast_backward' ? 0 : 1)
+        ? (candRight.type === 'fast_forward' ? 8 : isOverlapTransition(candRight.type) ? 2 : (candRight.type === 'fast_backward' || candRight.type === 'ai_morph') ? 0 : 1)
         : newRightFrames;
       const rawAvail = Math.max(0, Math.min(prevDur - 1 - prevLeftReserved, newDur - 1 - newReservedRight));
       let maxRamp = rawAvail;
-      if (isOverlapTransition(candLeft.type)) maxRamp = Math.min(48, rawAvail);
+      if (candLeft.type === 'ai_morph') maxRamp = prevDur >= 1 && newDur >= 1 ? 24 : 0;
+      else if (isOverlapTransition(candLeft.type)) maxRamp = Math.min(48, rawAvail);
       else if (candLeft.type === 'fast_forward') maxRamp = Math.min(12, Math.floor(rawAvail / 4));
       else if (candLeft.type === 'fast_backward') maxRamp = newDur >= 1 ? Math.min(16, Math.floor(prevDur / 4)) : 0;
       const label = getTransitionDisplayLabel(candLeft.type);
@@ -4975,7 +5049,8 @@
       const nextRightReserved = getClipTransitionInfo(nextClip.id).rightTransitionFrames;
       const rawAvail = Math.max(0, Math.min(newDur - 1 - newLeftFrames, nextDur - 1 - nextRightReserved));
       let maxRamp = rawAvail;
-      if (isOverlapTransition(candRight.type)) maxRamp = Math.min(48, rawAvail);
+      if (candRight.type === 'ai_morph') maxRamp = newDur >= 1 && nextDur >= 1 ? 24 : 0;
+      else if (isOverlapTransition(candRight.type)) maxRamp = Math.min(48, rawAvail);
       else if (candRight.type === 'fast_forward') maxRamp = Math.min(12, Math.floor(rawAvail / 4));
       else if (candRight.type === 'fast_backward') maxRamp = nextDur >= 1 ? Math.min(16, Math.floor(newDur / 4)) : 0;
       const label = getTransitionDisplayLabel(candRight.type);
@@ -8164,6 +8239,10 @@
           else if (t && isOverlapTransition(t.type)) boundaryFrame = Math.max(0.5, endA - r / 2);
           else if (t && t.type === 'fast_forward') boundaryFrame = Math.max(0.5, endA - 3 * r);
           else if (t && t.type === 'fast_backward') boundaryFrame = endA + r / 2;
+          else if (t && t.type === 'ai_morph') boundaryFrame = endA + r / 2;
+
+          const morphPairKey = getAiMorphPairKey(clipA.id, clipB.id);
+          const isMorphBusy = Boolean(t && t.type === 'ai_morph' && state.bridgeInflight.has(morphPairKey));
 
           const btn = document.createElement('button');
           btn.type = 'button';
@@ -8171,6 +8250,14 @@
           btn.style.left = `${boundaryFrame * state.pxPerFrame}px`;
 
           const JUNCTION_UI = {
+            ai_morph: {
+              cls: isMorphBusy ? ['active', 'ai-morph', 'generating'] : ['active', 'ai-morph'],
+              icon: 'auto_awesome',
+              title: () =>
+                isMorphBusy
+                  ? `AI Morph Bridge (+${r}f — Generating…)`
+                  : `AI Morph Bridge (+${r}f • ${t?.bridgeEngineUsed === 'rife' ? 'RIFE AI' : t?.bridgeEngineUsed === 'ffmpeg' ? 'FFmpeg Flow' : 'Pending'})`,
+            },
             transform: { cls: ['active'], icon: 'blur_on', title: () => 'Transform (1f 50/50 Mix)' },
             dissolve: { cls: ['active', 'xfade'], icon: 'transition_dissolve', title: () => `Cross Dissolve (${r}f overlap)` },
             fade_black: { cls: ['active', 'fade-black'], icon: 'contrast', title: () => `Fade Black (±${r}f)` },
@@ -8235,10 +8322,31 @@
             openTransitionPopover(clipA, clipB, btn);
           });
           lane.el.appendChild(btn);
+
+          if (t && t.type === 'ai_morph') {
+            const spanEl = document.createElement('div');
+            const spanW = Math.max(4, r * state.pxPerFrame);
+            spanEl.className = `tl-bridge-span${isMorphBusy ? ' generating' : ''}`;
+            spanEl.style.left = `${endA * state.pxPerFrame}px`;
+            spanEl.style.width = `${spanW}px`;
+            spanEl.title = titleText;
+            spanEl.textContent = spanW >= 44 ? `AI +${r}f` : spanW >= 20 ? `+${r}f` : '';
+            spanEl.addEventListener('mousedown', (e) => e.stopPropagation());
+            spanEl.addEventListener('click', (e) => {
+              e.stopPropagation();
+              if (isInternalLocked) {
+                showToast('Unlock the group first to edit internal transitions.', 'warn');
+                return;
+              }
+              openTransitionPopover(clipA, clipB, btn);
+            });
+            lane.el.appendChild(spanEl);
+          }
         }
       }
     }
     renderFilterLaneClips();
+    scheduleStaleAiMorphRegens();
   }
 
   function closeTransitionPopover() {
@@ -8280,6 +8388,16 @@
     const canFF = canUseTransitionType('fast_forward', durA, durB, maxFFRamp);
     const maxFBRamp = getMaxRampFrames(clipA, clipB, 'fast_backward');
     const canFB = canUseTransitionType('fast_backward', durA, durB, maxFBRamp);
+    const maxMorphRamp = getMaxRampFrames(clipA, clipB, 'ai_morph');
+    const canMorph = canUseTransitionType('ai_morph', durA, durB, maxMorphRamp);
+    const defMorphR = getDefaultTransitionRampFrames('ai_morph', Math.max(2, maxMorphRamp));
+    if (el.transOptAiMorphBtn) el.transOptAiMorphBtn.disabled = !canMorph;
+    if (el.transOptAiMorphHint) {
+      const fpsNote = getProjectTargetFps() === 48 ? ` (=${defMorphR * 2}f @ 48p)` : '';
+      el.transOptAiMorphHint.textContent = canMorph
+        ? `Generates +${defMorphR} smooth frames between clips${fpsNote}`
+        : 'Requires >= 1 frame on both clips';
+    }
 
     el.transOptTransformBtn.disabled = !canTransform;
     el.transOptTransformHint.textContent = canTransform
@@ -8350,12 +8468,16 @@
       el.transitionRampInput.max = String(activeMaxRamp);
       el.transitionRampInput.value = String(rampVal);
       if (el.transitionRampLabelText) {
-        if (isFadeTransition(activeType)) el.transitionRampLabelText.textContent = 'Ramp frames (each side):';
+        if (activeType === 'ai_morph') el.transitionRampLabelText.textContent = 'Extra frames inserted:';
+        else if (isFadeTransition(activeType)) el.transitionRampLabelText.textContent = 'Ramp frames (each side):';
         else if (isOverlapTransition(activeType)) el.transitionRampLabelText.textContent = `${getTransitionDisplayLabel(activeType)} (overlap):`;
         else if (activeType === 'fast_forward') el.transitionRampLabelText.textContent = 'Burst frames (per side):';
         else el.transitionRampLabelText.textContent = 'Rewind frames (4× burst):';
       }
-      if (isFadeTransition(activeType)) {
+      if (activeType === 'ai_morph') {
+        const fps48Note = getProjectTargetFps() === 48 ? ` (=${rampVal * 2}f @ 48p)` : '';
+        el.transitionRampMaxHint.textContent = `Max: ${activeMaxRamp}f (+${rampVal}f, ${(rampVal / FPS).toFixed(2)}s)${fps48Note}`;
+      } else if (isFadeTransition(activeType)) {
         el.transitionRampMaxHint.textContent = `Max: ${activeMaxRamp}f (span ${2 * rampVal + 1}f)`;
       } else if (isOverlapTransition(activeType)) {
         el.transitionRampMaxHint.textContent = `Max: ${activeMaxRamp}f (−${rampVal}f, ${(rampVal / FPS).toFixed(2)}s)`;
@@ -8366,6 +8488,42 @@
       }
       el.transitionRampMinusBtn.disabled = rampVal <= activeMinRamp;
       el.transitionRampPlusBtn.disabled = rampVal >= activeMaxRamp;
+    }
+
+    const isMorphActive = activeType === 'ai_morph';
+    if (el.transitionAiMorphRow) {
+      el.transitionAiMorphRow.classList.toggle('hidden', !isMorphActive);
+    }
+    if (isMorphActive && el.transitionAiMorphRow) {
+      const rampVal = Math.max(2, Math.min(24, Number(activeTrans.rampFrames) || 8));
+      Array.from(el.transitionAiMorphRow.querySelectorAll('.ai-morph-preset-btn')).forEach((pb) => {
+        pb.classList.toggle('active', Number(pb.dataset.morphFrames) === rampVal);
+      });
+      if (el.transitionAiMorphEngineSelect) {
+        el.transitionAiMorphEngineSelect.value = normalizeMorphEngine(activeTrans.morphEngine);
+      }
+      const pairKey = getAiMorphPairKey(clipA.id, clipB.id);
+      const isBusy = state.bridgeInflight.has(pairKey);
+      const errMsg = state.bridgeErrors.get(pairKey);
+      const expectedKey = computeAiMorphClientKey(clipA, clipB, activeTrans);
+      const isFresh = activeTrans.bridgeClientKey === expectedKey && Boolean(activeTrans.bridgeMeta);
+      if (el.transitionAiMorphRegenBtn) el.transitionAiMorphRegenBtn.disabled = isBusy;
+      if (el.transitionAiMorphStatus) {
+        el.transitionAiMorphStatus.classList.remove('ready', 'busy', 'error');
+        if (isBusy) {
+          el.transitionAiMorphStatus.classList.add('busy');
+          el.transitionAiMorphStatus.textContent = 'Generating smooth bridge frames…';
+        } else if (errMsg) {
+          el.transitionAiMorphStatus.classList.add('error');
+          el.transitionAiMorphStatus.textContent = `Error: ${errMsg}`;
+        } else if (isFresh) {
+          const engLabel = activeTrans.bridgeEngineUsed === 'rife' ? 'RIFE AI (GPU)' : 'FFmpeg Optical Flow';
+          el.transitionAiMorphStatus.classList.add('ready');
+          el.transitionAiMorphStatus.textContent = `Ready • ${engLabel} • ${activeTrans.bridgeMeta.frames}f cached`;
+        } else {
+          el.transitionAiMorphStatus.textContent = 'Queued for generation…';
+        }
+      }
     }
   }
 
@@ -8432,6 +8590,8 @@
         showToast('Fast Forward requires at least 9 frames and 4×burst room on both clips.', 'warn');
       } else if (nextType === 'fast_backward') {
         showToast('Fast Backward requires at least 8 frames on Clip A.', 'warn');
+      } else if (nextType === 'ai_morph') {
+        showToast('AI Morph Bridge requires at least 1 frame on both adjacent clips.', 'warn');
       }
       return;
     }
@@ -8472,6 +8632,7 @@
 
     pushUndoState();
     if (!Array.isArray(state.project.transitions)) state.project.transitions = [];
+    let appliedTransObj = null;
     if (nextType === 'none') {
       if (existingIdx !== -1) state.project.transitions.splice(existingIdx, 1);
     } else {
@@ -8481,6 +8642,19 @@
         type: nextType,
         rampFrames: desiredRamp,
       };
+      if (nextType === 'ai_morph') {
+        nextObj.morphEngine =
+          existing && existing.type === 'ai_morph' ? normalizeMorphEngine(existing.morphEngine) : 'auto';
+        if (
+          existing &&
+          existing.type === 'ai_morph' &&
+          existing.rampFrames === desiredRamp &&
+          normalizeMorphEngine(existing.morphEngine) === nextObj.morphEngine
+        ) {
+          copyAiMorphMetaFields(existing, nextObj);
+        }
+      }
+      appliedTransObj = nextObj;
       if (existingIdx !== -1) state.project.transitions[existingIdx] = nextObj;
       else state.project.transitions.push(nextObj);
     }
@@ -8501,6 +8675,14 @@
     }
     syncPreviewAtCurrentFrame();
     scheduleAutoSave();
+    if (nextType === 'ai_morph' && appliedTransObj) {
+      const expectedKey = computeAiMorphClientKey(clipA, clipB, appliedTransObj);
+      if (appliedTransObj.bridgeClientKey === expectedKey && appliedTransObj.bridgeHash && appliedTransObj.bridgeMeta) {
+        loadBridgePreviewSprite(state.project.id, appliedTransObj.bridgeHash, appliedTransObj.bridgeMeta);
+      } else {
+        requestAiMorphBridgeGeneration(clipA, clipB, appliedTransObj);
+      }
+    }
   }
 
   function startClipDrag(downEvent, trackKey, clip, clipEl) {
@@ -10583,6 +10765,7 @@
   function clearBlendAndOverlay() {
     el.videoPlayerA.classList.remove('blending', 'sliding', 'preloading');
     el.videoPlayerB.classList.remove('blending', 'sliding', 'preloading');
+    hideBridgePreviewCanvas();
     state.lastFadeOverlayKey = null;
     if (el.previewTransitionOverlay) {
       el.previewTransitionOverlay.style.opacity = '0';
@@ -11140,6 +11323,270 @@
     applyVideoSlotMirror(slotB, clipB, '', '');
   }
 
+  function getAiMorphPairKey(clipAId, clipBId) {
+    return `${clipAId}::${clipBId}`;
+  }
+
+  function computeAiMorphClientKey(clipA, clipB, trans) {
+    if (!clipA || !clipB || !trans) return '';
+    const part = (c) =>
+      [
+        c.sourceId || '',
+        Math.round(Number(c.inFrame) || 0),
+        Math.round(Number(c.outFrame) || 0),
+        Number(Number(c.speed) > 0 ? c.speed : 1).toFixed(4),
+        c.reversed ? 1 : 0,
+        c.mirrored ? 1 : 0,
+        clampColorGrade(c.exposure),
+        clampColorGrade(c.saturation),
+        clampColorGrade(c.contrast),
+        clampHueGrade(c.hue),
+        clampColorGrade(c.red),
+        clampColorGrade(c.green),
+        clampColorGrade(c.blue),
+        getClipForced48Engine(c) || '',
+      ].join(',');
+    return [
+      part(clipA),
+      part(clipB),
+      Math.max(2, Math.min(24, Math.round(Number(trans.rampFrames) || 8))),
+      normalizeMorphEngine(trans.morphEngine),
+      getProjectTargetFps(),
+      getProjectInterpEngine(),
+    ].join('|');
+  }
+
+  function hideBridgePreviewCanvas() {
+    if (el.previewBridgeCanvas && !el.previewBridgeCanvas.classList.contains('hidden')) {
+      el.previewBridgeCanvas.classList.add('hidden');
+    }
+    state.lastBridgeDrawKey = null;
+  }
+
+  function loadBridgePreviewSprite(projectId, hash, meta) {
+    if (!projectId || !hash || !meta || !meta.previewFile) return null;
+    const existing = state.bridgePreviewCache.get(hash);
+    if (existing && (existing.status === 'ready' || existing.status === 'loading')) {
+      return existing;
+    }
+    const entry = { status: 'loading', img: null, meta };
+    state.bridgePreviewCache.set(hash, entry);
+    const img = new Image();
+    img.onload = () => {
+      entry.status = 'ready';
+      entry.img = img;
+      state.lastBridgeDrawKey = null;
+      if (state.project && state.project.id === projectId && !state.isPlaying) {
+        syncPreviewAtCurrentFrame();
+      }
+    };
+    img.onerror = () => {
+      entry.status = 'error';
+      state.bridgePreviewCache.delete(hash);
+    };
+    img.src = `/api/projects/${encodeURIComponent(projectId)}/cache/${encodeURIComponent(meta.previewFile)}`;
+    return entry;
+  }
+
+  async function requestAiMorphBridgeGeneration(clipA, clipB, trans, { force = false } = {}) {
+    if (!state.project || !clipA || !clipB || !trans || trans.type !== 'ai_morph') return;
+    const projectId = state.project.id;
+    const pairKey = getAiMorphPairKey(clipA.id, clipB.id);
+    const pendingTimer = state.bridgeDebounceTimers.get(pairKey);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      state.bridgeDebounceTimers.delete(pairKey);
+    }
+
+    const clientKey = computeAiMorphClientKey(clipA, clipB, trans);
+    const reqId = (state.bridgeReqSeq += 1);
+    state.bridgeInflight.set(pairKey, reqId);
+    state.bridgeErrors.delete(pairKey);
+    renderAllTimelineClips();
+    refreshTransitionPopoverUI();
+
+    try {
+      const meta = await apiJson(`/api/projects/${encodeURIComponent(projectId)}/transitions/ai-morph`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fromClipId: clipA.id,
+          toClipId: clipB.id,
+          clipA,
+          clipB,
+          rampFrames: Math.max(2, Math.min(24, Math.round(Number(trans.rampFrames) || 8))),
+          morphEngine: normalizeMorphEngine(trans.morphEngine),
+          targetFps: getProjectTargetFps(),
+          interpolationEngine: getProjectInterpEngine(),
+          force: Boolean(force),
+        }),
+      });
+      if (!state.project || state.project.id !== projectId) return;
+      if (state.bridgeInflight.get(pairKey) !== reqId) return;
+      state.bridgeInflight.delete(pairKey);
+
+      const liveTrans = getAdjacentTransition(clipA.id, clipB.id);
+      if (liveTrans && liveTrans.type === 'ai_morph') {
+        liveTrans.bridgeHash = meta.hash;
+        liveTrans.bridgeEngineUsed = meta.engineUsed;
+        liveTrans.bridgeMeta = meta;
+        liveTrans.bridgeClientKey = clientKey;
+        loadBridgePreviewSprite(projectId, meta.hash, meta);
+        scheduleAutoSave();
+      }
+      renderAllTimelineClips();
+      refreshTransitionPopoverUI();
+      if (!state.isPlaying) syncPreviewAtCurrentFrame();
+    } catch (err) {
+      if (state.bridgeInflight.get(pairKey) !== reqId) return;
+      state.bridgeInflight.delete(pairKey);
+      state.bridgeErrors.set(pairKey, err.message || 'Generation failed');
+      showToast(`AI Morph Bridge failed: ${err.message}`, 'error');
+      renderAllTimelineClips();
+      refreshTransitionPopoverUI();
+    }
+  }
+
+  function scheduleStaleAiMorphRegens() {
+    if (!state.project) return;
+    const t1 = state.project.tracks?.track1 || [];
+    for (let i = 0; i < t1.length - 1; i += 1) {
+      const clipA = t1[i];
+      const clipB = t1[i + 1];
+      const t = getAdjacentTransition(clipA.id, clipB.id);
+      if (!t || t.type !== 'ai_morph') continue;
+      const pairKey = getAiMorphPairKey(clipA.id, clipB.id);
+      const expectedKey = computeAiMorphClientKey(clipA, clipB, t);
+      if (t.bridgeClientKey === expectedKey && t.bridgeHash && t.bridgeMeta) {
+        loadBridgePreviewSprite(state.project.id, t.bridgeHash, t.bridgeMeta);
+        continue;
+      }
+      if (state.bridgeInflight.has(pairKey) || state.bridgeDebounceTimers.has(pairKey)) continue;
+      const projectId = state.project.id;
+      const timerId = setTimeout(() => {
+        state.bridgeDebounceTimers.delete(pairKey);
+        if (!state.project || state.project.id !== projectId) return;
+        const curT1 = state.project.tracks?.track1 || [];
+        const curIdx = curT1.findIndex((c) => c.id === clipA.id);
+        if (curIdx === -1 || !curT1[curIdx + 1] || curT1[curIdx + 1].id !== clipB.id) return;
+        const curTrans = getAdjacentTransition(clipA.id, clipB.id);
+        if (!curTrans || curTrans.type !== 'ai_morph') return;
+        const curKey = computeAiMorphClientKey(curT1[curIdx], curT1[curIdx + 1], curTrans);
+        if (curTrans.bridgeClientKey === curKey && curTrans.bridgeHash && curTrans.bridgeMeta) {
+          loadBridgePreviewSprite(projectId, curTrans.bridgeHash, curTrans.bridgeMeta);
+          return;
+        }
+        requestAiMorphBridgeGeneration(curT1[curIdx], curT1[curIdx + 1], curTrans);
+      }, 400);
+      state.bridgeDebounceTimers.set(pairKey, timerId);
+    }
+  }
+
+  function getActiveAiMorphAtFrame(frame, timelineSec = null) {
+    if (!state.project) return null;
+    const t1 = state.project.tracks?.track1 || [];
+    for (let i = 0; i < t1.length - 1; i += 1) {
+      const clipA = t1[i];
+      const clipB = t1[i + 1];
+      const t = getAdjacentTransition(clipA.id, clipB.id);
+      if (t && t.type === 'ai_morph') {
+        const r = Math.max(2, Math.min(24, Math.round(Number(t.rampFrames) || 8)));
+        const endA = (clipA.timelineStartFrame || 0) + getClipDurationFrames(clipA, 'track1');
+        const bridgeStart = endA;
+        const bridgeEnd = endA + r;
+        if (timelineSec !== null) {
+          const sSec = bridgeStart / FPS;
+          const eSec = bridgeEnd / FPS;
+          if (timelineSec >= sSec && timelineSec < eSec) {
+            const p = (timelineSec - sSec) / Math.max(1e-6, eSec - sSec);
+            return { clipA, clipB, trans: t, rampFrames: r, bridgeStart, bridgeEnd, progress: Math.max(0, Math.min(0.999999, p)) };
+          }
+        } else if (frame >= bridgeStart && frame < bridgeEnd) {
+          const p = (frame - bridgeStart + 0.5) / r;
+          return { clipA, clipB, trans: t, rampFrames: r, bridgeStart, bridgeEnd, progress: Math.max(0, Math.min(0.999999, p)) };
+        }
+      }
+    }
+    return null;
+  }
+
+  function renderAiMorphPreview(bridgeInfo, isPlaying) {
+    const { clipA, clipB, trans, rampFrames, progress } = bridgeInfo;
+    const srcA = getSourceById(clipA.sourceId);
+    const srcB = getSourceById(clipB.sourceId);
+    const hash = trans.bridgeHash;
+    const meta = trans.bridgeMeta;
+    const expectedKey = computeAiMorphClientKey(clipA, clipB, trans);
+    const isFresh = Boolean(hash && meta && trans.bridgeClientKey === expectedKey);
+    const cacheEntry = isFresh ? loadBridgePreviewSprite(state.project.id, hash, meta) : null;
+
+    if (el.previewStage) el.previewStage.style.background = '';
+    if (isPlaying) {
+      state.pendingSwapClipId = null;
+      state.pendingSwapSince = 0;
+    } else {
+      state.pausedSwapTarget = null;
+      state.pendingSwapClipId = null;
+      state.pendingSwapSince = 0;
+    }
+
+    const { slotA, slotB } = getSlotPairForTransform(clipA);
+    const playerA = setVideoSlotSource(slotA, clipA);
+    const playerB = setVideoSlotSource(slotB, clipB);
+    const entrySecB = clipB.reversed ? clipB.outFrame / FPS : clipB.inFrame / FPS;
+    const exitSecA = getSourceSecForClipOffset(clipA, Math.max(0, getClipDurationFrames(clipA, 'track1') - 1));
+    playerA.pause();
+    playerB.pause();
+    playerA.muted = true;
+    playerB.muted = true;
+    if (state.audioCtx) {
+      setSlotVideoGain('A', 0, 0.008);
+      setSlotVideoGain('B', 0, 0.008);
+    }
+
+    if (cacheEntry && cacheEntry.status === 'ready' && cacheEntry.img && el.previewBridgeCanvas) {
+      const totalF = Math.max(1, Number(meta.frames) || rampFrames);
+      const idx = Math.max(0, Math.min(totalF - 1, Math.floor(progress * totalF)));
+      const cols = Math.max(1, Number(meta.cols) || Math.min(8, totalF));
+      const cellW = Math.max(2, Number(meta.cellW) || 320);
+      const cellH = Math.max(2, Number(meta.cellH) || 180);
+      const drawKey = `${hash}:${idx}`;
+      if (state.lastBridgeDrawKey !== drawKey || el.previewBridgeCanvas.classList.contains('hidden')) {
+        if (el.previewBridgeCanvas.width !== cellW) el.previewBridgeCanvas.width = cellW;
+        if (el.previewBridgeCanvas.height !== cellH) el.previewBridgeCanvas.height = cellH;
+        const ctx = el.previewBridgeCanvas.getContext('2d');
+        if (ctx) {
+          const sx = (idx % cols) * cellW;
+          const sy = Math.floor(idx / cols) * cellH;
+          ctx.drawImage(cacheEntry.img, sx, sy, cellW, cellH, 0, 0, cellW, cellH);
+        }
+        el.previewBridgeCanvas.classList.remove('hidden');
+        state.lastBridgeDrawKey = drawKey;
+      }
+      preloadVideoSlot(slotB, clipB, entrySecB, true);
+      const engLabel = trans.bridgeEngineUsed === 'rife' ? 'RIFE AI' : 'FFmpeg Flow';
+      setPreviewClipBadge(`${srcA?.name || 'Clip A'} ✦ ${srcB?.name || 'Clip B'} • AI Morph (+${rampFrames}f • ${engLabel})`);
+      if (state.lastRenderedColorClipId !== clipA.id) renderColorGradingPanel();
+      return;
+    }
+
+    hideBridgePreviewCanvas();
+    playerA.classList.add('active', 'sliding');
+    playerA.classList.remove('blending', 'preloading');
+    playerB.classList.add('active', 'sliding');
+    playerB.classList.remove('blending', 'preloading');
+    playerA.style.zIndex = '1';
+    playerB.style.zIndex = '2';
+    playerA.style.opacity = '1';
+    playerB.style.opacity = Math.max(0, Math.min(1, progress)).toFixed(3);
+    applyVideoSlotMirror(slotA, clipA, '', '');
+    applyVideoSlotMirror(slotB, clipB, '', '');
+    seekVideoSlot(slotA, exitSecA);
+    seekVideoSlot(slotB, entrySecB);
+    setPreviewClipBadge(`${srcA?.name || 'Clip A'} ✦ ${srcB?.name || 'Clip B'} • AI Morph • Generating…`);
+    if (state.lastRenderedColorClipId !== clipA.id) renderColorGradingPanel();
+  }
+
   function getActiveSlideAtFrame(frame, timelineSec = null) {
     if (!state.project) return null;
     const t1 = state.project.tracks?.track1 || [];
@@ -11418,6 +11865,13 @@
     const fadeInfo = getActiveFadeOverlayAtFrame(clampedFrame);
     applyFadeOverlay(fadeInfo);
     applyVideoFiltersOverlay(getActiveVideoFiltersAtFrame(clampedFrame));
+
+    const bridgeInfo = getActiveAiMorphAtFrame(clampedFrame);
+    if (bridgeInfo) {
+      renderAiMorphPreview(bridgeInfo, false);
+      return;
+    }
+    hideBridgePreviewCanvas();
 
     const slideInfo = getActiveSlideAtFrame(clampedFrame);
     if (slideInfo) {
@@ -11790,12 +12244,16 @@
     applyFadeOverlay(fadeInfo);
     applyVideoFiltersOverlay(getActiveVideoFiltersAtFrame(frame, timelineSec));
 
-    const slideInfo = getActiveSlideAtFrame(frame, timelineSec);
-    const speedInfo = slideInfo ? null : getActiveSpeedBurstAtFrame(frame, timelineSec);
-    const transInfo = slideInfo || speedInfo ? null : getActiveTransformAtFrame(frame);
+    const bridgeInfo = getActiveAiMorphAtFrame(frame, timelineSec);
+    const slideInfo = bridgeInfo ? null : getActiveSlideAtFrame(frame, timelineSec);
+    const speedInfo = bridgeInfo || slideInfo ? null : getActiveSpeedBurstAtFrame(frame, timelineSec);
+    const transInfo = bridgeInfo || slideInfo || speedInfo ? null : getActiveTransformAtFrame(frame);
 
     // 1. Track 1 Dual-Player Gap-Free Video Sync & Transitions
-    if (slideInfo) {
+    if (bridgeInfo) {
+      renderAiMorphPreview(bridgeInfo, true);
+    } else if (slideInfo) {
+      hideBridgePreviewCanvas();
       if (el.previewStage) el.previewStage.style.background = '';
       state.pendingSwapClipId = null;
       state.pendingSwapSince = 0;
@@ -11821,6 +12279,7 @@
       setPreviewClipBadge(`${srcA?.name || 'Clip A'} ⇄ ${srcB?.name || 'Clip B'} • ${getTransitionDisplayLabel(type)}`);
       if (state.lastRenderedColorClipId !== clipA.id) renderColorGradingPanel();
     } else if (speedInfo) {
+      hideBridgePreviewCanvas();
       clearSlotTransitionVisuals('A');
       clearSlotTransitionVisuals('B');
       if (el.previewStage) el.previewStage.style.background = '';
@@ -11856,6 +12315,7 @@
       setPreviewClipBadge(`${src?.name || 'Clip'} • ${burstLabel}`);
       if (state.lastRenderedColorClipId !== clip.id) renderColorGradingPanel();
     } else if (transInfo) {
+      hideBridgePreviewCanvas();
       clearSlotTransitionVisuals('A');
       clearSlotTransitionVisuals('B');
       if (el.previewStage) el.previewStage.style.background = '';
@@ -11905,6 +12365,7 @@
 
       setPreviewClipBadge(`${srcA?.name || 'Clip A'} ⟷ ${srcB?.name || 'Clip B'} • 50/50 Transform`);
     } else if (fadeInfo && fadeInfo.isCenter) {
+      hideBridgePreviewCanvas();
       clearSlotTransitionVisuals('A');
       clearSlotTransitionVisuals('B');
       if (el.previewStage) el.previewStage.style.background = '';
@@ -11924,6 +12385,7 @@
 
       setPreviewClipBadge(fadeInfo.color === '#FFFFFF' ? 'Fade White (Center)' : 'Fade Black (Center)');
     } else {
+      hideBridgePreviewCanvas();
       clearSlotTransitionVisuals('A');
       clearSlotTransitionVisuals('B');
       el.videoPlayerA.classList.remove('blending', 'sliding');
@@ -12272,7 +12734,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.6.0').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.7.0').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -14346,6 +14808,9 @@
         if (j.stage === 'rife') {
           return `RIFE AI interpolating clips (${j.percent || 0}%)...`;
         }
+        if (j.stage === 'ai_morph') {
+          return `Generating AI Morph bridges (${j.percent || 0}%)...`;
+        }
         const reusedNote = j.reusedChunks > 0 ? ` (${j.reusedChunks} cached)` : '';
         if (j.stage === 'concat') {
           return `Joining ${j.chunkCount} parts into final MP4${reusedNote}...`;
@@ -15352,6 +15817,12 @@
               t.fromClipId = t.toClipId;
               t.toClipId = prevFrom;
               t.type = flipDirectionalTransitionType(t.type);
+              if (t.type === 'ai_morph') {
+                delete t.bridgeClientKey;
+                delete t.bridgeHash;
+                delete t.bridgeEngineUsed;
+                delete t.bridgeMeta;
+              }
             } else if (!fromIn && t.toClipId === oldFirstId) {
               t.toClipId = newFirstId;
             } else if (fromIn && t.fromClipId === oldLastId && !toIn) {
@@ -15437,10 +15908,52 @@
     el.transitionRampInput.onchange = () => {
       applyPopoverRamp(Number(el.transitionRampInput.value) || 1);
     };
+    if (el.transitionAiMorphRow) {
+      Array.from(el.transitionAiMorphRow.querySelectorAll('.ai-morph-preset-btn')).forEach((pb) => {
+        pb.onclick = () => {
+          const n = Math.max(2, Math.min(24, Number(pb.dataset.morphFrames) || 8));
+          applyJunctionTransition('ai_morph', n);
+        };
+      });
+    }
+    if (el.transitionAiMorphEngineSelect) {
+      el.transitionAiMorphEngineSelect.onchange = () => {
+        if (!state.transitionPopover || !state.project) return;
+        const { fromClipId, toClipId } = state.transitionPopover;
+        const t1 = state.project.tracks?.track1 || [];
+        const idx = t1.findIndex((c) => c.id === fromClipId);
+        if (idx === -1 || !t1[idx + 1] || t1[idx + 1].id !== toClipId) return;
+        const trans = getAdjacentTransition(fromClipId, toClipId);
+        if (!trans || trans.type !== 'ai_morph') return;
+        const nextEng = normalizeMorphEngine(el.transitionAiMorphEngineSelect.value);
+        if (normalizeMorphEngine(trans.morphEngine) === nextEng) return;
+        pushUndoState();
+        trans.morphEngine = nextEng;
+        delete trans.bridgeClientKey;
+        delete trans.bridgeHash;
+        delete trans.bridgeEngineUsed;
+        delete trans.bridgeMeta;
+        refreshTransitionPopoverUI();
+        scheduleAutoSave();
+        requestAiMorphBridgeGeneration(t1[idx], t1[idx + 1], trans);
+      };
+    }
+    if (el.transitionAiMorphRegenBtn) {
+      el.transitionAiMorphRegenBtn.onclick = () => {
+        if (!state.transitionPopover || !state.project) return;
+        const { fromClipId, toClipId } = state.transitionPopover;
+        const t1 = state.project.tracks?.track1 || [];
+        const idx = t1.findIndex((c) => c.id === fromClipId);
+        if (idx === -1 || !t1[idx + 1] || t1[idx + 1].id !== toClipId) return;
+        const trans = getAdjacentTransition(fromClipId, toClipId);
+        if (!trans || trans.type !== 'ai_morph') return;
+        requestAiMorphBridgeGeneration(t1[idx], t1[idx + 1], trans, { force: true });
+      };
+    }
     document.addEventListener('mousedown', (e) => {
       if (!state.transitionPopover) return;
       if (el.transitionPopover.contains(e.target)) return;
-      if (e.target.closest && e.target.closest('.tl-junction-btn')) return;
+      if (e.target.closest && e.target.closest('.tl-junction-btn, .tl-bridge-span')) return;
       closeTransitionPopover();
     });
 
