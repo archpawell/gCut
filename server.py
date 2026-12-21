@@ -5103,23 +5103,23 @@ def build_export_pipeline(project, paths_obj, options):
             clip['needsInlineMinterpolate'] = False
             rife_needed_by_clip.append(False)
 
-        for bt_i, bt in enumerate(junction_transitions):
-            if not (bt and bt.get('type') == 'ai_morph'):
-                continue
-            ca = t1_resolved[bt_i]
-            cb = t1_resolved[bt_i + 1]
-            eff_morph_eng = _resolve_effective_morph_engine(bt.get('morphEngine'))
-            bh = _compute_ai_morph_hash(
-                ca, ca['source'], cb, cb['source'],
-                bt['rampFrames'], out_fps, eff_morph_eng,
-                bool(ca.get('videoInputIs48')), ca.get('effectiveInterpEngine'),
-                bool(cb.get('videoInputIs48')), cb.get('effectiveInterpEngine'),
-            )
-            bp = os.path.join(paths_obj['cacheDir'], 'bridge_{}.mp4'.format(bh))
-            bt['bridgeHash'] = bh
-            bt['bridgeVideoPath'] = bp
-            bt['effectiveMorphEngine'] = eff_morph_eng
-            bt['_morphPairIdx'] = bt_i
+    for bt_i, bt in enumerate(junction_transitions):
+        if not (bt and bt.get('type') == 'ai_morph'):
+            continue
+        ca = t1_resolved[bt_i]
+        cb = t1_resolved[bt_i + 1]
+        eff_morph_eng = _resolve_effective_morph_engine(bt.get('morphEngine'))
+        bh = _compute_ai_morph_hash(
+            ca, ca['source'], cb, cb['source'],
+            bt['rampFrames'], out_fps, eff_morph_eng,
+            bool(ca.get('videoInputIs48')), ca.get('effectiveInterpEngine'),
+            bool(cb.get('videoInputIs48')), cb.get('effectiveInterpEngine'),
+        )
+        bp = os.path.join(paths_obj['cacheDir'], 'bridge_{}.mp4'.format(bh))
+        bt['bridgeHash'] = bh
+        bt['bridgeVideoPath'] = bp
+        bt['effectiveMorphEngine'] = eff_morph_eng
+        bt['_morphPairIdx'] = bt_i
 
     target_chunk_sec = get_export_chunk_target_seconds()
     target_chunk_frames = max(24, js_round(target_chunk_sec * FPS))

@@ -8504,7 +8504,7 @@
       }
       const pairKey = getAiMorphPairKey(clipA.id, clipB.id);
       const isBusy = state.bridgeInflight.has(pairKey);
-      const errMsg = state.bridgeErrors.get(pairKey);
+      const errMsg = state.bridgeErrors.get(pairKey)?.message;
       const expectedKey = computeAiMorphClientKey(clipA, clipB, activeTrans);
       const isFresh = activeTrans.bridgeClientKey === expectedKey && Boolean(activeTrans.bridgeMeta);
       if (el.transitionAiMorphRegenBtn) el.transitionAiMorphRegenBtn.disabled = isBusy;
@@ -11440,7 +11440,7 @@
     } catch (err) {
       if (state.bridgeInflight.get(pairKey) !== reqId) return;
       state.bridgeInflight.delete(pairKey);
-      state.bridgeErrors.set(pairKey, err.message || 'Generation failed');
+      state.bridgeErrors.set(pairKey, { message: err.message || 'Generation failed', clientKey });
       showToast(`AI Morph Bridge failed: ${err.message}`, 'error');
       renderAllTimelineClips();
       refreshTransitionPopoverUI();
@@ -11461,6 +11461,8 @@
         loadBridgePreviewSprite(state.project.id, t.bridgeHash, t.bridgeMeta);
         continue;
       }
+      const prevErr = state.bridgeErrors.get(pairKey);
+      if (prevErr && prevErr.clientKey === expectedKey) continue;
       if (state.bridgeInflight.has(pairKey) || state.bridgeDebounceTimers.has(pairKey)) continue;
       const projectId = state.project.id;
       const timerId = setTimeout(() => {
