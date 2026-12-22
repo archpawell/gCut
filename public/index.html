@@ -12,7 +12,7 @@
     rel="stylesheet"
   />
   <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261222f" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=20261222h" />
+  <link rel="stylesheet" href="/styles.css?v=20261222i" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -30,7 +30,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg?v=20261222f" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.9.2</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.9.3</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -1346,155 +1346,195 @@
           <small id="transOptFadeWhiteHint">Symmetrical ramp + 1f white (+1f duration)</small>
         </span>
       </button>
+      <div class="transition-group" data-transition-group="zoom">
+        <button type="button" class="transition-group-toggle" aria-expanded="false">
+          <span class="transition-group-title">Zoom Cut</span>
+          <span class="transition-group-dot hidden" aria-hidden="true"></span>
+          <span class="material-symbols-rounded transition-group-chevron">chevron_right</span>
+        </button>
+        <div class="transition-group-body">
+          <div class="transition-grid-2">
+            <button type="button" class="transition-opt-btn" data-transition-type="zoom_in">
+              <span class="material-symbols-rounded">zoom_in</span>
+              <span class="transition-opt-text">
+                <strong>Pull In</strong>
+                <small class="transition-opt-hint">Zoom push</small>
+              </span>
+            </button>
+            <button type="button" class="transition-opt-btn" data-transition-type="zoom_out">
+              <span class="material-symbols-rounded">zoom_out</span>
+              <span class="transition-opt-text">
+                <strong>Pull Out</strong>
+                <small class="transition-opt-hint">Zoom pull</small>
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="transition-group" data-transition-group="whip">
+        <button type="button" class="transition-group-toggle" aria-expanded="false">
+          <span class="transition-group-title">Whip Pan (Motion Blur)</span>
+          <span class="transition-group-dot hidden" aria-hidden="true"></span>
+          <span class="material-symbols-rounded transition-group-chevron">chevron_right</span>
+        </button>
+        <div class="transition-group-body">
+          <div class="transition-grid-2">
+            <button type="button" class="transition-opt-btn" data-transition-type="whip_left">
+              <span class="material-symbols-rounded">keyboard_double_arrow_left</span>
+              <span class="transition-opt-text">
+                <strong>Whip Left</strong>
+                <small class="transition-opt-hint">Blurred left</small>
+              </span>
+            </button>
+            <button type="button" class="transition-opt-btn" data-transition-type="whip_right">
+              <span class="material-symbols-rounded">keyboard_double_arrow_right</span>
+              <span class="transition-opt-text">
+                <strong>Whip Right</strong>
+                <small class="transition-opt-hint">Blurred right</small>
+              </span>
+            </button>
+            <button type="button" class="transition-opt-btn" data-transition-type="whip_up">
+              <span class="material-symbols-rounded">keyboard_double_arrow_up</span>
+              <span class="transition-opt-text">
+                <strong>Whip Up</strong>
+                <small class="transition-opt-hint">Blurred up</small>
+              </span>
+            </button>
+            <button type="button" class="transition-opt-btn" data-transition-type="whip_down">
+              <span class="material-symbols-rounded">keyboard_double_arrow_down</span>
+              <span class="transition-opt-text">
+                <strong>Whip Down</strong>
+                <small class="transition-opt-hint">Blurred down</small>
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="transition-group" data-transition-group="shapes">
+        <button type="button" class="transition-group-toggle" aria-expanded="false">
+          <span class="transition-group-title">Glitch &amp; Shapes</span>
+          <span class="transition-group-dot hidden" aria-hidden="true"></span>
+          <span class="material-symbols-rounded transition-group-chevron">chevron_right</span>
+        </button>
+        <div class="transition-group-body">
+          <div class="transition-grid-2">
+            <button type="button" class="transition-opt-btn" data-transition-type="glitch">
+              <span class="material-symbols-rounded">bolt</span>
+              <span class="transition-opt-text">
+                <strong>Glitch / RGB</strong>
+                <small class="transition-opt-hint">Slice + RGB split</small>
+              </span>
+            </button>
+            <button type="button" class="transition-opt-btn" data-transition-type="circle_open">
+              <span class="material-symbols-rounded">radio_button_unchecked</span>
+              <span class="transition-opt-text">
+                <strong>Circle Open</strong>
+                <small class="transition-opt-hint">Iris expand</small>
+              </span>
+            </button>
+            <button type="button" class="transition-opt-btn" data-transition-type="circle_close">
+              <span class="material-symbols-rounded">adjust</span>
+              <span class="transition-opt-text">
+                <strong>Circle Close</strong>
+                <small class="transition-opt-hint">Iris collapse</small>
+              </span>
+            </button>
+            <button type="button" class="transition-opt-btn" data-transition-type="radial">
+              <span class="material-symbols-rounded">donut_large</span>
+              <span class="transition-opt-text">
+                <strong>Radial</strong>
+                <small class="transition-opt-hint">Clock wipe</small>
+              </span>
+            </button>
+            <button type="button" class="transition-opt-btn" data-transition-type="pixelize">
+              <span class="material-symbols-rounded">grid_on</span>
+              <span class="transition-opt-text">
+                <strong>Pixelize</strong>
+                <small class="transition-opt-hint">Mosaic fade</small>
+              </span>
+            </button>
+            <button type="button" class="transition-opt-btn" data-transition-type="squeeze">
+              <span class="material-symbols-rounded">compress</span>
+              <span class="transition-opt-text">
+                <strong>Squeeze</strong>
+                <small class="transition-opt-hint">Horizontal crush</small>
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="transition-group" data-transition-group="slide">
+        <button type="button" class="transition-group-toggle" aria-expanded="false">
+          <span class="transition-group-title">Slide (Simultaneous Push)</span>
+          <span class="transition-group-dot hidden" aria-hidden="true"></span>
+          <span class="material-symbols-rounded transition-group-chevron">chevron_right</span>
+        </button>
+        <div class="transition-group-body">
+          <div class="transition-grid-2">
+            <button type="button" id="transOptSlideLeftBtn" class="transition-opt-btn" data-transition-type="slide_left">
+              <span class="material-symbols-rounded">arrow_back</span>
+              <span class="transition-opt-text">
+                <strong>Slide Left</strong>
+                <small id="transOptSlideLeftHint">Push left</small>
+              </span>
+            </button>
+            <button type="button" id="transOptSlideRightBtn" class="transition-opt-btn" data-transition-type="slide_right">
+              <span class="material-symbols-rounded">arrow_forward</span>
+              <span class="transition-opt-text">
+                <strong>Slide Right</strong>
+                <small id="transOptSlideRightHint">Push right</small>
+              </span>
+            </button>
+            <button type="button" id="transOptSlideUpBtn" class="transition-opt-btn" data-transition-type="slide_up">
+              <span class="material-symbols-rounded">arrow_upward</span>
+              <span class="transition-opt-text">
+                <strong>Slide Up</strong>
+                <small id="transOptSlideUpHint">Push up</small>
+              </span>
+            </button>
+            <button type="button" id="transOptSlideDownBtn" class="transition-opt-btn" data-transition-type="slide_down">
+              <span class="material-symbols-rounded">arrow_downward</span>
+              <span class="transition-opt-text">
+                <strong>Slide Down</strong>
+                <small id="transOptSlideDownHint">Push down</small>
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="transition-group" data-transition-group="speed">
+        <button type="button" class="transition-group-toggle" aria-expanded="false">
+          <span class="transition-group-title">Speed Burst (4x Motion Blur)</span>
+          <span class="transition-group-dot hidden" aria-hidden="true"></span>
+          <span class="material-symbols-rounded transition-group-chevron">chevron_right</span>
+        </button>
+        <div class="transition-group-body">
+          <div class="transition-grid-2">
+            <button type="button" id="transOptFastForwardBtn" class="transition-opt-btn" data-transition-type="fast_forward">
+              <span class="material-symbols-rounded">fast_forward</span>
+              <span class="transition-opt-text">
+                <strong>Fast Forward</strong>
+                <small id="transOptFastForwardHint">4x tail + head</small>
+              </span>
+            </button>
+            <button type="button" id="transOptFastBackwardBtn" class="transition-opt-btn" data-transition-type="fast_backward">
+              <span class="material-symbols-rounded">fast_rewind</span>
+              <span class="transition-opt-text">
+                <strong>Fast Backward</strong>
+                <small id="transOptFastBackwardHint">4x rewind burst</small>
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
       <div class="transition-section-label">AI Seamless Bridge (Insert Extra Frames)</div>
       <button type="button" id="transOptAiMorphBtn" class="transition-opt-btn" data-transition-type="ai_morph">
         <span class="material-symbols-rounded">auto_awesome</span>
         <span class="transition-opt-text">
           <strong>AI Morph Bridge</strong>
-          <small id="transOptAiMorphHint">Generates +8 smooth frames between clips</small>
+          <small id="transOptAiMorphHint">Choose frames &amp; engine before generating</small>
         </span>
       </button>
-      <div class="transition-section-label">Zoom Cut (Popular Video Editors)</div>
-      <div class="transition-grid-2">
-        <button type="button" class="transition-opt-btn" data-transition-type="zoom_in">
-          <span class="material-symbols-rounded">zoom_in</span>
-          <span class="transition-opt-text">
-            <strong>Pull In</strong>
-            <small class="transition-opt-hint">Zoom push</small>
-          </span>
-        </button>
-        <button type="button" class="transition-opt-btn" data-transition-type="zoom_out">
-          <span class="material-symbols-rounded">zoom_out</span>
-          <span class="transition-opt-text">
-            <strong>Pull Out</strong>
-            <small class="transition-opt-hint">Zoom pull</small>
-          </span>
-        </button>
-      </div>
-      <div class="transition-section-label">Whip Pan (Motion Blur)</div>
-      <div class="transition-grid-2">
-        <button type="button" class="transition-opt-btn" data-transition-type="whip_left">
-          <span class="material-symbols-rounded">keyboard_double_arrow_left</span>
-          <span class="transition-opt-text">
-            <strong>Whip Left</strong>
-            <small class="transition-opt-hint">Blurred left</small>
-          </span>
-        </button>
-        <button type="button" class="transition-opt-btn" data-transition-type="whip_right">
-          <span class="material-symbols-rounded">keyboard_double_arrow_right</span>
-          <span class="transition-opt-text">
-            <strong>Whip Right</strong>
-            <small class="transition-opt-hint">Blurred right</small>
-          </span>
-        </button>
-        <button type="button" class="transition-opt-btn" data-transition-type="whip_up">
-          <span class="material-symbols-rounded">keyboard_double_arrow_up</span>
-          <span class="transition-opt-text">
-            <strong>Whip Up</strong>
-            <small class="transition-opt-hint">Blurred up</small>
-          </span>
-        </button>
-        <button type="button" class="transition-opt-btn" data-transition-type="whip_down">
-          <span class="material-symbols-rounded">keyboard_double_arrow_down</span>
-          <span class="transition-opt-text">
-            <strong>Whip Down</strong>
-            <small class="transition-opt-hint">Blurred down</small>
-          </span>
-        </button>
-      </div>
-      <div class="transition-section-label">Glitch &amp; Shapes (xfade)</div>
-      <div class="transition-grid-2">
-        <button type="button" class="transition-opt-btn" data-transition-type="glitch">
-          <span class="material-symbols-rounded">bolt</span>
-          <span class="transition-opt-text">
-            <strong>Glitch / RGB</strong>
-            <small class="transition-opt-hint">Slice + RGB split</small>
-          </span>
-        </button>
-        <button type="button" class="transition-opt-btn" data-transition-type="circle_open">
-          <span class="material-symbols-rounded">radio_button_unchecked</span>
-          <span class="transition-opt-text">
-            <strong>Circle Open</strong>
-            <small class="transition-opt-hint">Iris expand</small>
-          </span>
-        </button>
-        <button type="button" class="transition-opt-btn" data-transition-type="circle_close">
-          <span class="material-symbols-rounded">adjust</span>
-          <span class="transition-opt-text">
-            <strong>Circle Close</strong>
-            <small class="transition-opt-hint">Iris collapse</small>
-          </span>
-        </button>
-        <button type="button" class="transition-opt-btn" data-transition-type="radial">
-          <span class="material-symbols-rounded">donut_large</span>
-          <span class="transition-opt-text">
-            <strong>Radial</strong>
-            <small class="transition-opt-hint">Clock wipe</small>
-          </span>
-        </button>
-        <button type="button" class="transition-opt-btn" data-transition-type="pixelize">
-          <span class="material-symbols-rounded">grid_on</span>
-          <span class="transition-opt-text">
-            <strong>Pixelize</strong>
-            <small class="transition-opt-hint">Mosaic fade</small>
-          </span>
-        </button>
-        <button type="button" class="transition-opt-btn" data-transition-type="squeeze">
-          <span class="material-symbols-rounded">compress</span>
-          <span class="transition-opt-text">
-            <strong>Squeeze</strong>
-            <small class="transition-opt-hint">Horizontal crush</small>
-          </span>
-        </button>
-      </div>
-      <div class="transition-section-label">Slide (Simultaneous Push)</div>
-      <div class="transition-grid-2">
-        <button type="button" id="transOptSlideLeftBtn" class="transition-opt-btn" data-transition-type="slide_left">
-          <span class="material-symbols-rounded">arrow_back</span>
-          <span class="transition-opt-text">
-            <strong>Slide Left</strong>
-            <small id="transOptSlideLeftHint">Push left</small>
-          </span>
-        </button>
-        <button type="button" id="transOptSlideRightBtn" class="transition-opt-btn" data-transition-type="slide_right">
-          <span class="material-symbols-rounded">arrow_forward</span>
-          <span class="transition-opt-text">
-            <strong>Slide Right</strong>
-            <small id="transOptSlideRightHint">Push right</small>
-          </span>
-        </button>
-        <button type="button" id="transOptSlideUpBtn" class="transition-opt-btn" data-transition-type="slide_up">
-          <span class="material-symbols-rounded">arrow_upward</span>
-          <span class="transition-opt-text">
-            <strong>Slide Up</strong>
-            <small id="transOptSlideUpHint">Push up</small>
-          </span>
-        </button>
-        <button type="button" id="transOptSlideDownBtn" class="transition-opt-btn" data-transition-type="slide_down">
-          <span class="material-symbols-rounded">arrow_downward</span>
-          <span class="transition-opt-text">
-            <strong>Slide Down</strong>
-            <small id="transOptSlideDownHint">Push down</small>
-          </span>
-        </button>
-      </div>
-      <div class="transition-section-label">Speed Burst (4x Motion Blur)</div>
-      <div class="transition-grid-2">
-        <button type="button" id="transOptFastForwardBtn" class="transition-opt-btn" data-transition-type="fast_forward">
-          <span class="material-symbols-rounded">fast_forward</span>
-          <span class="transition-opt-text">
-            <strong>Fast Forward</strong>
-            <small id="transOptFastForwardHint">4x tail + head</small>
-          </span>
-        </button>
-        <button type="button" id="transOptFastBackwardBtn" class="transition-opt-btn" data-transition-type="fast_backward">
-          <span class="material-symbols-rounded">fast_rewind</span>
-          <span class="transition-opt-text">
-            <strong>Fast Backward</strong>
-            <small id="transOptFastBackwardHint">4x rewind burst</small>
-          </span>
-        </button>
-      </div>
     </div>
     <div id="transitionRampRow" class="transition-ramp-row hidden">
       <div class="transition-ramp-label">
@@ -1538,6 +1578,68 @@
         </button>
       </div>
       <span id="transitionAiMorphStatus" class="ai-morph-status"></span>
+    </div>
+  </div>
+
+  <!-- AI Morph Bridge Setup Pop-Up -->
+  <div id="aiMorphSetupModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="aiMorphSetupTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div class="modal-title-row">
+          <span class="material-symbols-rounded" style="color:#7C4DFF">auto_awesome</span>
+          <h3 id="aiMorphSetupTitle">AI Morph Bridge</h3>
+        </div>
+        <button id="closeAiMorphSetupBtn" type="button" class="icon-btn icon-btn-sm" title="Close">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+      <div class="modal-body ai-morph-setup-body">
+        <div id="aiMorphSetupMeta" class="ai-morph-setup-meta">Clip A → Clip B</div>
+        <div class="ai-morph-setup-section">
+          <div class="ai-morph-setup-label-row">
+            <span class="ai-morph-setup-label">Extra Frames Inserted</span>
+            <small id="aiMorphSetupFramesHint" class="ai-morph-setup-hint">8 frames (0.33s)</small>
+          </div>
+          <div class="ai-morph-presets" role="group" aria-label="AI Morph frame presets">
+            <button type="button" class="ai-morph-preset-btn ai-morph-setup-preset" data-setup-frames="4">4f</button>
+            <button type="button" class="ai-morph-preset-btn ai-morph-setup-preset" data-setup-frames="8">8f</button>
+            <button type="button" class="ai-morph-preset-btn ai-morph-setup-preset" data-setup-frames="12">12f</button>
+            <button type="button" class="ai-morph-preset-btn ai-morph-setup-preset" data-setup-frames="16">16f</button>
+          </div>
+          <div class="ai-morph-setup-frames-row">
+            <button id="aiMorphSetupMinusBtn" type="button" class="btn btn-outlined btn-sm" title="-1 frame">−</button>
+            <input id="aiMorphSetupFramesInput" type="number" min="2" max="24" step="1" value="8" class="input-num-sm" />
+            <button id="aiMorphSetupPlusBtn" type="button" class="btn btn-outlined btn-sm" title="+1 frame">+</button>
+            <span class="transition-ramp-unit">frames (2–24)</span>
+          </div>
+        </div>
+        <div class="ai-morph-setup-section">
+          <span class="ai-morph-setup-label">Interpolation Engine</span>
+          <div class="ai-morph-engine-choices" role="radiogroup" aria-label="AI Morph Engine">
+            <button id="aiMorphSetupEngineRifeBtn" type="button" class="ai-morph-engine-btn" data-morph-engine="rife">
+              <span class="material-symbols-rounded">auto_awesome</span>
+              <span class="ai-morph-engine-text">
+                <strong>RIFE AI (GPU)</strong>
+                <small id="aiMorphSetupRifeSub">Fast GPU neural frames</small>
+              </span>
+            </button>
+            <button id="aiMorphSetupEngineFfmpegBtn" type="button" class="ai-morph-engine-btn" data-morph-engine="ffmpeg">
+              <span class="material-symbols-rounded">tune</span>
+              <span class="ai-morph-engine-text">
+                <strong>FFmpeg Optical Flow</strong>
+                <small>Built-in CPU optical flow</small>
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="cancelAiMorphSetupBtn" type="button" class="btn btn-outlined">Cancel</button>
+        <button id="confirmAiMorphSetupBtn" type="button" class="btn btn-primary">
+          <span class="material-symbols-rounded">auto_awesome</span>
+          <span>Generate Bridge</span>
+        </button>
+      </div>
     </div>
   </div>
 
@@ -2344,7 +2446,21 @@
     </form>
   </div>
 
-  <script src="/text-renderer.js?v=20261222h"></script>
-  <script src="/app.js?v=20261222h"></script>
+  <!-- Cursor-Anchored Source Delete Confirmation Popover -->
+  <div id="sourceDeleteConfirmPopover" class="cursor-confirm-popover hidden" role="alertdialog" aria-labelledby="sourceDeleteConfirmTitle">
+    <div class="cursor-confirm-header">
+      <span class="material-symbols-rounded cursor-confirm-icon">delete</span>
+      <strong id="sourceDeleteConfirmTitle">Delete from Sources?</strong>
+    </div>
+    <div id="sourceDeleteConfirmFile" class="cursor-confirm-file"></div>
+    <div id="sourceDeleteConfirmDesc" class="cursor-confirm-desc"></div>
+    <div class="cursor-confirm-actions">
+      <button id="sourceDeleteCancelBtn" type="button" class="btn btn-outlined btn-xs">Cancel</button>
+      <button id="sourceDeleteConfirmBtn" type="button" class="btn btn-danger btn-xs">Delete</button>
+    </div>
+  </div>
+
+  <script src="/text-renderer.js?v=20261222i"></script>
+  <script src="/app.js?v=20261222i"></script>
 </body>
 </html>

@@ -231,6 +231,9 @@
     beatsCache: new Map(), // sourceId -> { beats1, beats2, bpm, durationSec }
     detectingBeatsClipIds: new Set(),
     mergingLockedAudio: false,
+    transitionGroupsOpen: null,
+    aiMorphSetupContext: null,
+    pendingSourceDelete: null,
     bridgePreviewCache: new Map(), // hash -> { status, img, meta }
     bridgeInflight: new Map(), // pairKey -> reqId
     bridgeDebounceTimers: new Map(), // pairKey -> timerId
@@ -664,6 +667,24 @@
     transitionAiMorphRegenBtn: document.getElementById('transitionAiMorphRegenBtn'),
     transitionAiMorphUpscaleSelect: document.getElementById('transitionAiMorphUpscaleSelect'),
     transitionAiMorphPromoteBtn: document.getElementById('transitionAiMorphPromoteBtn'),
+    aiMorphSetupModal: document.getElementById('aiMorphSetupModal'),
+    closeAiMorphSetupBtn: document.getElementById('closeAiMorphSetupBtn'),
+    cancelAiMorphSetupBtn: document.getElementById('cancelAiMorphSetupBtn'),
+    confirmAiMorphSetupBtn: document.getElementById('confirmAiMorphSetupBtn'),
+    aiMorphSetupMeta: document.getElementById('aiMorphSetupMeta'),
+    aiMorphSetupFramesHint: document.getElementById('aiMorphSetupFramesHint'),
+    aiMorphSetupMinusBtn: document.getElementById('aiMorphSetupMinusBtn'),
+    aiMorphSetupFramesInput: document.getElementById('aiMorphSetupFramesInput'),
+    aiMorphSetupPlusBtn: document.getElementById('aiMorphSetupPlusBtn'),
+    aiMorphSetupEngineRifeBtn: document.getElementById('aiMorphSetupEngineRifeBtn'),
+    aiMorphSetupRifeSub: document.getElementById('aiMorphSetupRifeSub'),
+    aiMorphSetupEngineFfmpegBtn: document.getElementById('aiMorphSetupEngineFfmpegBtn'),
+    sourceDeleteConfirmPopover: document.getElementById('sourceDeleteConfirmPopover'),
+    sourceDeleteConfirmTitle: document.getElementById('sourceDeleteConfirmTitle'),
+    sourceDeleteConfirmFile: document.getElementById('sourceDeleteConfirmFile'),
+    sourceDeleteConfirmDesc: document.getElementById('sourceDeleteConfirmDesc'),
+    sourceDeleteCancelBtn: document.getElementById('sourceDeleteCancelBtn'),
+    sourceDeleteConfirmBtn: document.getElementById('sourceDeleteConfirmBtn'),
 
     updateOverlay: document.getElementById('updateOverlay'),
     updateOverlayTitle: document.getElementById('updateOverlayTitle'),
@@ -3369,6 +3390,8 @@
     closeTextClipContextMenu();
     closeVideoClipContextMenu();
     closeAudioClipContextMenu();
+    closeSourceDeleteConfirmPopover();
+    closeAiMorphSetupModal();
     state.playheadFrame = 0;
     state.sourcesFilterText = '';
     const savedSourcesFilters = loadSavedSourcesFilters();
@@ -4269,21 +4292,54 @@
     return { accepted, skipped };
   }
 
-  async function deleteUnusedSource(src, triggerBtn) {
+  function closeSourceDeleteConfirmPopover() {
+    state.pendingSourceDelete = null;
+    if (el.sourceDeleteConfirmPopover) el.sourceDeleteConfirmPopover.classList.add('hidden');
+  }
+
+  function openSourceDeleteConfirmPopover(src, triggerBtn, clickEvent = null) {
+    if (!el.sourceDeleteConfirmPopover || !src) return;
+    state.pendingSourceDelete = { src, triggerBtn };
+    const isCopied = src.storageType === 'copied';
+    if (el.sourceDeleteConfirmTitle) {
+      el.sourceDeleteConfirmTitle.textContent = isCopied ? 'Delete from Sources?' : 'Remove from Sources?';
+    }
+    if (el.sourceDeleteConfirmFile) {
+      el.sourceDeleteConfirmFile.textContent = src.name;
+      el.sourceDeleteConfirmFile.title = src.name;
+    }
+    if (el.sourceDeleteConfirmDesc) {
+      el.sourceDeleteConfirmDesc.textContent = isCopied
+        ? 'This will permanently remove the copied media file from this project.'
+        : 'The original file on your Mac will not be deleted.';
+    }
+    if (el.sourceDeleteConfirmBtn) {
+      el.sourceDeleteConfirmBtn.textContent = isCopied ? 'Delete' : 'Remove';
+    }
+    el.sourceDeleteConfirmPopover.classList.remove('hidden');
+    const popRect = el.sourceDeleteConfirmPopover.getBoundingClientRect();
+    const popW = popRect.width || 272;
+    const popH = popRect.height || 136;
+    let cx = clickEvent && Number(clickEvent.clientX) ? Number(clickEvent.clientX) : 0;
+    let cy = clickEvent && Number(clickEvent.clientY) ? Number(clickEvent.clientY) : 0;
+    if (!cx && !cy && triggerBtn) {
+      const br = triggerBtn.getBoundingClientRect();
+      cx = br.left + br.width / 2;
+      cy = br.top + br.height / 2;
+    }
+    const left = Math.max(8, Math.min(window.innerWidth - popW - 8, Math.round(cx - popW / 2)));
+    const top = Math.max(8, Math.min(window.innerHeight - popH - 8, Math.round(cy - popH / 2)));
+    el.sourceDeleteConfirmPopover.style.left = `${left}px`;
+    el.sourceDeleteConfirmPopover.style.top = `${top}px`;
+  }
+
+  async function executeDeleteUnusedSource(src, triggerBtn) {
     if (!state.project || !src) return;
     if (isSourceUsedOnTimeline(src.id)) {
       showToast('Delete clips from timeline before deleting source file.', 'warn');
       renderSourcesList();
       return;
     }
-
-    const confirmMsg = src.storageType === 'copied'
-      ? `Delete "${src.name}" from Sources?\n\nThis will permanently remove the copied media file from this project.`
-      : `Remove "${src.name}" from Sources?\n\nThe original file on your Mac will not be deleted.`;
-    if (!window.confirm(confirmMsg)) {
-      return;
-    }
-
     if (triggerBtn) triggerBtn.disabled = true;
     try {
       await flushProjectSaveNow();
@@ -4305,6 +4361,16 @@
       if (triggerBtn) triggerBtn.disabled = false;
       showToast(err.message || 'Failed to delete media file.', 'error');
     }
+  }
+
+  async function deleteUnusedSource(src, triggerBtn, clickEvent = null) {
+    if (!state.project || !src) return;
+    if (isSourceUsedOnTimeline(src.id)) {
+      showToast('Delete clips from timeline before deleting source file.', 'warn');
+      renderSourcesList();
+      return;
+    }
+    openSourceDeleteConfirmPopover(src, triggerBtn, clickEvent);
   }
 
   function syncSourcesFilterButtons() {
@@ -4547,7 +4613,7 @@
         delBtn.onmousedown = (ev) => ev.stopPropagation();
         delBtn.onclick = (ev) => {
           ev.stopPropagation();
-          deleteUnusedSource(src, delBtn);
+          deleteUnusedSource(src, delBtn, ev);
         };
         card.appendChild(delBtn);
       }
@@ -9547,9 +9613,9 @@
     const defMorphR = getDefaultTransitionRampFrames('ai_morph', Math.max(2, maxMorphRamp));
     if (el.transOptAiMorphBtn) el.transOptAiMorphBtn.disabled = !canMorph;
     if (el.transOptAiMorphHint) {
-      const fpsNote = getProjectTargetFps() === 48 ? ` (=${defMorphR * 2}f @ 48p)` : '';
+      const fpsNote = getProjectTargetFps() === 48 ? ' (choose frames & engine)' : '';
       el.transOptAiMorphHint.textContent = canMorph
-        ? `Generates +${defMorphR} smooth frames between clips${fpsNote}`
+        ? (activeType === 'ai_morph' ? 'Click to change frames & engine' : `Choose frames & RIFE / FFmpeg${fpsNote}`)
         : 'Requires >= 1 frame on both clips';
     }
 
@@ -9609,6 +9675,7 @@
       }
     });
 
+    syncTransitionGroupsUI(activeType);
     const hasRamp = activeType !== 'none' && activeType !== 'transform';
     const activeMinRamp = hasRamp ? getMinTransitionRampFrames(activeType) : 1;
     const activeMaxRamp = hasRamp ? getMaxRampFrames(clipA, clipB, activeType) : 0;
@@ -9770,7 +9837,184 @@
     );
   }
 
-  function applyJunctionTransition(nextType, explicitRamp = null) {
+  const TRANSITION_GROUPS_STORAGE_KEY = 'gcut_transition_groups_open';
+  const AI_MORPH_PREFS_STORAGE_KEY = 'gcut_ai_morph_prefs';
+  const DEFAULT_TRANSITION_GROUPS_OPEN = {
+    zoom: false,
+    whip: false,
+    shapes: false,
+    slide: false,
+    speed: false,
+  };
+  const TRANSITION_GROUP_TYPES = {
+    zoom: ['zoom_in', 'zoom_out'],
+    whip: ['whip_left', 'whip_right', 'whip_up', 'whip_down'],
+    shapes: ['glitch', 'circle_open', 'circle_close', 'radial', 'pixelize', 'squeeze'],
+    slide: ['slide_left', 'slide_right', 'slide_up', 'slide_down'],
+    speed: ['fast_forward', 'fast_backward'],
+  };
+
+  function loadTransitionGroupsOpen() {
+    const out = { ...DEFAULT_TRANSITION_GROUPS_OPEN };
+    try {
+      const raw = JSON.parse(localStorage.getItem(TRANSITION_GROUPS_STORAGE_KEY) || '{}');
+      if (raw && typeof raw === 'object') {
+        for (const k of Object.keys(out)) {
+          if (typeof raw[k] === 'boolean') out[k] = raw[k];
+        }
+      }
+    } catch {}
+    return out;
+  }
+
+  function saveTransitionGroupsOpen() {
+    try {
+      localStorage.setItem(TRANSITION_GROUPS_STORAGE_KEY, JSON.stringify(state.transitionGroupsOpen || DEFAULT_TRANSITION_GROUPS_OPEN));
+    } catch {}
+  }
+
+  function syncTransitionGroupsUI(activeType = null) {
+    if (!state.transitionGroupsOpen) state.transitionGroupsOpen = loadTransitionGroupsOpen();
+    if (!el.transitionPopover) return;
+    let curActive = activeType;
+    if (curActive === null && state.transitionPopover && !state.transitionPopover.edge && state.project) {
+      const t = getAdjacentTransition(state.transitionPopover.fromClipId, state.transitionPopover.toClipId);
+      curActive = t ? t.type : 'none';
+    }
+    el.transitionPopover.querySelectorAll('.transition-group[data-transition-group]').forEach((grp) => {
+      const key = grp.dataset.transitionGroup;
+      const isOpen = Boolean(state.transitionGroupsOpen[key]);
+      grp.classList.toggle('is-open', isOpen);
+      const toggleBtn = grp.querySelector('.transition-group-toggle');
+      if (toggleBtn) toggleBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      const dot = grp.querySelector('.transition-group-dot');
+      if (dot) {
+        const hasActive = Boolean(curActive && (TRANSITION_GROUP_TYPES[key] || []).includes(curActive));
+        dot.classList.toggle('hidden', isOpen || !hasActive);
+      }
+    });
+  }
+
+  function clampTransitionPopoverToViewport() {
+    if (!el.transitionPopover || el.transitionPopover.classList.contains('hidden')) return;
+    const popRect = el.transitionPopover.getBoundingClientRect();
+    const popW = popRect.width || 344;
+    const popH = popRect.height || 260;
+    const curLeft = parseFloat(el.transitionPopover.style.left) || popRect.left || 8;
+    const curTop = parseFloat(el.transitionPopover.style.top) || popRect.top || 8;
+    const nextLeft = Math.max(8, Math.min(window.innerWidth - popW - 8, Math.round(curLeft)));
+    const nextTop = Math.max(8, Math.min(window.innerHeight - popH - 8, Math.round(curTop)));
+    el.transitionPopover.style.left = `${nextLeft}px`;
+    el.transitionPopover.style.top = `${nextTop}px`;
+  }
+
+  function loadAiMorphSetupPrefs() {
+    const fallbackEngine = state.systemStatus?.rifeFound ? 'rife' : 'ffmpeg';
+    try {
+      const raw = JSON.parse(localStorage.getItem(AI_MORPH_PREFS_STORAGE_KEY) || '{}');
+      const f = Math.max(2, Math.min(24, Math.round(Number(raw.frames) || 8)));
+      const eng = raw.engine === 'rife' || raw.engine === 'ffmpeg' ? raw.engine : fallbackEngine;
+      return { frames: f, engine: eng === 'rife' && !state.systemStatus?.rifeFound ? 'ffmpeg' : eng };
+    } catch {
+      return { frames: 8, engine: fallbackEngine };
+    }
+  }
+
+  function saveAiMorphSetupPrefs(frames, engine) {
+    try {
+      localStorage.setItem(AI_MORPH_PREFS_STORAGE_KEY, JSON.stringify({
+        frames: Math.max(2, Math.min(24, Math.round(Number(frames) || 8))),
+        engine: engine === 'rife' ? 'rife' : 'ffmpeg',
+      }));
+    } catch {}
+  }
+
+  function closeAiMorphSetupModal() {
+    state.aiMorphSetupContext = null;
+    if (el.aiMorphSetupModal) el.aiMorphSetupModal.classList.add('hidden');
+  }
+
+  function renderAiMorphSetupModalUI() {
+    const ctx = state.aiMorphSetupContext;
+    if (!ctx || !el.aiMorphSetupModal) return;
+    const rifeFound = Boolean(state.systemStatus?.rifeFound);
+    const maxR = Math.max(2, Math.min(24, Number(ctx.maxRamp) || 24));
+    ctx.frames = Math.max(2, Math.min(maxR, Math.round(Number(ctx.frames) || 8)));
+    if (ctx.engine === 'rife' && !rifeFound) ctx.engine = 'ffmpeg';
+
+    if (el.aiMorphSetupFramesInput) {
+      el.aiMorphSetupFramesInput.min = '2';
+      el.aiMorphSetupFramesInput.max = String(maxR);
+      el.aiMorphSetupFramesInput.value = String(ctx.frames);
+    }
+    if (el.aiMorphSetupMinusBtn) el.aiMorphSetupMinusBtn.disabled = ctx.frames <= 2;
+    if (el.aiMorphSetupPlusBtn) el.aiMorphSetupPlusBtn.disabled = ctx.frames >= maxR;
+    if (el.aiMorphSetupFramesHint) {
+      const fps48Note = getProjectTargetFps() === 48 ? ` (= ${ctx.frames * 2}f @ 48p)` : '';
+      el.aiMorphSetupFramesHint.textContent = `${ctx.frames} frames (${(ctx.frames / FPS).toFixed(2)}s)${fps48Note}`;
+    }
+    el.aiMorphSetupModal.querySelectorAll('.ai-morph-setup-preset').forEach((pb) => {
+      const n = Number(pb.dataset.setupFrames) || 8;
+      pb.disabled = n > maxR;
+      pb.classList.toggle('active', n === ctx.frames);
+    });
+    if (el.aiMorphSetupEngineRifeBtn) {
+      el.aiMorphSetupEngineRifeBtn.disabled = !rifeFound;
+      el.aiMorphSetupEngineRifeBtn.classList.toggle('selected', ctx.engine === 'rife' && rifeFound);
+    }
+    if (el.aiMorphSetupRifeSub) {
+      el.aiMorphSetupRifeSub.textContent = rifeFound ? 'Fast GPU neural frames' : 'Not installed';
+    }
+    if (el.aiMorphSetupEngineFfmpegBtn) {
+      el.aiMorphSetupEngineFfmpegBtn.classList.toggle('selected', ctx.engine === 'ffmpeg');
+    }
+  }
+
+  function openAiMorphSetupModal() {
+    if (!state.transitionPopover || state.transitionPopover.edge || !state.project || !el.aiMorphSetupModal) return;
+    const { fromClipId, toClipId } = state.transitionPopover;
+    const t1 = state.project.tracks?.track1 || [];
+    const idx = t1.findIndex((c) => c.id === fromClipId);
+    if (idx === -1 || !t1[idx + 1] || t1[idx + 1].id !== toClipId) return;
+    const clipA = t1[idx];
+    const clipB = t1[idx + 1];
+    const srcA = getSourceById(clipA.sourceId);
+    const srcB = getSourceById(clipB.sourceId);
+    const durA = getClipDurationFrames(clipA, 'track1');
+    const durB = getClipDurationFrames(clipB, 'track1');
+    const maxRamp = getMaxRampFrames(clipA, clipB, 'ai_morph');
+    if (!canUseTransitionType('ai_morph', durA, durB, maxRamp)) {
+      showToast('AI Morph Bridge requires at least 1 frame on both adjacent clips.', 'warn');
+      return;
+    }
+
+    const activeTrans = getAdjacentTransition(clipA.id, clipB.id);
+    const prefs = loadAiMorphSetupPrefs();
+    const initFrames = activeTrans && activeTrans.type === 'ai_morph'
+      ? Math.max(2, Math.min(maxRamp, Number(activeTrans.rampFrames) || 8))
+      : Math.max(2, Math.min(maxRamp, prefs.frames));
+    let initEngine = prefs.engine;
+    if (activeTrans && activeTrans.type === 'ai_morph') {
+      const ae = normalizeMorphEngine(activeTrans.morphEngine);
+      if (ae === 'rife' || ae === 'ffmpeg') initEngine = ae;
+    }
+    if (initEngine === 'rife' && !state.systemStatus?.rifeFound) initEngine = 'ffmpeg';
+
+    state.aiMorphSetupContext = {
+      fromClipId,
+      toClipId,
+      frames: initFrames,
+      engine: initEngine,
+      maxRamp,
+    };
+    if (el.aiMorphSetupMeta) {
+      el.aiMorphSetupMeta.textContent = `${srcA?.name || 'Clip A'} (${durA}f) → ${srcB?.name || 'Clip B'} (${durB}f)`;
+    }
+    renderAiMorphSetupModalUI();
+    el.aiMorphSetupModal.classList.remove('hidden');
+  }
+
+  function applyJunctionTransition(nextType, explicitRamp = null, explicitMorphEngine = null) {
     if (!state.transitionPopover || !state.project) return;
     const t1 = state.project.tracks?.track1 || [];
     if (state.transitionPopover.edge) {
@@ -9879,9 +10123,19 @@
     }
     const newDelta = getTransitionNetDelta(nextType, desiredRamp);
 
+    const desiredMorphEngine = nextType === 'ai_morph'
+      ? (explicitMorphEngine
+          ? normalizeMorphEngine(explicitMorphEngine)
+          : (existing && existing.type === 'ai_morph' ? normalizeMorphEngine(existing.morphEngine) : 'auto'))
+      : null;
+    const sameMorphEngine = nextType !== 'ai_morph' ||
+      !existing ||
+      existing.type !== 'ai_morph' ||
+      normalizeMorphEngine(existing.morphEngine) === desiredMorphEngine;
+
     if (
       (nextType === 'none' && !existing) ||
-      (existing && existing.type === nextType && (!hasRampType || existing.rampFrames === desiredRamp))
+      (existing && existing.type === nextType && (!hasRampType || existing.rampFrames === desiredRamp) && sameMorphEngine)
     ) {
       if (nextType === 'none' || nextType === 'transform') closeTransitionPopover();
       return;
@@ -9900,8 +10154,7 @@
         rampFrames: desiredRamp,
       };
       if (nextType === 'ai_morph') {
-        nextObj.morphEngine =
-          existing && existing.type === 'ai_morph' ? normalizeMorphEngine(existing.morphEngine) : 'auto';
+        nextObj.morphEngine = desiredMorphEngine || 'auto';
         nextObj.upscaleMode =
           existing && existing.type === 'ai_morph' ? normalizeMorphUpscaleMode(existing.upscaleMode) : 'none';
         if (
@@ -18289,9 +18542,98 @@
 
     // Junction Transition Popover Wiring
     el.closeTransitionPopoverBtn.onclick = closeTransitionPopover;
-    Array.from(el.transitionPopover.querySelectorAll('.transition-opt-btn')).forEach((btn) => {
-      btn.onclick = () => applyJunctionTransition(btn.dataset.transitionType);
+    state.transitionGroupsOpen = loadTransitionGroupsOpen();
+    syncTransitionGroupsUI('none');
+    Array.from(el.transitionPopover.querySelectorAll('.transition-group-toggle')).forEach((tgl) => {
+      tgl.onclick = () => {
+        const grp = tgl.closest('.transition-group');
+        const key = grp?.dataset?.transitionGroup;
+        if (!key) return;
+        state.transitionGroupsOpen[key] = !state.transitionGroupsOpen[key];
+        saveTransitionGroupsOpen();
+        syncTransitionGroupsUI();
+        clampTransitionPopoverToViewport();
+      };
     });
+    Array.from(el.transitionPopover.querySelectorAll('.transition-opt-btn')).forEach((btn) => {
+      btn.onclick = () => {
+        if (btn.dataset.transitionType === 'ai_morph') {
+          openAiMorphSetupModal();
+          return;
+        }
+        applyJunctionTransition(btn.dataset.transitionType);
+      };
+    });
+    if (el.closeAiMorphSetupBtn) el.closeAiMorphSetupBtn.onclick = closeAiMorphSetupModal;
+    if (el.cancelAiMorphSetupBtn) el.cancelAiMorphSetupBtn.onclick = closeAiMorphSetupModal;
+    if (el.aiMorphSetupModal) {
+      el.aiMorphSetupModal.addEventListener('mousedown', (e) => {
+        if (e.target === el.aiMorphSetupModal) closeAiMorphSetupModal();
+      });
+      el.aiMorphSetupModal.querySelectorAll('.ai-morph-setup-preset').forEach((pb) => {
+        pb.onclick = () => {
+          if (!state.aiMorphSetupContext) return;
+          state.aiMorphSetupContext.frames = Number(pb.dataset.setupFrames) || 8;
+          renderAiMorphSetupModalUI();
+        };
+      });
+    }
+    if (el.aiMorphSetupMinusBtn) {
+      el.aiMorphSetupMinusBtn.onclick = () => {
+        if (!state.aiMorphSetupContext) return;
+        state.aiMorphSetupContext.frames -= 1;
+        renderAiMorphSetupModalUI();
+      };
+    }
+    if (el.aiMorphSetupPlusBtn) {
+      el.aiMorphSetupPlusBtn.onclick = () => {
+        if (!state.aiMorphSetupContext) return;
+        state.aiMorphSetupContext.frames += 1;
+        renderAiMorphSetupModalUI();
+      };
+    }
+    if (el.aiMorphSetupFramesInput) {
+      el.aiMorphSetupFramesInput.oninput = () => {
+        if (!state.aiMorphSetupContext) return;
+        state.aiMorphSetupContext.frames = Number(el.aiMorphSetupFramesInput.value) || 8;
+        renderAiMorphSetupModalUI();
+      };
+    }
+    if (el.aiMorphSetupEngineRifeBtn) {
+      el.aiMorphSetupEngineRifeBtn.onclick = () => {
+        if (!state.aiMorphSetupContext || !state.systemStatus?.rifeFound) return;
+        state.aiMorphSetupContext.engine = 'rife';
+        renderAiMorphSetupModalUI();
+      };
+    }
+    if (el.aiMorphSetupEngineFfmpegBtn) {
+      el.aiMorphSetupEngineFfmpegBtn.onclick = () => {
+        if (!state.aiMorphSetupContext) return;
+        state.aiMorphSetupContext.engine = 'ffmpeg';
+        renderAiMorphSetupModalUI();
+      };
+    }
+    if (el.confirmAiMorphSetupBtn) {
+      el.confirmAiMorphSetupBtn.onclick = () => {
+        const ctx = state.aiMorphSetupContext;
+        if (!ctx) return;
+        const { fromClipId, toClipId, frames, engine } = ctx;
+        saveAiMorphSetupPrefs(frames, engine);
+        closeAiMorphSetupModal();
+        state.transitionPopover = { fromClipId, toClipId };
+        el.transitionPopover.classList.remove('hidden');
+        applyJunctionTransition('ai_morph', frames, engine);
+        clampTransitionPopoverToViewport();
+      };
+    }
+    if (el.sourceDeleteCancelBtn) el.sourceDeleteCancelBtn.onclick = closeSourceDeleteConfirmPopover;
+    if (el.sourceDeleteConfirmBtn) {
+      el.sourceDeleteConfirmBtn.onclick = () => {
+        const pending = state.pendingSourceDelete;
+        closeSourceDeleteConfirmPopover();
+        if (pending && pending.src) executeDeleteUnusedSource(pending.src, pending.triggerBtn);
+      };
+    }
     const applyPopoverRamp = (nextRamp) => {
       if (!state.transitionPopover || !state.project) return;
       if (state.transitionPopover.edge) {
@@ -18389,10 +18731,22 @@
       };
     }
     document.addEventListener('mousedown', (e) => {
-      if (!state.transitionPopover) return;
-      if (el.transitionPopover.contains(e.target)) return;
-      if (e.target.closest && e.target.closest('.tl-junction-btn, .tl-bridge-span')) return;
-      closeTransitionPopover();
+      if (state.transitionPopover) {
+        const insidePop = el.transitionPopover.contains(e.target);
+        const insideSetup = el.aiMorphSetupModal && !el.aiMorphSetupModal.classList.contains('hidden') && el.aiMorphSetupModal.contains(e.target);
+        const onTrigger = e.target.closest && e.target.closest('.tl-junction-btn, .tl-bridge-span');
+        if (!insidePop && !insideSetup && !onTrigger) {
+          closeTransitionPopover();
+        }
+      }
+      if (
+        state.pendingSourceDelete &&
+        el.sourceDeleteConfirmPopover &&
+        !el.sourceDeleteConfirmPopover.contains(e.target) &&
+        !(e.target.closest && e.target.closest('.source-delete-btn'))
+      ) {
+        closeSourceDeleteConfirmPopover();
+      }
     });
 
     let volumeUndoPending = false;
@@ -19885,6 +20239,14 @@
         return; // Ignore timeline editing hotkeys while in full screen
       }
 
+      if (e.key === 'Escape' && el.aiMorphSetupModal && !el.aiMorphSetupModal.classList.contains('hidden')) {
+        closeAiMorphSetupModal();
+        return;
+      }
+      if (e.key === 'Escape' && state.pendingSourceDelete) {
+        closeSourceDeleteConfirmPopover();
+        return;
+      }
       if (e.key === 'Escape' && (state.a0MenuOpen || state.fxMenuOpen || state.textMenuOpen || state.interpQueueOpen || state.tagPopoverProjectId || state.videoContextClipId || state.audioContextClipId || state.fxContextFilterId || state.activeTextContextId)) {
         closeA0MenuPopover();
         closeFxMenuPopover();

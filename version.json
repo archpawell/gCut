@@ -1,11 +1,22 @@
 {
-  "version": "1.9.2",
+  "version": "1.9.3",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.9.3",
+      "type": "tiny",
+      "date": "2026-12-22",
+      "title": "Expandable Transition Groups, AI Morph Setup Pop-Up & Cursor Delete Confirm",
+      "changes": [
+        "Grouped transition effects into expandable sections (Zoom Cut, Whip Pan, Glitch & Shapes, Slide, Speed Burst) collapsed by default to show only the group name, remembering each group's open/closed state across refreshes and showing an indicator dot when a collapsed group contains the active transition",
+        "Moved AI Morph Bridge to the bottom of the transition list and opened an app-styled setup pop-up to pick extra frames (2–24 / 4f, 8f, 12f, 16f presets) and engine (RIFE AI or FFmpeg Optical Flow) before generating, while keeping the bottom controls and Regenerate button in place",
+        "Replaced the browser confirmation dialog on unused Sources deletion with a compact app-styled confirmation popover centered directly over the mouse cursor"
+      ]
+    },
     {
       "version": "1.9.2",
       "type": "tiny",
