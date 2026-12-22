@@ -230,6 +230,7 @@
     peaksCache: new Map(), // sourceId -> number[]
     beatsCache: new Map(), // sourceId -> { beats1, beats2, bpm, durationSec }
     detectingBeatsClipIds: new Set(),
+    mergingLockedAudio: false,
     bridgePreviewCache: new Map(), // hash -> { status, img, meta }
     bridgeInflight: new Map(), // pairKey -> reqId
     bridgeDebounceTimers: new Map(), // pairKey -> timerId
@@ -762,6 +763,8 @@
     ctxLockAudioGroupLabel: document.getElementById('ctxLockAudioGroupLabel'),
     ctxUnlockAudioGroupBtn: document.getElementById('ctxUnlockAudioGroupBtn'),
     ctxUnlockAudioGroupLabel: document.getElementById('ctxUnlockAudioGroupLabel'),
+    ctxMergeAudioGroupBtn: document.getElementById('ctxMergeAudioGroupBtn'),
+    ctxMergeAudioGroupLabel: document.getElementById('ctxMergeAudioGroupLabel'),
     ctxAudioManualDivider: document.getElementById('ctxAudioManualDivider'),
     ctxDetectBeats1Btn: document.getElementById('ctxDetectBeats1Btn'),
     ctxDetectBeats1Label: document.getElementById('ctxDetectBeats1Label'),
@@ -6424,6 +6427,105 @@
 
   function projectTrackList(tk) {
     return state.project?.tracks?.[tk] || null;
+  }
+
+  async function mergeLockedAudioGroup({ lockGroupId = null, avLockGroupId = null } = {}) {
+    if (!state.project || state.mergingLockedAudio) return null;
+    const cleanLockId = typeof lockGroupId === 'string' ? lockGroupId.trim() : '';
+    const cleanAvId = typeof avLockGroupId === 'string' ? avLockGroupId.trim() : '';
+    if (!cleanLockId && !cleanAvId) return null;
+
+    const targetItems = [];
+    for (const tk of MANUAL_AUDIO_TRACK_KEYS) {
+      for (const c of state.project.tracks?.[tk] || []) {
+        if (!c) continue;
+        if (cleanLockId && String(c.lockGroupId || '').trim() === cleanLockId) targetItems.push(c);
+        else if (cleanAvId && String(c.avLockGroupId || '').trim() === cleanAvId) targetItems.push(c);
+      }
+    }
+    if (targetItems.length < 2) {
+      showToast('Select at least 2 locked audio clips to merge.', 'warn');
+      return null;
+    }
+
+    state.mergingLockedAudio = true;
+    closeAudioClipContextMenu();
+    showToast(`Merging ${targetItems.length} locked audio clips into 1 file...`, 'info');
+    try {
+      await flushProjectSaveNow();
+      const payload = cleanLockId ? { lockGroupId: cleanLockId } : { avLockGroupId: cleanAvId };
+      const data = await apiJson(`/api/projects/${encodeURIComponent(state.project.id)}/audio/merge-locked`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!data || !data.source) {
+        throw new Error('Server did not return merged audio source.');
+      }
+
+      if (!Array.isArray(state.project.sources)) state.project.sources = [];
+      if (!state.project.sources.some((s) => s && s.id === data.source.id)) {
+        state.project.sources.push(data.source);
+      }
+
+      pushUndoState();
+      const removeIds = new Set(Array.isArray(data.replacedClipIds) ? data.replacedClipIds : targetItems.map((c) => c.id));
+      for (const cid of removeIds) {
+        silenceClipAudio(cid);
+      }
+      for (const tk of MANUAL_AUDIO_TRACK_KEYS) {
+        if (!Array.isArray(state.project.tracks[tk])) continue;
+        state.project.tracks[tk] = state.project.tracks[tk].filter((c) => c && !removeIds.has(c.id));
+      }
+
+      const targetTk = MANUAL_AUDIO_TRACK_KEYS.includes(data.targetTrackKey) ? data.targetTrackKey : 'track2';
+      if (!Array.isArray(state.project.tracks[targetTk])) state.project.tracks[targetTk] = [];
+      const durFrames = Math.max(1, Number(data.durationFrames) || Number(data.source.totalFrames) || 1);
+      const maxSrcFrames = Math.max(durFrames, Number(data.source.totalFrames) || durFrames);
+      const newClip = {
+        id: makeClipId(),
+        sourceId: data.source.id,
+        inFrame: 0,
+        outFrame: Math.min(maxSrcFrames, durFrames),
+        timelineStartFrame: Math.max(0, Math.round(Number(data.timelineStartFrame) || 0)),
+        volume: 1.0,
+        speed: 1.0,
+        reversed: false,
+        mirrored: false,
+        fadeInSec: 0,
+        fadeOutSec: 0,
+        muted: false,
+        ...(data.avLockGroupId ? { avLockGroupId: data.avLockGroupId } : {}),
+      };
+      state.project.tracks[targetTk].push(newClip);
+      state.project.tracks[targetTk].sort(
+        (a, b) =>
+          (a.timelineStartFrame || 0) - (b.timelineStartFrame || 0) ||
+          String(a.id || '').localeCompare(String(b.id || ''))
+      );
+      sanitizeAudioLockGroups();
+      sanitizeAvLockGroups();
+
+      state.selectedFilterId = null;
+      state.selectedTextId = null;
+      state.selectedTrack1ClipIds = [];
+      state.selectedAudioClipIds = [newClip.id];
+      state.selectedClip = { trackKey: targetTk, clipId: newClip.id };
+
+      renderSourcesList();
+      renderTimelineAndInspector();
+      syncAudioPool();
+      syncPreviewAtCurrentFrame();
+      state.isDirty = true;
+      await flushProjectSaveNow();
+      showToast(`Merged ${removeIds.size} clips into "${data.source.name}"`, 'success');
+      return newClip;
+    } catch (err) {
+      showToast(err.message || 'Failed to merge locked audio clips.', 'error');
+      return null;
+    } finally {
+      state.mergingLockedAudio = false;
+    }
   }
 
   function unlockAudioGroup(lockGroupId) {
@@ -12478,6 +12580,20 @@
         el.ctxLockAudioGroupBtn.disabled = !selInfo.canLock;
         if (el.ctxLockAudioGroupLabel && showLock) {
           el.ctxLockAudioGroupLabel.textContent = `Lock Audio Together (${selInfo.items.length} clips → ${getTrackShortBadge(selInfo.targetTrackKey)})`;
+        }
+      }
+    }
+
+    if (el.ctxMergeAudioGroupBtn) {
+      const canMergeAv = !isA0 && isAvLocked && avGroup && avGroup.audioItems.length >= 2;
+      const canMerge = !isA0 && (isLockedGroup || canMergeAv);
+      el.ctxMergeAudioGroupBtn.classList.toggle('hidden', !canMerge);
+      el.ctxMergeAudioGroupBtn.disabled = Boolean(state.mergingLockedAudio);
+      if (el.ctxMergeAudioGroupLabel && canMerge) {
+        if (canMergeAv) {
+          el.ctxMergeAudioGroupLabel.textContent = `Merge Locked Audio to 1 File (${avGroup.audioItems.length} clips)`;
+        } else {
+          el.ctxMergeAudioGroupLabel.textContent = `Merge to 1 Audio File (${groupItems.length} clips)`;
         }
       }
     }
@@ -18909,6 +19025,19 @@
           lockSelectedVideoAndAudio();
         } else {
           lockSelectedAudioClips(selIds);
+        }
+      };
+    }
+    if (el.ctxMergeAudioGroupBtn) {
+      el.ctxMergeAudioGroupBtn.onclick = () => {
+        const found = state.audioContextClipId ? findManualAudioClipById(state.audioContextClipId) : null;
+        closeAudioClipContextMenu();
+        if (!found) return;
+        const avGrp = getAvLockGroup(found.clip);
+        if (avGrp && avGrp.audioItems.length >= 2) {
+          mergeLockedAudioGroup({ avLockGroupId: avGrp.avLockGroupId });
+        } else if (found.clip.lockGroupId) {
+          mergeLockedAudioGroup({ lockGroupId: found.clip.lockGroupId });
         }
       };
     }

@@ -1,11 +1,21 @@
 {
-  "version": "1.9.0",
+  "version": "1.9.1",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.9.1",
+      "type": "tiny",
+      "date": "2026-12-22",
+      "title": "Merge Locked Audio Clips Into 1 Audio File",
+      "changes": [
+        "Added POST /api/projects/:id/audio/merge-locked in both server.py and server.js to bounce 2 or more locked audio clips (audio-only lock groups or Video + Audio lock groups with 2+ audio clips) into a single lossless 48kHz stereo WAV file preserving trims, speed, reverse, mirror, volume, fades, mutes, and exact frame timing",
+        "Added 'Merge to 1 Audio File' to the audio right-click context menu for locked audio groups, replacing the existing locked lines with a single clip from the newly created file, placing the new file at the top of Sources with waveform peaks, and supporting full Undo/Redo"
+      ]
+    },
     {
       "version": "1.9.0",
       "type": "minor",

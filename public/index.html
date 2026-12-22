@@ -12,7 +12,7 @@
     rel="stylesheet"
   />
   <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261222f" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=20261222g" />
+  <link rel="stylesheet" href="/styles.css?v=20261222h" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -30,7 +30,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg?v=20261222f" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.9.0</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.9.1</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -1716,6 +1716,10 @@
       <span class="material-symbols-rounded">lock</span>
       <span id="ctxLockAudioGroupLabel">Lock Audio Together</span>
     </button>
+    <button id="ctxMergeAudioGroupBtn" type="button" class="context-menu-btn hidden" role="menuitem">
+      <span class="material-symbols-rounded">compress</span>
+      <span id="ctxMergeAudioGroupLabel">Merge to 1 Audio File</span>
+    </button>
     <button id="ctxUnlockAudioGroupBtn" type="button" class="context-menu-btn hidden" role="menuitem">
       <span class="material-symbols-rounded">lock_open</span>
       <span id="ctxUnlockAudioGroupLabel">Unlock Audio Group</span>
@@ -2340,7 +2344,7 @@
     </form>
   </div>
 
-  <script src="/text-renderer.js?v=20261222g"></script>
-  <script src="/app.js?v=20261222g"></script>
+  <script src="/text-renderer.js?v=20261222h"></script>
+  <script src="/app.js?v=20261222h"></script>
 </body>
 </html>

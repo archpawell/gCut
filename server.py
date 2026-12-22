@@ -8374,6 +8374,7 @@ RE_PROJECT_SOURCES_LINK = re.compile(r'^/api/projects/([^/]+)/sources/link$')
 RE_PROJECT_VERIFY_SOURCES = re.compile(r'^/api/projects/([^/]+)/verify-sources$')
 RE_PROJECT_RELINK = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/relink$')
 RE_PROJECT_EXTRACT_AUDIO = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/extract-audio$')
+RE_PROJECT_AUDIO_MERGE_LOCKED = re.compile(r'^/api/projects/([^/]+)/audio/merge-locked$')
 RE_PROJECT_EXTRACT_AUDIO_JOB = re.compile(r'^/api/projects/([^/]+)/extract-audio/([^/]+)$')
 RE_PROJECT_DETECT_BEATS = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/detect-beats$')
 RE_PROJECT_INTERPOLATE = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/interpolate$')
@@ -9093,6 +9094,10 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 urllib.parse.unquote(m.group(1)),
                 urllib.parse.unquote(m.group(2)),
             )
+
+        m = RE_PROJECT_AUDIO_MERGE_LOCKED.match(req_path)
+        if m:
+            return self._handle_merge_locked_audio(urllib.parse.unquote(m.group(1)))
 
         m = RE_PROJECT_DETECT_BEATS.match(req_path)
         if m:
@@ -11421,6 +11426,297 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             return self.send_json(500, {'error': str(exc)})
         finally:
             cleanup_tmp()
+
+    def _handle_merge_locked_audio(self, proj_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+        if not ffmpeg_path:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'FFmpeg is required to merge locked audio clips.'})
+
+        tmp_wav_path = None
+        filter_script_path = None
+        try:
+            body = self.read_json_body()
+            if not isinstance(body, dict):
+                body = {}
+            lock_group_id = str(body.get('lockGroupId') or '').strip()
+            av_lock_group_id = str(body.get('avLockGroupId') or '').strip()
+            custom_name = str(body.get('name') or '').strip()
+            if not lock_group_id and not av_lock_group_id:
+                return self.send_json(400, {'error': 'lockGroupId or avLockGroupId is required.'})
+
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+            normalize_project_data(project)
+
+            tracks = project.get('tracks') if isinstance(project.get('tracks'), dict) else {}
+            matched = []
+            for tk in MANUAL_AUDIO_TRACK_KEYS:
+                clips = tracks.get(tk) if isinstance(tracks.get(tk), list) else []
+                for c in clips:
+                    if not isinstance(c, dict):
+                        continue
+                    if lock_group_id:
+                        if str(c.get('lockGroupId') or '').strip() == lock_group_id:
+                            matched.append((tk, c))
+                    elif av_lock_group_id:
+                        if str(c.get('avLockGroupId') or '').strip() == av_lock_group_id:
+                            matched.append((tk, c))
+
+            if len(matched) < 2:
+                return self.send_json(400, {'error': 'At least 2 locked audio clips are required to merge.'})
+
+            target_track_key = next(
+                (tk for tk in MANUAL_AUDIO_TRACK_KEYS if any(m_tk == tk for m_tk, _ in matched)),
+                'track2',
+            )
+            matched.sort(key=lambda item: (
+                max(0, js_round(to_number(item[1].get('timelineStartFrame'), 0))),
+                str(item[1].get('id') or ''),
+            ))
+
+            sources_by_id = {
+                s.get('id'): s
+                for s in (project.get('sources') or [])
+                if isinstance(s, dict) and s.get('id')
+            }
+
+            min_start_frame = None
+            max_end_frame = None
+            prepared = []
+            for tk, c in matched:
+                raw_sp = to_number(c.get('speed'), 1.0)
+                sp = raw_sp if raw_sp > 0 else 1.0
+                in_f = max(0, js_round(to_number(c.get('inFrame'), 0)))
+                out_f = max(in_f + 1, js_round(to_number(c.get('outFrame'), in_f + 1)))
+                dur_f = max(1, int(math.floor((out_f - in_f) / sp)))
+                start_f = max(0, js_round(to_number(c.get('timelineStartFrame'), 0)))
+                end_f = start_f + dur_f
+                min_start_frame = start_f if min_start_frame is None else min(min_start_frame, start_f)
+                max_end_frame = end_f if max_end_frame is None else max(max_end_frame, end_f)
+                prepared.append({
+                    'trackKey': tk,
+                    'clip': c,
+                    'speed': sp,
+                    'inFrame': in_f,
+                    'outFrame': out_f,
+                    'durFrames': dur_f,
+                    'startFrame': start_f,
+                    'endFrame': end_f,
+                })
+
+            span_frames = max(1, max_end_frame - min_start_frame)
+            samples_per_frame = SAMPLE_RATE // FPS
+            total_samples = span_frames * samples_per_frame
+
+            audible_entries = []
+            for item in prepared:
+                c = item['clip']
+                vol = to_number(c.get('volume'), 1.0) if c.get('volume') is not None else 1.0
+                if c.get('muted') or vol <= 0.0001:
+                    continue
+                src = sources_by_id.get(c.get('sourceId'))
+                src_path = str(src.get('path') or '') if isinstance(src, dict) else ''
+                if not src or not src.get('hasAudio') or not src_path or not os.path.isfile(src_path):
+                    bad_name = src.get('name') if isinstance(src, dict) and src.get('name') else str(c.get('sourceId') or 'unknown')
+                    return self.send_json(400, {'error': 'Cannot merge: source file "{}" is missing on disk.'.format(bad_name)})
+                audible_entries.append({
+                    'item': item,
+                    'source': src,
+                    'path': src_path,
+                    'volume': vol,
+                    'fadeInSec': max(0.0, to_number(c.get('fadeInSec'), 0.0)),
+                    'fadeOutSec': max(0.0, to_number(c.get('fadeOutSec'), 0.0)),
+                })
+
+            if len(audible_entries) == 0:
+                return self.send_json(400, {'error': 'All locked audio clips are muted or silent.'})
+
+            unique_input_paths = []
+            path_to_idx = {}
+            input_use_counts = {}
+            for ae in audible_entries:
+                p = ae['path']
+                if p not in path_to_idx:
+                    path_to_idx[p] = len(unique_input_paths)
+                    unique_input_paths.append(p)
+                idx = path_to_idx[p]
+                ae['inputIdx'] = idx
+                input_use_counts[idx] = input_use_counts.get(idx, 0) + 1
+
+            filter_lines = []
+            audio_pad_cursors = {}
+            for idx, count in sorted(input_use_counts.items()):
+                if count > 1:
+                    outs = ''.join('[ain_{}_{}]'.format(idx, k) for k in range(count))
+                    filter_lines.append('[{}:a]asplit={}{}'.format(idx, count, outs))
+                    audio_pad_cursors[idx] = 0
+
+            def next_in_pad(idx):
+                if input_use_counts.get(idx, 0) > 1:
+                    k = audio_pad_cursors[idx]
+                    audio_pad_cursors[idx] = k + 1
+                    return '[ain_{}_{}]'.format(idx, k)
+                return '[{}:a]'.format(idx)
+
+            a_seg_pads = []
+            for j, ae in enumerate(audible_entries):
+                it = ae['item']
+                c = it['clip']
+                sp = it['speed']
+                in_f = it['inFrame']
+                out_f = it['outFrame']
+                in_pad = next_in_pad(ae['inputIdx'])
+                out_pad = '[aseg_{}]'.format(j)
+
+                start_sample = js_round((in_f / float(FPS)) * SAMPLE_RATE)
+                end_sample = max(start_sample + 1, js_round((out_f / float(FPS)) * SAMPLE_RATE))
+                clip_dur_sec = (out_f - in_f) / float(FPS * sp)
+                fade_in = min(ae['fadeInSec'], clip_dur_sec)
+                fade_out = min(ae['fadeOutSec'], max(0.0, clip_dur_sec - fade_in))
+
+                parts = [
+                    'aresample={}'.format(SAMPLE_RATE),
+                    'aformat=sample_fmts=fltp:channel_layouts=stereo',
+                    'atrim=start_sample={}:end_sample={}'.format(start_sample, end_sample),
+                    'asetpts=PTS-STARTPTS',
+                ]
+                if c.get('mirrored'):
+                    parts.append('pan=stereo|c0=c1|c1=c0')
+                if c.get('reversed'):
+                    parts.extend(['areverse', 'asetpts=PTS-STARTPTS'])
+                if abs(sp - 1.0) > 1e-4:
+                    atempo_chain = build_atempo_chain(sp)
+                    if atempo_chain:
+                        parts.append(atempo_chain)
+                if abs(ae['volume'] - 1.0) > 1e-4:
+                    parts.append('volume={:.3f}'.format(ae['volume']))
+                if fade_in > 0.001:
+                    parts.append('afade=t=in:st=0:d={:.3f}'.format(fade_in))
+                if fade_out > 0.001:
+                    fade_out_start = max(0.0, clip_dur_sec - fade_out)
+                    parts.append('afade=t=out:st={:.3f}:d={:.3f}'.format(fade_out_start, fade_out))
+
+                rel_frames = it['startFrame'] - min_start_frame
+                if rel_frames > 0:
+                    delay_samples = rel_frames * samples_per_frame
+                    if delay_samples > 0:
+                        parts.append('adelay={}S|{}S'.format(delay_samples, delay_samples))
+
+                filter_lines.append('{}{}{}'.format(in_pad, ','.join(parts), out_pad))
+                a_seg_pads.append(out_pad)
+
+            if len(a_seg_pads) > 1:
+                filter_lines.append(
+                    '{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,'
+                    'alimiter=limit=0.98:level=disabled,'
+                    'apad=whole_len={ts},atrim=start_sample=0:end_sample={ts},asetpts=PTS-STARTPTS[aout]'.format(
+                        ''.join(a_seg_pads), len(a_seg_pads), ts=total_samples
+                    )
+                )
+            else:
+                filter_lines.append(
+                    '{}alimiter=limit=0.98:level=disabled,'
+                    'apad=whole_len={ts},atrim=start_sample=0:end_sample={ts},asetpts=PTS-STARTPTS[aout]'.format(
+                        a_seg_pads[0], ts=total_samples
+                    )
+                )
+
+            filter_complex = ';'.join(filter_lines)
+            ensure_project_dirs(paths_obj)
+
+            earliest_src = sources_by_id.get(prepared[0]['clip'].get('sourceId'))
+            raw_stem = custom_name or (os.path.splitext(str(earliest_src.get('name') or ''))[0] if isinstance(earliest_src, dict) else '')
+            stem = sanitize_filename_component(raw_stem).strip()
+            stem = re.sub(r'_merged$', '', stem, flags=re.IGNORECASE).strip() or 'merged_audio'
+            target_path = get_unique_dest_path(paths_obj['sourcesDir'], '{}_merged.wav'.format(stem))
+            target_name = os.path.basename(target_path)
+            tmp_wav_path = os.path.join(
+                paths_obj['sourcesDir'],
+                '.tmp_merge_{}_{}.wav'.format(os.getpid(), secrets.token_hex(4)),
+            )
+
+            args = [ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error']
+            for p in unique_input_paths:
+                args.extend(['-i', p])
+            if len(filter_complex) > 24000:
+                filter_script_path = os.path.join(
+                    tempfile.gettempdir(),
+                    'gcut_merge_audio_{}_{}.ffscript'.format(os.getpid(), secrets.token_hex(4)),
+                )
+                with open(filter_script_path, 'w', encoding='utf-8') as f:
+                    f.write(filter_complex)
+                args.extend([get_ffmpeg_filter_complex_file_flag(), filter_script_path])
+            else:
+                args.extend(['-filter_complex', filter_complex])
+
+            args.extend([
+                '-map', '[aout]',
+                '-vn',
+                '-c:a', 'pcm_s16le',
+                '-ar', str(SAMPLE_RATE),
+                '-ac', '2',
+                tmp_wav_path,
+            ])
+
+            res = subprocess.run(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=300,
+                check=False,
+            )
+            if res.returncode != 0 or not os.path.isfile(tmp_wav_path) or os.path.getsize(tmp_wav_path) == 0:
+                err_msg = (res.stderr.decode('utf-8', errors='replace') or '').strip()
+                raise RuntimeError(err_msg or 'FFmpeg exited with code {}'.format(res.returncode))
+
+            os.replace(tmp_wav_path, target_path)
+            tmp_wav_path = None
+
+            src_obj = inspect_and_cache_source(
+                paths_obj,
+                paths_obj['id'],
+                target_path,
+                target_name,
+                'copied',
+            )
+            with project_write_lock:
+                fresh_proj = read_project_json(paths_obj)
+                if not fresh_proj:
+                    raise RuntimeError('Project not found while saving merged audio source')
+                if not isinstance(fresh_proj.get('sources'), list):
+                    fresh_proj['sources'] = []
+                fresh_proj['sources'].append(src_obj)
+                fresh_proj['updatedAt'] = iso_now()
+                write_project_json_atomic(paths_obj, fresh_proj)
+
+            return self.send_json(201, {
+                'source': src_obj,
+                'targetTrackKey': target_track_key,
+                'timelineStartFrame': min_start_frame,
+                'durationFrames': span_frames,
+                'replacedClipIds': [it['clip'].get('id') for it in prepared if it['clip'].get('id')],
+                'lockGroupId': lock_group_id or None,
+                'avLockGroupId': av_lock_group_id or None,
+            })
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+        finally:
+            if tmp_wav_path and os.path.exists(tmp_wav_path):
+                try:
+                    os.unlink(tmp_wav_path)
+                except Exception:
+                    pass
+            if filter_script_path and os.path.exists(filter_script_path):
+                try:
+                    os.unlink(filter_script_path)
+                except Exception:
+                    pass
 
     def _handle_extract_audio(self, proj_id, source_id):
         paths_obj = get_project_paths(proj_id)

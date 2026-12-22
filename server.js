@@ -10509,6 +10509,258 @@ app.post('/api/projects/:id/master/:jobId/apply', async (req, res) => {
   }
 });
 
+app.post('/api/projects/:id/audio/merge-locked', async (req, res) => {
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj) return res.status(400).json({ error: 'Invalid project id' });
+  if (!ffmpegPath) {
+    return res.status(400).json({ error: 'FFmpeg is required to merge locked audio clips.' });
+  }
+
+  let tmpWavPath = null;
+  let filterScriptPath = null;
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const lockGroupId = String(body.lockGroupId || '').trim();
+    const avLockGroupId = String(body.avLockGroupId || '').trim();
+    const customName = String(body.name || '').trim();
+    if (!lockGroupId && !avLockGroupId) {
+      return res.status(400).json({ error: 'lockGroupId or avLockGroupId is required.' });
+    }
+
+    const project = readProjectJson(pathsObj);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    normalizeProjectData(project);
+
+    const tracks = project.tracks && typeof project.tracks === 'object' ? project.tracks : {};
+    const matched = [];
+    for (const tk of MANUAL_AUDIO_TRACK_KEYS) {
+      const clips = Array.isArray(tracks[tk]) ? tracks[tk] : [];
+      for (const c of clips) {
+        if (!c || typeof c !== 'object') continue;
+        if (lockGroupId) {
+          if (String(c.lockGroupId || '').trim() === lockGroupId) matched.push({ trackKey: tk, clip: c });
+        } else if (avLockGroupId) {
+          if (String(c.avLockGroupId || '').trim() === avLockGroupId) matched.push({ trackKey: tk, clip: c });
+        }
+      }
+    }
+
+    if (matched.length < 2) {
+      return res.status(400).json({ error: 'At least 2 locked audio clips are required to merge.' });
+    }
+
+    const targetTrackKey =
+      MANUAL_AUDIO_TRACK_KEYS.find((tk) => matched.some((m) => m.trackKey === tk)) || 'track2';
+    matched.sort((a, b) => {
+      const sa = Math.max(0, Math.round(Number(a.clip.timelineStartFrame) || 0));
+      const sb = Math.max(0, Math.round(Number(b.clip.timelineStartFrame) || 0));
+      return sa !== sb ? sa - sb : String(a.clip.id || '').localeCompare(String(b.clip.id || ''));
+    });
+
+    const sourcesById = new Map(
+      (Array.isArray(project.sources) ? project.sources : [])
+        .filter((s) => s && typeof s === 'object' && s.id)
+        .map((s) => [s.id, s])
+    );
+
+    let minStartFrame = Infinity;
+    let maxEndFrame = -Infinity;
+    const prepared = matched.map(({ trackKey, clip }) => {
+      const rawSp = Number(clip.speed);
+      const sp = Number.isFinite(rawSp) && rawSp > 0 ? rawSp : 1;
+      const inFrame = Math.max(0, Math.round(Number(clip.inFrame) || 0));
+      const outFrame = Math.max(inFrame + 1, Math.round(Number(clip.outFrame) || inFrame + 1));
+      const durFrames = Math.max(1, Math.floor((outFrame - inFrame) / sp));
+      const startFrame = Math.max(0, Math.round(Number(clip.timelineStartFrame) || 0));
+      const endFrame = startFrame + durFrames;
+      if (startFrame < minStartFrame) minStartFrame = startFrame;
+      if (endFrame > maxEndFrame) maxEndFrame = endFrame;
+      return { trackKey, clip, speed: sp, inFrame, outFrame, durFrames, startFrame, endFrame };
+    });
+
+    const spanFrames = Math.max(1, maxEndFrame - minStartFrame);
+    const samplesPerFrame = Math.floor(SAMPLE_RATE / FPS);
+    const totalSamples = spanFrames * samplesPerFrame;
+
+    const audibleEntries = [];
+    for (const item of prepared) {
+      const c = item.clip;
+      const vol = c.volume !== undefined && c.volume !== null ? Number(c.volume) : 1;
+      if (c.muted || !Number.isFinite(vol) || vol <= 0.0001) continue;
+      const src = sourcesById.get(c.sourceId);
+      const srcPath = src && src.path ? String(src.path) : '';
+      if (!src || !src.hasAudio || !srcPath || !fs.existsSync(srcPath) || !fs.statSync(srcPath).isFile()) {
+        const badName = src && src.name ? src.name : String(c.sourceId || 'unknown');
+        return res.status(400).json({ error: `Cannot merge: source file "${badName}" is missing on disk.` });
+      }
+      audibleEntries.push({
+        item,
+        source: src,
+        path: srcPath,
+        volume: vol,
+        fadeInSec: Math.max(0, Number(c.fadeInSec) || 0),
+        fadeOutSec: Math.max(0, Number(c.fadeOutSec) || 0),
+      });
+    }
+
+    if (audibleEntries.length === 0) {
+      return res.status(400).json({ error: 'All locked audio clips are muted or silent.' });
+    }
+
+    const uniqueInputPaths = [];
+    const pathToIdx = new Map();
+    const inputUseCounts = new Map();
+    for (const ae of audibleEntries) {
+      if (!pathToIdx.has(ae.path)) {
+        pathToIdx.set(ae.path, uniqueInputPaths.length);
+        uniqueInputPaths.push(ae.path);
+      }
+      const idx = pathToIdx.get(ae.path);
+      ae.inputIdx = idx;
+      inputUseCounts.set(idx, (inputUseCounts.get(idx) || 0) + 1);
+    }
+
+    const filterLines = [];
+    const audioPadCursors = new Map();
+    for (const [idx, count] of [...inputUseCounts.entries()].sort((a, b) => a[0] - b[0])) {
+      if (count > 1) {
+        const outs = Array.from({ length: count }, (_, k) => `[ain_${idx}_${k}]`).join('');
+        filterLines.push(`[${idx}:a]asplit=${count}${outs}`);
+        audioPadCursors.set(idx, 0);
+      }
+    }
+    const nextInPad = (idx) => {
+      if ((inputUseCounts.get(idx) || 0) > 1) {
+        const k = audioPadCursors.get(idx);
+        audioPadCursors.set(idx, k + 1);
+        return `[ain_${idx}_${k}]`;
+      }
+      return `[${idx}:a]`;
+    };
+
+    const aSegPads = [];
+    audibleEntries.forEach((ae, j) => {
+      const it = ae.item;
+      const c = it.clip;
+      const sp = it.speed;
+      const inPad = nextInPad(ae.inputIdx);
+      const outPad = `[aseg_${j}]`;
+
+      const startSample = Math.round((it.inFrame / FPS) * SAMPLE_RATE);
+      const endSample = Math.max(startSample + 1, Math.round((it.outFrame / FPS) * SAMPLE_RATE));
+      const clipDurSec = (it.outFrame - it.inFrame) / (FPS * sp);
+      const fadeIn = Math.min(ae.fadeInSec, clipDurSec);
+      const fadeOut = Math.min(ae.fadeOutSec, Math.max(0, clipDurSec - fadeIn));
+
+      const parts = [
+        `aresample=${SAMPLE_RATE}`,
+        'aformat=sample_fmts=fltp:channel_layouts=stereo',
+        `atrim=start_sample=${startSample}:end_sample=${endSample}`,
+        'asetpts=PTS-STARTPTS',
+      ];
+      if (c.mirrored) parts.push('pan=stereo|c0=c1|c1=c0');
+      if (c.reversed) parts.push('areverse', 'asetpts=PTS-STARTPTS');
+      if (Math.abs(sp - 1) > 1e-4) {
+        const atempoChain = buildAtempoChain(sp);
+        if (atempoChain) parts.push(atempoChain);
+      }
+      if (Math.abs(ae.volume - 1) > 1e-4) {
+        parts.push(`volume=${ae.volume.toFixed(3)}`);
+      }
+      if (fadeIn > 0.001) {
+        parts.push(`afade=t=in:st=0:d=${fadeIn.toFixed(3)}`);
+      }
+      if (fadeOut > 0.001) {
+        const fadeOutStart = Math.max(0, clipDurSec - fadeOut);
+        parts.push(`afade=t=out:st=${fadeOutStart.toFixed(3)}:d=${fadeOut.toFixed(3)}`);
+      }
+
+      const relFrames = it.startFrame - minStartFrame;
+      if (relFrames > 0) {
+        const delaySamples = relFrames * samplesPerFrame;
+        if (delaySamples > 0) parts.push(`adelay=${delaySamples}S|${delaySamples}S`);
+      }
+
+      filterLines.push(`${inPad}${parts.join(',')}${outPad}`);
+      aSegPads.push(outPad);
+    });
+
+    if (aSegPads.length > 1) {
+      filterLines.push(
+        `${aSegPads.join('')}amix=inputs=${aSegPads.length}:duration=longest:dropout_transition=0:normalize=0,` +
+        `alimiter=limit=0.98:level=disabled,` +
+        `apad=whole_len=${totalSamples},atrim=start_sample=0:end_sample=${totalSamples},asetpts=PTS-STARTPTS[aout]`
+      );
+    } else {
+      filterLines.push(
+        `${aSegPads[0]}alimiter=limit=0.98:level=disabled,` +
+        `apad=whole_len=${totalSamples},atrim=start_sample=0:end_sample=${totalSamples},asetpts=PTS-STARTPTS[aout]`
+      );
+    }
+
+    const filterComplex = filterLines.join(';');
+    ensureProjectDirs(pathsObj);
+
+    const earliestSrc = sourcesById.get(prepared[0].clip.sourceId);
+    const rawStem = customName || (earliestSrc && earliestSrc.name ? path.parse(String(earliestSrc.name)).name : '');
+    let stem = sanitizeFilenameComponent(rawStem).trim().replace(/_merged$/i, '').trim() || 'merged_audio';
+    const targetPath = getUniqueDestPath(pathsObj.sourcesDir, `${stem}_merged.wav`);
+    const targetName = path.basename(targetPath);
+    tmpWavPath = path.join(
+      pathsObj.sourcesDir,
+      `.tmp_merge_${process.pid}_${crypto.randomBytes(4).toString('hex')}.wav`
+    );
+
+    const args = ['-y', '-hide_banner', '-loglevel', 'error'];
+    for (const p of uniqueInputPaths) args.push('-i', p);
+    if (filterComplex.length > 24000) {
+      filterScriptPath = path.join(
+        os.tmpdir(),
+        `gcut_merge_audio_${process.pid}_${crypto.randomBytes(4).toString('hex')}.ffscript`
+      );
+      fs.writeFileSync(filterScriptPath, filterComplex, 'utf8');
+      args.push(getFfmpegFilterComplexFileFlag(), filterScriptPath);
+    } else {
+      args.push('-filter_complex', filterComplex);
+    }
+    args.push('-map', '[aout]', '-vn', '-c:a', 'pcm_s16le', '-ar', String(SAMPLE_RATE), '-ac', '2', tmpWavPath);
+
+    const resFf = await spawnAsync(ffmpegPath, args);
+    if (resFf.code !== 0 || !fs.existsSync(tmpWavPath) || fs.statSync(tmpWavPath).size === 0) {
+      throw new Error((resFf.stderr || '').trim() || `FFmpeg exited with code ${resFf.code}`);
+    }
+    fs.renameSync(tmpWavPath, targetPath);
+    tmpWavPath = null;
+
+    const srcObj = await inspectAndCacheSource(pathsObj, pathsObj.id, targetPath, targetName, 'copied');
+    const freshProj = readProjectJson(pathsObj);
+    if (!freshProj) throw new Error('Project not found while saving merged audio source');
+    if (!Array.isArray(freshProj.sources)) freshProj.sources = [];
+    freshProj.sources.push(srcObj);
+    freshProj.updatedAt = new Date().toISOString();
+    writeProjectJsonAtomic(pathsObj, freshProj);
+
+    return res.status(201).json({
+      source: srcObj,
+      targetTrackKey,
+      timelineStartFrame: minStartFrame,
+      durationFrames: spanFrames,
+      replacedClipIds: prepared.map((it) => it.clip.id).filter(Boolean),
+      lockGroupId: lockGroupId || null,
+      avLockGroupId: avLockGroupId || null,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  } finally {
+    if (tmpWavPath && fs.existsSync(tmpWavPath)) {
+      try { fs.unlinkSync(tmpWavPath); } catch {}
+    }
+    if (filterScriptPath && fs.existsSync(filterScriptPath)) {
+      try { fs.unlinkSync(filterScriptPath); } catch {}
+    }
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Error Handler & Start Server
 // ---------------------------------------------------------------------------
