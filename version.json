@@ -1,11 +1,26 @@
 {
-  "version": "1.8.3",
+  "version": "1.9.0",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.9.0",
+      "type": "minor",
+      "date": "2026-12-22",
+      "title": "Project Tags, Auto-Open Last Project, Full-Height Color & VU Panels & Independent A0 Editing",
+      "changes": [
+        "Added custom project tags in Projects Hub with live counts (e.g., GPAW ⋅ 10), default All filter pill, always-last No tag pill, inline New Tag creation, tag deletion, and per-project tag assignment popovers without altering last-modified order",
+        "Changed startup/refresh behavior to automatically open the most recently modified project instead of showing Projects Hub on every refresh (Projects Hub opens automatically only when no projects exist)",
+        "Moved the MagSnap toggle icon directly to the left of Master Audio with matching toolbar button spacing",
+        "Added confirmation dialog before deleting any media file from Sources (distinguishing copied vs linked files)",
+        "Hidden 0 / 0° numeric badges in the Color control panel so only non-zero adjustments are shown",
+        "Expanded the Color control and stereo VU meter panels to fill 100% of vertical space beside the video preview monitor, with crisp dynamic VU canvas sizing",
+        "Enabled independent editing of A0 audio clips (edge trim handles, Trim Left/Right, Split, horizontal drag, Delete, and Duplicate) while preserving automatic video split/trim sync and muting embedded video audio when A0 is removed"
+      ]
+    },
     {
       "version": "1.8.3",
       "type": "tiny",

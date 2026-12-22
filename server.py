@@ -109,6 +109,7 @@ ALLOWED_MASTER_FORMATS = {'m4a', 'mp3', 'wav'}
 ALLOWED_MASTER_UPLOAD_EXTS = {'.m4a', '.mp3', '.wav', '.mp4', '.mov', '.mkv', '.aac', '.flac', '.ogg'}
 
 project_write_lock = threading.Lock()
+tags_catalog_lock = threading.Lock()
 audio_extract_jobs_lock = threading.Lock()
 audio_extract_jobs = {}
 interp_jobs_lock = threading.Lock()
@@ -215,6 +216,7 @@ def get_home_dir():
 HOME_DIR = get_home_dir()
 MONTAGE_ROOT = os.path.join(HOME_DIR, 'Documents', 'MontageStudio')
 PROJECTS_ROOT = os.path.join(MONTAGE_ROOT, 'projects')
+PROJECT_TAGS_FILE = os.path.join(MONTAGE_ROOT, 'project_tags.json')
 CUSTOM_FONTS_DIR = os.path.join(MONTAGE_ROOT, 'fonts')
 DOWNLOADS_DIR = os.path.join(HOME_DIR, 'Downloads')
 PNG_TMP_UPLOAD_DIR = os.path.join(tempfile.gettempdir(), 'gcut_png_uploads')
@@ -1709,6 +1711,110 @@ def normalize_interpolation_engine(val):
     return 'rife' if str(val or '').strip().lower() == 'rife' else 'ffmpeg'
 
 
+RESERVED_PROJECT_TAGS = {'all', 'no tag'}
+MAX_PROJECT_TAG_LEN = 32
+MAX_TAGS_PER_PROJECT = 20
+MAX_CATALOG_TAGS = 100
+
+
+def normalize_single_project_tag(raw_tag):
+    if not isinstance(raw_tag, str):
+        return ''
+    cleaned = re.sub(r'\s+', ' ', raw_tag).strip()
+    if len(cleaned) > MAX_PROJECT_TAG_LEN:
+        cleaned = cleaned[:MAX_PROJECT_TAG_LEN].strip()
+    if not cleaned or cleaned.lower() in RESERVED_PROJECT_TAGS:
+        return ''
+    return cleaned
+
+
+def normalize_project_tags(raw_tags, max_count=MAX_TAGS_PER_PROJECT):
+    if not isinstance(raw_tags, list):
+        return []
+    out = []
+    seen = set()
+    for item in raw_tags:
+        tag = normalize_single_project_tag(item)
+        if not tag:
+            continue
+        key = tag.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(tag)
+        if len(out) >= max_count:
+            break
+    return out
+
+
+def _read_project_tags_catalog_unlocked():
+    if not os.path.isfile(PROJECT_TAGS_FILE):
+        return []
+    try:
+        with open(PROJECT_TAGS_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        raw = data.get('tags') if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        tags = normalize_project_tags(raw, max_count=MAX_CATALOG_TAGS)
+        tags.sort(key=lambda t: t.lower())
+        return tags
+    except Exception:
+        return []
+
+
+def load_project_tags_catalog():
+    with tags_catalog_lock:
+        return _read_project_tags_catalog_unlocked()
+
+
+def _save_project_tags_catalog_unlocked(tags):
+    os.makedirs(MONTAGE_ROOT, exist_ok=True)
+    cleaned = normalize_project_tags(tags, max_count=MAX_CATALOG_TAGS)
+    cleaned.sort(key=lambda t: t.lower())
+    tmp_file = '{}.tmp.{}.{}'.format(PROJECT_TAGS_FILE, os.getpid(), threading.get_ident())
+    with open(tmp_file, 'w', encoding='utf-8', newline='\n') as f:
+        json.dump({'tags': cleaned}, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_file, PROJECT_TAGS_FILE)
+    return cleaned
+
+
+def save_project_tags_catalog_atomic(tags):
+    with tags_catalog_lock:
+        return _save_project_tags_catalog_unlocked(tags)
+
+
+def register_project_tags(tags):
+    incoming = normalize_project_tags(tags, max_count=MAX_CATALOG_TAGS)
+    if not incoming:
+        return load_project_tags_catalog()
+    with tags_catalog_lock:
+        existing = _read_project_tags_catalog_unlocked()
+        seen = {t.lower() for t in existing}
+        changed = False
+        for tag in incoming:
+            if tag.lower() not in seen and len(existing) < MAX_CATALOG_TAGS:
+                existing.append(tag)
+                seen.add(tag.lower())
+                changed = True
+        if changed:
+            return _save_project_tags_catalog_unlocked(existing)
+        return existing
+
+
+def get_all_available_tags(proj_list=None):
+    combined = list(load_project_tags_catalog())
+    seen = {t.lower() for t in combined}
+    if isinstance(proj_list, list):
+        for p in proj_list:
+            if not isinstance(p, dict):
+                continue
+            for tag in normalize_project_tags(p.get('tags')):
+                if tag.lower() not in seen:
+                    combined.append(tag)
+                    seen.add(tag.lower())
+    combined.sort(key=lambda t: t.lower())
+    return combined
+
+
 def normalize_forced_48_engine(val):
     if not isinstance(val, str):
         return None
@@ -2415,6 +2521,10 @@ def normalize_project_data(project):
                 clip['forced48Engine'] = fe
             else:
                 clip.pop('forced48Engine', None)
+            if clip.get('a0Removed'):
+                clip['a0Removed'] = True
+            else:
+                clip.pop('a0Removed', None)
             norm_t1.append(clip)
     sanitize_track1_lock_groups(norm_t1)
     tracks['track1'] = norm_t1
@@ -2465,6 +2575,12 @@ def normalize_project_data(project):
             })
             clip.pop('lockGroupId', None)
             clip.pop('avLockGroupId', None)
+            if clip.get('independentEdit'):
+                clip['independentEdit'] = True
+                clip['linkedOffsetFrames'] = js_round(to_number(clip.get('linkedOffsetFrames'), 0))
+            else:
+                clip.pop('independentEdit', None)
+                clip.pop('linkedOffsetFrames', None)
             normalize_clip_beat_fields(clip)
             norm_t0.append(clip)
     tracks['track0'] = norm_t0
@@ -2505,6 +2621,7 @@ def normalize_project_data(project):
     project['isMergeTarget'] = False if project['mergedInto'] else bool(project.get('isMergeTarget'))
     project['targetFps'] = normalize_target_fps(project.get('targetFps'))
     project['interpolationEngine'] = normalize_interpolation_engine(project.get('interpolationEngine'))
+    project['tags'] = normalize_project_tags(project.get('tags'))
 
     raw_trans = project.get('transitions')
     norm_trans = []
@@ -2835,7 +2952,7 @@ def compute_track1_duration_frames(track1, transitions=None):
     return resolve_track1_layout_and_transitions(track1, transitions or [])['totalFrames']
 
 
-def make_default_project(project_id, name, target_fps=24, interpolation_engine='ffmpeg'):
+def make_default_project(project_id, name, target_fps=24, interpolation_engine='ffmpeg', tags=None):
     now = iso_now()
     return {
         'id': project_id,
@@ -2852,6 +2969,7 @@ def make_default_project(project_id, name, target_fps=24, interpolation_engine='
         'trackMuted': {'track0': False, 'track2': False, 'track3': False, 'track4': False},
         'isMergeTarget': False,
         'mergedInto': None,
+        'tags': normalize_project_tags(tags),
         'sources': [],
         'tracks': {
             'track1': [],
@@ -5648,7 +5766,7 @@ def build_export_pipeline(project, paths_obj, options):
     # Collect active audio segments from unlinked Track 1 clips and Tracks A0, A1, A2, A3
     audio_jobs = []
     for clip in t1_resolved:
-        if clip.get('id') in linked_video_clip_ids:
+        if clip.get('id') in linked_video_clip_ids or clip.get('a0Removed') or clip.get('muted'):
             continue
         vol = to_number(clip.get('volume'), 1.0) if clip.get('volume') is not None else 1.0
         if clip['source'].get('hasAudio') and vol > 0.0001:
@@ -8247,6 +8365,7 @@ def _run_master_pipeline_worker(job_id, plan):
 # ---------------------------------------------------------------------------
 
 RE_PROJECT_ROOT = re.compile(r'^/api/projects/([^/]+)$')
+RE_PROJECT_TAG_ITEM = re.compile(r'^/api/tags/([^/]+)$')
 RE_PROJECT_DUPLICATE = re.compile(r'^/api/projects/([^/]+)/duplicate$')
 RE_PROJECT_MERGE_INTO = re.compile(r'^/api/projects/([^/]+)/merge-into$')
 RE_PROJECT_EXPORT_ZIP = re.compile(r'^/api/projects/([^/]+)/export-zip$')
@@ -8932,6 +9051,9 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         if req_path == '/api/tools/png1080/paths':
             return self._handle_png1080_paths()
 
+        if req_path == '/api/tags':
+            return self._handle_create_tag()
+
         if req_path == '/api/projects':
             return self._handle_create_project()
 
@@ -9078,6 +9200,9 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 urllib.parse.unquote(m.group(1)),
                 urllib.parse.unquote(m.group(2)),
             )
+        m = RE_PROJECT_TAG_ITEM.match(req_path)
+        if m:
+            return self._handle_delete_tag(urllib.parse.unquote(m.group(1)))
         m = RE_PROJECT_ROOT.match(req_path)
         if m:
             return self._handle_delete_project(urllib.parse.unquote(m.group(1)))
@@ -9661,15 +9786,84 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                             'durationSec': round(total_frames / float(FPS), 2),
                             'isMergeTarget': False if merged_into else bool(project.get('isMergeTarget')),
                             'mergedInto': merged_into,
+                            'tags': normalize_project_tags(project.get('tags')),
                         })
                     except Exception:
                         # Skip malformed directory
                         pass
 
             proj_list.sort(key=lambda p: project_sort_key_ms(p.get('updatedAt')), reverse=True)
-            return self.send_json(200, {'projects': proj_list}, head_only=head_only)
+            available_tags = get_all_available_tags(proj_list)
+            return self.send_json(200, {'projects': proj_list, 'availableTags': available_tags}, head_only=head_only)
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)}, head_only=head_only)
+
+    def _handle_create_tag(self):
+        try:
+            body = self.read_json_body()
+            raw_name = body.get('name') if isinstance(body, dict) else ''
+            tag = normalize_single_project_tag(raw_name)
+            if not tag:
+                return self.send_json(400, {'error': 'Please enter a valid tag name (cannot be "All" or "No tag").'})
+            catalog = register_project_tags([tag])
+            canonical = next((t for t in catalog if t.lower() == tag.lower()), tag)
+            return self.send_json(201, {'tag': canonical, 'availableTags': catalog})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_delete_tag(self, raw_name):
+        try:
+            target = normalize_single_project_tag(raw_name)
+            if not target:
+                return self.send_json(400, {'error': 'Invalid tag name'})
+            target_key = target.lower()
+            with tags_catalog_lock:
+                existing = _read_project_tags_catalog_unlocked()
+                remaining = [t for t in existing if t.lower() != target_key]
+                _save_project_tags_catalog_unlocked(remaining)
+            with project_write_lock:
+                if os.path.isdir(PROJECTS_ROOT):
+                    with os.scandir(PROJECTS_ROOT) as it:
+                        for entry in it:
+                            if not entry.is_dir(follow_symlinks=False) or entry.name.startswith('.'):
+                                continue
+                            paths_obj = get_project_paths(entry.name)
+                            if not paths_obj or not os.path.isfile(paths_obj['jsonFile']):
+                                continue
+                            try:
+                                proj = read_project_json(paths_obj)
+                                if not isinstance(proj, dict):
+                                    continue
+                                cur_tags = normalize_project_tags(proj.get('tags'))
+                                next_tags = [t for t in cur_tags if t.lower() != target_key]
+                                if len(next_tags) != len(cur_tags):
+                                    proj['tags'] = next_tags
+                                    write_project_json_atomic(paths_obj, proj)
+                            except Exception:
+                                pass
+            all_tags = []
+            try:
+                proj_list = []
+                if os.path.isdir(PROJECTS_ROOT):
+                    with os.scandir(PROJECTS_ROOT) as it:
+                        for entry in it:
+                            if not entry.is_dir(follow_symlinks=False) or entry.name.startswith('.'):
+                                continue
+                            po = get_project_paths(entry.name)
+                            if not po:
+                                continue
+                            try:
+                                pr = read_project_json(po)
+                                if isinstance(pr, dict):
+                                    proj_list.append(pr)
+                            except Exception:
+                                pass
+                all_tags = get_all_available_tags(proj_list)
+            except Exception:
+                all_tags = remaining
+            return self.send_json(200, {'deleted': True, 'tag': target, 'availableTags': all_tags})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
 
     def _handle_create_project(self):
         try:
@@ -9677,11 +9871,16 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             name = str(body.get('name') or '').strip() or 'Untitled Montage'
             target_fps = normalize_target_fps(body.get('targetFps'))
             interp_engine = normalize_interpolation_engine(body.get('interpolationEngine'))
+            tags = normalize_project_tags(body.get('tags')) if isinstance(body, dict) else []
             project_id = generate_project_id()
             paths_obj = get_project_paths(project_id)
             ensure_project_dirs(paths_obj)
-            project = make_default_project(project_id, name, target_fps=target_fps, interpolation_engine=interp_engine)
+            project = make_default_project(
+                project_id, name, target_fps=target_fps, interpolation_engine=interp_engine, tags=tags
+            )
             write_project_json_atomic(paths_obj, project)
+            if tags:
+                register_project_tags(tags)
             return self.send_json(201, {'project': project})
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
@@ -9816,11 +10015,17 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     if isinstance(payload.get('trackMuted'), dict)
                     else existing.get('trackMuted')
                 )
+                if isinstance(payload.get('tags'), list):
+                    merged['tags'] = normalize_project_tags(payload.get('tags'))
+                else:
+                    merged['tags'] = normalize_project_tags(existing.get('tags'))
                 merged['updatedAt'] = iso_now()
 
                 updated = normalize_project_data(merged)
                 verify_project_sources(updated, paths_obj)
                 write_project_json_atomic(paths_obj, updated)
+                if isinstance(payload.get('tags'), list) and updated.get('tags'):
+                    register_project_tags(updated['tags'])
                 return self.send_json(200, {'project': updated})
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
@@ -9842,7 +10047,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             has_merged = 'mergedInto' in body
             has_fps = 'targetFps' in body
             has_engine = 'interpolationEngine' in body
-            if not has_name and not has_target and not has_merged and not has_fps and not has_engine:
+            has_tags = 'tags' in body
+            if not has_name and not has_target and not has_merged and not has_fps and not has_engine and not has_tags:
                 return self.send_json(400, {'error': 'No valid fields provided to update'})
 
             new_name = None
@@ -9858,6 +10064,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 return self.send_json(400, {'error': 'targetFps must be 24 or 48'})
             if has_engine and str(body.get('interpolationEngine') or '').strip().lower() not in ALLOWED_INTERP_ENGINES:
                 return self.send_json(400, {'error': 'interpolationEngine must be ffmpeg or rife'})
+            if has_tags and not isinstance(body.get('tags'), list):
+                return self.send_json(400, {'error': 'tags must be an array of strings'})
 
             with project_write_lock:
                 project = read_project_json(paths_obj)
@@ -9870,6 +10078,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     if body['isMergeTarget'] and project.get('mergedInto'):
                         return self.send_json(400, {'error': 'Clear merged status before marking as a 3-circle target project'})
                     project['isMergeTarget'] = bool(body['isMergeTarget'])
+                if has_tags:
+                    project['tags'] = normalize_project_tags(body.get('tags'))
                 if has_name:
                     project['name'] = new_name
                     project['updatedAt'] = iso_now()
@@ -9882,7 +10092,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 normalize_project_data(project)
                 verify_project_sources(project, paths_obj)
                 write_project_json_atomic(paths_obj, project)
-                return self.send_json(200, {'project': project})
+                avail_tags = register_project_tags(project['tags']) if has_tags else load_project_tags_catalog()
+                return self.send_json(200, {'project': project, 'availableTags': avail_tags})
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
 
@@ -9950,6 +10161,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             normalize_project_data(cloned)
             verify_project_sources(cloned, dest_paths)
             write_project_json_atomic(dest_paths, cloned)
+            if cloned.get('tags'):
+                register_project_tags(cloned['tags'])
             return self.send_json(201, {'project': cloned})
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
@@ -11194,6 +11407,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 normalize_project_data(project)
                 verify_project_sources(project, dest_paths)
                 write_project_json_atomic(dest_paths, project)
+                if project.get('tags'):
+                    register_project_tags(project['tags'])
                 dest_paths = None  # Commit succeeded; preserve extracted directory
                 return self.send_json(201, {'project': project})
         except ValueError as exc:

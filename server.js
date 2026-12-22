@@ -78,7 +78,94 @@ const aiMorphInflight = new Map();
 
 const MONTAGE_ROOT = path.join(os.homedir(), 'Documents', 'MontageStudio');
 const PROJECTS_ROOT = path.join(MONTAGE_ROOT, 'projects');
+const PROJECT_TAGS_FILE = path.join(MONTAGE_ROOT, 'project_tags.json');
 const CUSTOM_FONTS_DIR = path.join(MONTAGE_ROOT, 'fonts');
+const RESERVED_PROJECT_TAGS = new Set(['all', 'no tag']);
+const MAX_PROJECT_TAG_LEN = 32;
+const MAX_TAGS_PER_PROJECT = 20;
+const MAX_CATALOG_TAGS = 100;
+
+function normalizeSingleProjectTag(rawTag) {
+  if (typeof rawTag !== 'string') return '';
+  let cleaned = rawTag.replace(/\s+/g, ' ').trim();
+  if (cleaned.length > MAX_PROJECT_TAG_LEN) cleaned = cleaned.slice(0, MAX_PROJECT_TAG_LEN).trim();
+  if (!cleaned || RESERVED_PROJECT_TAGS.has(cleaned.toLowerCase())) return '';
+  return cleaned;
+}
+
+function normalizeProjectTags(rawTags, maxCount = MAX_TAGS_PER_PROJECT) {
+  if (!Array.isArray(rawTags)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawTags) {
+    const tag = normalizeSingleProjectTag(item);
+    if (!tag) continue;
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(tag);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+function loadProjectTagsCatalog() {
+  if (!fs.existsSync(PROJECT_TAGS_FILE)) return [];
+  try {
+    const data = JSON.parse(fs.readFileSync(PROJECT_TAGS_FILE, 'utf8'));
+    const raw = data && typeof data === 'object' && Array.isArray(data.tags)
+      ? data.tags
+      : Array.isArray(data)
+        ? data
+        : [];
+    const tags = normalizeProjectTags(raw, MAX_CATALOG_TAGS);
+    tags.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    return tags;
+  } catch {
+    return [];
+  }
+}
+
+function saveProjectTagsCatalogAtomic(tags) {
+  fs.mkdirSync(MONTAGE_ROOT, { recursive: true });
+  const cleaned = normalizeProjectTags(tags, MAX_CATALOG_TAGS);
+  cleaned.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+  const tmpFile = `${PROJECT_TAGS_FILE}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpFile, JSON.stringify({ tags: cleaned }, null, 2), 'utf8');
+  fs.renameSync(tmpFile, PROJECT_TAGS_FILE);
+  return cleaned;
+}
+
+function registerProjectTags(tags) {
+  const incoming = normalizeProjectTags(tags, MAX_CATALOG_TAGS);
+  if (incoming.length === 0) return loadProjectTagsCatalog();
+  const existing = loadProjectTagsCatalog();
+  const seen = new Set(existing.map((t) => t.toLowerCase()));
+  let changed = false;
+  for (const tag of incoming) {
+    if (!seen.has(tag.toLowerCase()) && existing.length < MAX_CATALOG_TAGS) {
+      existing.push(tag);
+      seen.add(tag.toLowerCase());
+      changed = true;
+    }
+  }
+  return changed ? saveProjectTagsCatalogAtomic(existing) : existing;
+}
+
+function getAllAvailableTags(projList = []) {
+  const combined = loadProjectTagsCatalog();
+  const seen = new Set(combined.map((t) => t.toLowerCase()));
+  for (const p of Array.isArray(projList) ? projList : []) {
+    for (const tag of normalizeProjectTags(p?.tags)) {
+      if (!seen.has(tag.toLowerCase())) {
+        combined.push(tag);
+        seen.add(tag.toLowerCase());
+      }
+    }
+  }
+  combined.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+  return combined;
+}
 const ALLOWED_TEXT_TEMPLATES = new Set(['act_center', 'lower_third', 'credits_scroll', 'end_card', 'custom']);
 const ALLOWED_TEXT_ANIMS = new Set([
   'none', 'fade', 'slide_left', 'slide_right', 'slide_up', 'slide_down',
@@ -2173,6 +2260,8 @@ function normalizeProjectData(project) {
         const fe = normalizeForced48Engine(c?.forced48Engine);
         if (fe) next.forced48Engine = fe;
         else delete next.forced48Engine;
+        if (c?.a0Removed) next.a0Removed = true;
+        else delete next.a0Removed;
         return next;
       })
     : [];
@@ -2223,6 +2312,14 @@ function normalizeProjectData(project) {
         };
         delete next.lockGroupId;
         delete next.avLockGroupId;
+        if (c && c.independentEdit) {
+          next.independentEdit = true;
+          const off = Number(c.linkedOffsetFrames);
+          next.linkedOffsetFrames = Number.isFinite(off) ? Math.round(off) : 0;
+        } else {
+          delete next.independentEdit;
+          delete next.linkedOffsetFrames;
+        }
         normalizeClipBeatFields(next);
         return next;
       })
@@ -2257,6 +2354,7 @@ function normalizeProjectData(project) {
   project.isMergeTarget = project.mergedInto ? false : Boolean(project.isMergeTarget);
   project.targetFps = normalizeTargetFps(project.targetFps);
   project.interpolationEngine = normalizeInterpolationEngine(project.interpolationEngine);
+  project.tags = normalizeProjectTags(project.tags);
   const t1Ids = Array.isArray(project.tracks?.track1) ? project.tracks.track1 : [];
   const firstT1Id = t1Ids.length > 0 && t1Ids[0] && typeof t1Ids[0].id === 'string' ? t1Ids[0].id : null;
   const lastT1Id = t1Ids.length > 0 && t1Ids[t1Ids.length - 1] && typeof t1Ids[t1Ids.length - 1].id === 'string' ? t1Ids[t1Ids.length - 1].id : null;
@@ -2537,7 +2635,7 @@ function computeTrack1DurationFrames(track1, transitions = []) {
   return resolveTrack1LayoutAndTransitions(track1, transitions).totalFrames;
 }
 
-function makeDefaultProject(id, name, targetFps = 24, interpolationEngine = 'ffmpeg') {
+function makeDefaultProject(id, name, targetFps = 24, interpolationEngine = 'ffmpeg', tags = []) {
   const now = new Date().toISOString();
   return {
     id,
@@ -2554,6 +2652,7 @@ function makeDefaultProject(id, name, targetFps = 24, interpolationEngine = 'ffm
     trackMuted: { track0: false, track2: false, track3: false, track4: false },
     isMergeTarget: false,
     mergedInto: null,
+    tags: normalizeProjectTags(tags),
     sources: [],
     tracks: {
       track1: [],
@@ -4154,6 +4253,7 @@ app.get('/api/projects', (_req, res) => {
           durationSec: Number((totalFrames / FPS).toFixed(2)),
           isMergeTarget: mergedInto ? false : Boolean(project.isMergeTarget),
           mergedInto,
+          tags: normalizeProjectTags(project.tags),
         });
       } catch {
         // Skip malformed directory
@@ -4161,7 +4261,56 @@ app.get('/api/projects', (_req, res) => {
     }
 
     list.sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
-    res.json({ projects: list });
+    res.json({ projects: list, availableTags: getAllAvailableTags(list) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/tags', (req, res) => {
+  try {
+    const tag = normalizeSingleProjectTag(req.body?.name);
+    if (!tag) {
+      return res.status(400).json({ error: 'Please enter a valid tag name (cannot be "All" or "No tag").' });
+    }
+    const catalog = registerProjectTags([tag]);
+    const canonical = catalog.find((t) => t.toLowerCase() === tag.toLowerCase()) || tag;
+    res.status(201).json({ tag: canonical, availableTags: catalog });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/tags/:name', (req, res) => {
+  try {
+    const target = normalizeSingleProjectTag(req.params.name);
+    if (!target) return res.status(400).json({ error: 'Invalid tag name' });
+    const targetKey = target.toLowerCase();
+    const existing = loadProjectTagsCatalog();
+    const remaining = existing.filter((t) => t.toLowerCase() !== targetKey);
+    saveProjectTagsCatalogAtomic(remaining);
+
+    const projList = [];
+    if (fs.existsSync(PROJECTS_ROOT)) {
+      const entries = fs.readdirSync(PROJECTS_ROOT, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+        const pathsObj = getProjectPaths(entry.name);
+        if (!pathsObj || !fs.existsSync(pathsObj.jsonFile)) continue;
+        try {
+          const proj = readProjectJson(pathsObj);
+          if (!proj || typeof proj !== 'object') continue;
+          const curTags = normalizeProjectTags(proj.tags);
+          const nextTags = curTags.filter((t) => t.toLowerCase() !== targetKey);
+          if (nextTags.length !== curTags.length) {
+            proj.tags = nextTags;
+            writeProjectJsonAtomic(pathsObj, proj);
+          }
+          projList.push(proj);
+        } catch {}
+      }
+    }
+    res.json({ deleted: true, tag: target, availableTags: getAllAvailableTags(projList) });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -4172,11 +4321,13 @@ app.post('/api/projects', (req, res) => {
     const name = (req.body?.name || '').trim() || 'Untitled Montage';
     const targetFps = normalizeTargetFps(req.body?.targetFps);
     const interpolationEngine = normalizeInterpolationEngine(req.body?.interpolationEngine);
+    const tags = normalizeProjectTags(req.body?.tags);
     const id = `proj_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const pathsObj = getProjectPaths(id);
     ensureProjectDirs(pathsObj);
-    const project = makeDefaultProject(id, name, targetFps, interpolationEngine);
+    const project = makeDefaultProject(id, name, targetFps, interpolationEngine, tags);
     writeProjectJsonAtomic(pathsObj, project);
+    if (tags.length > 0) registerProjectTags(tags);
     res.status(201).json({ project });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -4312,6 +4463,7 @@ app.post('/api/projects/import-zip', zipImportUpload.any(), async (req, res) => 
     normalizeProjectData(project);
     verifyProjectSources(project, destPaths);
     writeProjectJsonAtomic(destPaths, project);
+    if (Array.isArray(project.tags) && project.tags.length > 0) registerProjectTags(project.tags);
     createdProjectRoot = null;
     cleanup();
     res.status(201).json({ project });
@@ -4459,10 +4611,12 @@ app.put('/api/projects/:id', (req, res) => {
       trackMuted: normalizeTrackMuted(
         payload.trackMuted && typeof payload.trackMuted === 'object' ? payload.trackMuted : existing.trackMuted
       ),
+      tags: Array.isArray(payload.tags) ? normalizeProjectTags(payload.tags) : normalizeProjectTags(existing.tags),
       updatedAt: new Date().toISOString(),
     });
     verifyProjectSources(updated, pathsObj);
     writeProjectJsonAtomic(pathsObj, updated);
+    if (Array.isArray(payload.tags) && updated.tags.length > 0) registerProjectTags(updated.tags);
     res.json({ project: updated });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -4483,8 +4637,9 @@ app.patch('/api/projects/:id', (req, res) => {
     const hasMerged = Object.prototype.hasOwnProperty.call(body, 'mergedInto');
     const hasFps = Object.prototype.hasOwnProperty.call(body, 'targetFps');
     const hasEngine = Object.prototype.hasOwnProperty.call(body, 'interpolationEngine');
+    const hasTags = Object.prototype.hasOwnProperty.call(body, 'tags');
 
-    if (!hasName && !hasTarget && !hasMerged && !hasFps && !hasEngine) {
+    if (!hasName && !hasTarget && !hasMerged && !hasFps && !hasEngine && !hasTags) {
       return res.status(400).json({ error: 'No valid fields provided to update' });
     }
     if (hasName) {
@@ -4508,6 +4663,12 @@ app.patch('/api/projects/:id', (req, res) => {
       }
       project.isMergeTarget = body.isMergeTarget;
     }
+    if (hasTags) {
+      if (!Array.isArray(body.tags)) {
+        return res.status(400).json({ error: 'tags must be an array of strings' });
+      }
+      project.tags = normalizeProjectTags(body.tags);
+    }
     if (hasFps) {
       const parsedFps = Math.round(Number(body.targetFps));
       if (!ALLOWED_TARGET_FPS.has(parsedFps)) {
@@ -4528,7 +4689,8 @@ app.patch('/api/projects/:id', (req, res) => {
     normalizeProjectData(project);
     verifyProjectSources(project, pathsObj);
     writeProjectJsonAtomic(pathsObj, project);
-    res.json({ project });
+    const availableTags = hasTags ? registerProjectTags(project.tags) : loadProjectTagsCatalog();
+    res.json({ project, availableTags });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -4607,6 +4769,7 @@ app.post('/api/projects/:id/duplicate', (req, res) => {
     normalizeProjectData(cloned);
     verifyProjectSources(cloned, destPaths);
     writeProjectJsonAtomic(destPaths, cloned);
+    if (Array.isArray(cloned.tags) && cloned.tags.length > 0) registerProjectTags(cloned.tags);
     res.status(201).json({ project: cloned });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -8579,7 +8742,7 @@ function buildExportPipeline(project, pathsObj, options) {
   const audioJobs = [];
 
   for (const clip of t1Resolved) {
-    if (linkedVideoClipIds.has(clip.id)) continue;
+    if (linkedVideoClipIds.has(clip.id) || clip.a0Removed || clip.muted) continue;
     const vol = clip.volume !== undefined ? Number(clip.volume) : 1;
     if (clip.source.hasAudio && vol > 0.0001) {
       audioJobs.push({

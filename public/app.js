@@ -200,6 +200,9 @@
     pendingMergeSourceProject: null,
     project: null,
     projectsList: [],
+    availableTags: [],
+    projectTagFilter: '__all__',
+    tagPopoverProjectId: null,
     historyByProject: new Map(), // projectId -> { undo: string[], redo: string[] }
     saveTimer: null,
     isDirty: false,
@@ -556,6 +559,18 @@
     projectsZipHint: document.getElementById('projectsZipHint'),
     projectZipStatus: document.getElementById('projectZipStatus'),
     projectZipStatusText: document.getElementById('projectZipStatusText'),
+    projectTagsBar: document.getElementById('projectTagsBar'),
+    projectTagsPills: document.getElementById('projectTagsPills'),
+    showNewTagInputBtn: document.getElementById('showNewTagInputBtn'),
+    createTagInlineForm: document.getElementById('createTagInlineForm'),
+    newProjectTagInput: document.getElementById('newProjectTagInput'),
+    cancelNewTagBtn: document.getElementById('cancelNewTagBtn'),
+    projectTagAssignPopover: document.getElementById('projectTagAssignPopover'),
+    projectTagPopoverTitle: document.getElementById('projectTagPopoverTitle'),
+    closeProjectTagPopoverBtn: document.getElementById('closeProjectTagPopoverBtn'),
+    projectTagPopoverList: document.getElementById('projectTagPopoverList'),
+    projectTagPopoverCreateForm: document.getElementById('projectTagPopoverCreateForm'),
+    projectTagPopoverInput: document.getElementById('projectTagPopoverInput'),
     projectsList: document.getElementById('projectsList'),
 
     fsBrowserModal: document.getElementById('fsBrowserModal'),
@@ -1003,11 +1018,13 @@
 
   function formatSignedGrade(val) {
     const v = clampColorGrade(val);
+    if (v === 0) return '';
     return v > 0 ? `+${v}` : String(v);
   }
 
   function formatSignedHue(val) {
     const v = clampHueGrade(val);
+    if (v === 0) return '';
     return `${v > 0 ? `+${v}` : String(v)}°`;
   }
 
@@ -1798,14 +1815,33 @@
     return maxF;
   }
 
-  function getLinkedA0Clip(videoClipId) {
-    if (!state.project || !videoClipId) return null;
+  function getLinkedA0Clips(videoClipId) {
+    if (!state.project || !videoClipId) return [];
     const t0 = state.project.tracks?.track0 || [];
-    return t0.find((c) => c && c.linkedVideoClipId === videoClipId) || null;
+    return t0.filter((c) => c && c.linkedVideoClipId === videoClipId);
+  }
+
+  function getLinkedA0Clip(videoClipId) {
+    return getLinkedA0Clips(videoClipId)[0] || null;
   }
 
   function hasLinkedA0Clip(videoClipId) {
-    return Boolean(getLinkedA0Clip(videoClipId));
+    return getLinkedA0Clips(videoClipId).length > 0;
+  }
+
+  function isVideoEmbeddedAudioSuppressed(vClip) {
+    if (!vClip) return false;
+    return Boolean(vClip.a0Removed || hasLinkedA0Clip(vClip.id));
+  }
+
+  function markA0ClipIndependent(aClip) {
+    if (!aClip || !state.project) return;
+    const t1 = state.project.tracks?.track1 || [];
+    const vClip = aClip.linkedVideoClipId ? t1.find((v) => v && v.id === aClip.linkedVideoClipId) : null;
+    aClip.independentEdit = true;
+    aClip.linkedOffsetFrames = vClip
+      ? Math.round((aClip.timelineStartFrame || 0) - (vClip.timelineStartFrame || 0))
+      : 0;
   }
 
   function syncLinkedA0ClipsToTrack1() {
@@ -1819,6 +1855,12 @@
       const vClip = vMap.get(aClip.linkedVideoClipId);
       if (!vClip) return false;
 
+      if (aClip.independentEdit) {
+        const offset = Number.isFinite(Number(aClip.linkedOffsetFrames)) ? Math.round(Number(aClip.linkedOffsetFrames)) : 0;
+        aClip.timelineStartFrame = Math.max(0, Math.round((vClip.timelineStartFrame || 0) + offset));
+        return true;
+      }
+
       const aSrc = getSourceById(aClip.sourceId);
       const maxAFrames = Math.max(1, Number(aSrc?.totalFrames) || Number(vClip.outFrame) || 24);
       const vIn = Math.max(0, Math.min(maxAFrames - 1, Math.round(vClip.inFrame || 0)));
@@ -1830,6 +1872,7 @@
       aClip.speed = Number(vClip.speed) > 0 ? Number(vClip.speed) : 1;
       aClip.reversed = Boolean(vClip.reversed);
       aClip.mirrored = Boolean(vClip.mirrored);
+      delete aClip.linkedOffsetFrames;
       return true;
     });
   }
@@ -3351,9 +3394,277 @@
     scheduleStaleAiMorphRegens();
   }
 
-  async function refreshProjectsModalList() {
-    const data = await apiJson('/api/projects');
-    state.projectsList = data.projects || [];
+  function normalizeClientTag(rawTag) {
+    if (typeof rawTag !== 'string') return '';
+    let cleaned = rawTag.replace(/\s+/g, ' ').trim();
+    if (cleaned.length > 32) cleaned = cleaned.slice(0, 32).trim();
+    const low = cleaned.toLowerCase();
+    if (!cleaned || low === 'all' || low === 'no tag') return '';
+    return cleaned;
+  }
+
+  function getMergedAvailableTags() {
+    const out = [];
+    const seen = new Set();
+    const add = (t) => {
+      const c = normalizeClientTag(t);
+      if (!c) return;
+      const k = c.toLowerCase();
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push(c);
+    };
+    for (const t of state.availableTags || []) add(t);
+    for (const p of state.projectsList || []) {
+      for (const t of Array.isArray(p.tags) ? p.tags : []) add(t);
+    }
+    out.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    return out;
+  }
+
+  function closeProjectTagPopover() {
+    state.tagPopoverProjectId = null;
+    if (el.projectTagAssignPopover) el.projectTagAssignPopover.classList.add('hidden');
+  }
+
+  function hideInlineNewTagForm() {
+    if (el.createTagInlineForm) el.createTagInlineForm.classList.add('hidden');
+    if (el.showNewTagInputBtn) el.showNewTagInputBtn.classList.remove('hidden');
+    if (el.newProjectTagInput) el.newProjectTagInput.value = '';
+  }
+
+  async function createCustomProjectTag(rawName) {
+    const tag = normalizeClientTag(rawName);
+    if (!tag) {
+      showToast('Enter a valid tag name (cannot be "All" or "No tag").', 'warn');
+      return null;
+    }
+    try {
+      const data = await apiJson('/api/tags', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: tag }),
+      });
+      if (Array.isArray(data.availableTags)) {
+        state.availableTags = data.availableTags;
+      }
+      renderProjectTagsBar();
+      return data.tag || tag;
+    } catch (err) {
+      showToast(err.message || 'Failed to create tag.', 'error');
+      return null;
+    }
+  }
+
+  async function deleteCustomProjectTag(tagName, count = 0) {
+    const msg = count > 0
+      ? `Delete tag "${tagName}"?\n\nIt will be removed from ${count} project(s).`
+      : `Delete tag "${tagName}"?`;
+    if (!window.confirm(msg)) return;
+    try {
+      const data = await apiJson(`/api/tags/${encodeURIComponent(tagName)}`, { method: 'DELETE' });
+      if (Array.isArray(data.availableTags)) state.availableTags = data.availableTags;
+      if (
+        state.projectTagFilter &&
+        state.projectTagFilter !== '__all__' &&
+        state.projectTagFilter !== '__untagged__' &&
+        state.projectTagFilter.toLowerCase() === tagName.toLowerCase()
+      ) {
+        state.projectTagFilter = '__all__';
+      }
+      closeProjectTagPopover();
+      await refreshProjectsModalList();
+      showToast(`Deleted tag "${tagName}".`, 'info');
+    } catch (err) {
+      showToast(err.message || 'Failed to delete tag.', 'error');
+    }
+  }
+
+  async function updateProjectTags(proj, nextTags) {
+    if (!proj || !proj.id) return false;
+    try {
+      const data = await apiJson(`/api/projects/${encodeURIComponent(proj.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tags: nextTags }),
+      });
+      const updatedTags = Array.isArray(data.project?.tags) ? data.project.tags : nextTags;
+      proj.tags = updatedTags;
+      const inList = state.projectsList.find((p) => p.id === proj.id);
+      if (inList) inList.tags = updatedTags;
+      if (state.project?.id === proj.id) state.project.tags = updatedTags.slice();
+      if (Array.isArray(data.availableTags)) state.availableTags = data.availableTags;
+      renderProjectTagsBar();
+      renderProjectsListRows();
+      if (state.tagPopoverProjectId === proj.id) {
+        renderProjectTagPopoverContent(proj);
+      }
+      return true;
+    } catch (err) {
+      showToast(err.message || 'Failed to update project tags.', 'error');
+      return false;
+    }
+  }
+
+  function renderProjectTagsBar() {
+    if (!el.projectTagsPills) return;
+    const allTags = getMergedAvailableTags();
+    const projects = state.projectsList || [];
+    const counts = new Map();
+    let untaggedCount = 0;
+    for (const p of projects) {
+      const pTags = Array.isArray(p.tags) ? p.tags.filter(Boolean) : [];
+      if (pTags.length === 0) {
+        untaggedCount += 1;
+      } else {
+        const seenProj = new Set();
+        for (const t of pTags) {
+          const key = String(t).toLowerCase();
+          if (seenProj.has(key)) continue;
+          seenProj.add(key);
+          counts.set(key, (counts.get(key) || 0) + 1);
+        }
+      }
+    }
+
+    if (
+      state.projectTagFilter !== '__all__' &&
+      state.projectTagFilter !== '__untagged__' &&
+      !allTags.some((t) => t.toLowerCase() === String(state.projectTagFilter || '').toLowerCase())
+    ) {
+      state.projectTagFilter = '__all__';
+    }
+
+    el.projectTagsPills.innerHTML = '';
+
+    // 1. Default "All" pill (first)
+    const allBtn = document.createElement('button');
+    allBtn.type = 'button';
+    allBtn.className = `project-tag-pill${state.projectTagFilter === '__all__' ? ' active' : ''}`;
+    allBtn.dataset.tagFilter = '__all__';
+    allBtn.textContent = `All \u22C5 ${projects.length}`;
+    allBtn.onclick = () => {
+      state.projectTagFilter = '__all__';
+      renderProjectTagsBar();
+      renderProjectsListRows();
+    };
+    el.projectTagsPills.appendChild(allBtn);
+
+    // 2. Custom tag pills (alphabetical)
+    for (const tag of allTags) {
+      const count = counts.get(tag.toLowerCase()) || 0;
+      const isActive =
+        state.projectTagFilter !== '__all__' &&
+        state.projectTagFilter !== '__untagged__' &&
+        String(state.projectTagFilter).toLowerCase() === tag.toLowerCase();
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      pill.className = `project-tag-pill${isActive ? ' active' : ''}`;
+      pill.dataset.tagFilter = tag;
+      const label = document.createElement('span');
+      label.textContent = `${tag} \u22C5 ${count}`;
+      pill.appendChild(label);
+
+      const rmBtn = document.createElement('span');
+      rmBtn.className = 'project-tag-pill-remove';
+      rmBtn.title = `Delete tag "${tag}"`;
+      rmBtn.textContent = '\u00D7';
+      rmBtn.setAttribute('role', 'button');
+      rmBtn.setAttribute('aria-label', `Delete tag ${tag}`);
+      rmBtn.onclick = (ev) => {
+        ev.stopPropagation();
+        deleteCustomProjectTag(tag, count);
+      };
+      pill.appendChild(rmBtn);
+      pill.onclick = () => {
+        state.projectTagFilter = tag;
+        renderProjectTagsBar();
+        renderProjectsListRows();
+      };
+      el.projectTagsPills.appendChild(pill);
+    }
+
+    // 3. "No tag" pill (always last)
+    const noTagBtn = document.createElement('button');
+    noTagBtn.type = 'button';
+    noTagBtn.className = `project-tag-pill is-untagged${state.projectTagFilter === '__untagged__' ? ' active' : ''}`;
+    noTagBtn.dataset.tagFilter = '__untagged__';
+    noTagBtn.textContent = `No tag \u22C5 ${untaggedCount}`;
+    noTagBtn.onclick = () => {
+      state.projectTagFilter = '__untagged__';
+      renderProjectTagsBar();
+      renderProjectsListRows();
+    };
+    el.projectTagsPills.appendChild(noTagBtn);
+  }
+
+  function renderProjectTagPopoverContent(proj) {
+    if (!el.projectTagPopoverList || !proj) return;
+    if (el.projectTagPopoverTitle) el.projectTagPopoverTitle.textContent = `Tags: ${proj.name}`;
+    el.projectTagPopoverList.innerHTML = '';
+    const allTags = getMergedAvailableTags();
+    const curSet = new Set((Array.isArray(proj.tags) ? proj.tags : []).map((t) => String(t).toLowerCase()));
+    if (allTags.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'project-tag-popover-empty';
+      empty.textContent = 'No tags yet. Create one below.';
+      el.projectTagPopoverList.appendChild(empty);
+      return;
+    }
+    for (const tag of allTags) {
+      const row = document.createElement('label');
+      row.className = 'project-tag-popover-item';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = curSet.has(tag.toLowerCase());
+      cb.onchange = async () => {
+        const current = Array.isArray(proj.tags) ? proj.tags.slice() : [];
+        let next;
+        if (cb.checked) {
+          next = current.some((t) => t.toLowerCase() === tag.toLowerCase()) ? current : [...current, tag];
+        } else {
+          next = current.filter((t) => t.toLowerCase() !== tag.toLowerCase());
+        }
+        await updateProjectTags(proj, next);
+      };
+      const span = document.createElement('span');
+      span.textContent = tag;
+      row.append(cb, span);
+      el.projectTagPopoverList.appendChild(row);
+    }
+  }
+
+  function openProjectTagPopover(proj, anchorBtn) {
+    if (!el.projectTagAssignPopover || !proj) return;
+    state.tagPopoverProjectId = proj.id;
+    renderProjectTagPopoverContent(proj);
+    el.projectTagAssignPopover.classList.remove('hidden');
+    if (el.projectTagPopoverInput) el.projectTagPopoverInput.value = '';
+    const rect = anchorBtn.getBoundingClientRect();
+    const popW = el.projectTagAssignPopover.offsetWidth || 240;
+    const popH = el.projectTagAssignPopover.offsetHeight || 180;
+    const left = Math.max(8, Math.min(window.innerWidth - popW - 8, rect.left));
+    const top = rect.bottom + 6 + popH > window.innerHeight - 8
+      ? Math.max(8, rect.top - popH - 6)
+      : rect.bottom + 6;
+    el.projectTagAssignPopover.style.left = `${left}px`;
+    el.projectTagAssignPopover.style.top = `${top}px`;
+  }
+
+  function getFilteredProjectsList() {
+    const projects = state.projectsList || [];
+    const filter = state.projectTagFilter || '__all__';
+    if (filter === '__all__') return projects;
+    if (filter === '__untagged__') {
+      return projects.filter((p) => !Array.isArray(p.tags) || p.tags.length === 0);
+    }
+    const targetKey = String(filter).toLowerCase();
+    return projects.filter((p) =>
+      Array.isArray(p.tags) && p.tags.some((t) => String(t).toLowerCase() === targetKey)
+    );
+  }
+
+  function renderProjectsListRows() {
     el.projectsList.innerHTML = '';
 
     if (state.projectsList.length === 0) {
@@ -3361,7 +3672,18 @@
       return;
     }
 
-    for (const proj of state.projectsList) {
+    const filtered = getFilteredProjectsList();
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'projects-empty-filtered';
+      empty.textContent = state.projectTagFilter === '__untagged__'
+        ? 'All projects are tagged.'
+        : `No projects with tag "${state.projectTagFilter}" yet.`;
+      el.projectsList.appendChild(empty);
+      return;
+    }
+
+    for (const proj of filtered) {
       const row = document.createElement('div');
       row.className = `project-row ${state.project?.id === proj.id ? 'active' : ''}`;
 
@@ -3386,6 +3708,42 @@
       const metaLine = document.createElement('div');
       metaLine.className = 'project-row-meta';
       metaLine.textContent = `Modified: ${modDate} • ${formatDurationShort(proj.durationSec)} • ${proj.clipCount} ${clipLabel}`;
+
+      // Line 2b: Project Tags
+      const tagsLine = document.createElement('div');
+      tagsLine.className = 'project-row-tags';
+      const projTags = Array.isArray(proj.tags) ? proj.tags : [];
+      for (const tag of projTags) {
+        const chip = document.createElement('span');
+        chip.className = 'project-tag-chip';
+        const txt = document.createElement('span');
+        txt.textContent = tag;
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.className = 'project-tag-chip-remove';
+        rm.title = `Remove tag "${tag}" from "${proj.name}"`;
+        rm.textContent = '\u00D7';
+        rm.onclick = async (ev) => {
+          ev.stopPropagation();
+          await updateProjectTags(proj, projTags.filter((t) => t.toLowerCase() !== tag.toLowerCase()));
+        };
+        chip.append(txt, rm);
+        tagsLine.appendChild(chip);
+      }
+      const addTagBtn = document.createElement('button');
+      addTagBtn.type = 'button';
+      addTagBtn.className = 'project-tag-add-btn';
+      addTagBtn.title = `Manage tags for "${proj.name}"`;
+      addTagBtn.textContent = '+ Tag';
+      addTagBtn.onclick = (ev) => {
+        ev.stopPropagation();
+        if (state.tagPopoverProjectId === proj.id && el.projectTagAssignPopover && !el.projectTagAssignPopover.classList.contains('hidden')) {
+          closeProjectTagPopover();
+        } else {
+          openProjectTagPopover(proj, addTagBtn);
+        }
+      };
+      tagsLine.appendChild(addTagBtn);
 
       // Line 3: All buttons
       const actions = document.createElement('div');
@@ -3516,9 +3874,17 @@
       };
 
       actions.append(fpsIcon, openBtn, addToProjBtn, statusActionBtn, dupBtn, zipBtn, renameBtn, delBtn);
-      row.append(header, metaLine, actions);
+      row.append(header, metaLine, tagsLine, actions);
       el.projectsList.appendChild(row);
     }
+  }
+
+  async function refreshProjectsModalList() {
+    const data = await apiJson('/api/projects');
+    state.projectsList = data.projects || [];
+    state.availableTags = Array.isArray(data.availableTags) ? data.availableTags : [];
+    renderProjectTagsBar();
+    renderProjectsListRows();
   }
 
   async function toggleProjectMergeTarget(proj, triggerBtn = null) {
@@ -3776,6 +4142,9 @@
   function openProjectsModal() {
     exitExpandedPreviewMode();
     closeInterpQueuePopover();
+    closeProjectTagPopover();
+    hideInlineNewTagForm();
+    state.projectTagFilter = '__all__';
     el.projectsModal.classList.remove('hidden');
     refreshProjectsModalList().catch((err) => showToast(err.message, 'error'));
   }
@@ -3785,6 +4154,8 @@
       showToast('Create or open a project first.', 'warn');
       return;
     }
+    closeProjectTagPopover();
+    hideInlineNewTagForm();
     el.projectsModal.classList.add('hidden');
   }
 
@@ -3900,6 +4271,13 @@
     if (isSourceUsedOnTimeline(src.id)) {
       showToast('Delete clips from timeline before deleting source file.', 'warn');
       renderSourcesList();
+      return;
+    }
+
+    const confirmMsg = src.storageType === 'copied'
+      ? `Delete "${src.name}" from Sources?\n\nThis will permanently remove the copied media file from this project.`
+      : `Remove "${src.name}" from Sources?\n\nThe original file on your Mac will not be deleted.`;
+    if (!window.confirm(confirmMsg)) {
       return;
     }
 
@@ -4838,9 +5216,11 @@
     const vidSrc = getSourceById(curVClip.sourceId);
     if (!vidSrc || vidSrc.missing || !vidSrc.hasAudio) return null;
 
-    const existingA0 = getLinkedA0Clip(curVClip.id);
+    const existingA0s = getLinkedA0Clips(curVClip.id);
+    const existingA0 = existingA0s[0] || null;
     const existingSrc = existingA0 ? getSourceById(existingA0.sourceId) : null;
-    if (existingA0 && existingSrc && !existingSrc.missing && !forceReplace) {
+    if (existingA0s.length > 0 && existingSrc && !existingSrc.missing && !forceReplace) {
+      delete curVClip.a0Removed;
       syncLinkedA0ClipsToTrack1();
       renderTimelineAndInspector();
       syncAudioPool();
@@ -4856,10 +5236,17 @@
       if (!freshVClip) return null;
 
       if (withUndo) pushUndoState();
+      delete freshVClip.a0Removed;
       if (!Array.isArray(state.project.tracks.track0)) state.project.tracks.track0 = [];
       let linked = getLinkedA0Clip(freshVClip.id);
+      if (forceReplace) {
+        state.project.tracks.track0 = state.project.tracks.track0.filter((c) => !c || c.linkedVideoClipId !== freshVClip.id);
+        linked = null;
+      }
       if (linked) {
         linked.sourceId = m4aSrc.id;
+        delete linked.independentEdit;
+        delete linked.linkedOffsetFrames;
       } else {
         linked = {
           id: makeClipId(),
@@ -6537,8 +6924,8 @@
     t1.splice(origIdx + 1, 0, clonedV);
 
     if (!Array.isArray(state.project.tracks.track0)) state.project.tracks.track0 = [];
-    const origA0 = getLinkedA0Clip(origV.id);
-    if (origA0) {
+    const origA0s = getLinkedA0Clips(origV.id);
+    for (const origA0 of origA0s) {
       state.project.tracks.track0.push({
         ...origA0,
         ...(Array.isArray(origA0.beatTimesSec) ? { beatTimesSec: origA0.beatTimesSec.slice() } : {}),
@@ -6713,8 +7100,8 @@
     // Clone linked A0 audio clips for every duplicated video clip
     if (!Array.isArray(state.project.tracks.track0)) state.project.tracks.track0 = [];
     for (const orig of orderedOrig) {
-      const origA0 = getLinkedA0Clip(orig.id);
-      if (origA0) {
+      const origA0s = getLinkedA0Clips(orig.id);
+      for (const origA0 of origA0s) {
         state.project.tracks.track0.push({
           ...origA0,
           ...(Array.isArray(origA0.beatTimesSec) ? { beatTimesSec: origA0.beatTimesSec.slice() } : {}),
@@ -6849,8 +7236,7 @@
     if (!span) return [];
     const attached = [];
     if (includeLinkedA0) {
-      const linkedA0 = getLinkedA0Clip(videoClipId);
-      if (linkedA0) {
+      for (const linkedA0 of getLinkedA0Clips(videoClipId)) {
         const aSrc = getSourceById(linkedA0.sourceId);
         const aStart = linkedA0.timelineStartFrame || 0;
         attached.push({
@@ -7085,7 +7471,7 @@
     pushRun(runStartIdx, runEndIdx);
     const firstIdx = indices[0];
     const lastIdx = indices[indices.length - 1];
-    const linkedA0Clips = targetClips.map((c) => getLinkedA0Clip(c.id)).filter(Boolean);
+    const linkedA0Clips = targetClips.flatMap((c) => getLinkedA0Clips(c.id));
 
     const attached = [];
     if (removeAttachedAudio) {
@@ -7149,6 +7535,8 @@
       }
       for (const linkedA0 of linkedA0Clips) {
         delete linkedA0.linkedVideoClipId;
+        delete linkedA0.independentEdit;
+        delete linkedA0.linkedOffsetFrames;
         state.project.tracks[freeKeepTrack].push(linkedA0);
         preserveMovedIds.add(linkedA0.id);
       }
@@ -7196,6 +7584,72 @@
     }
   }
 
+  function deleteA0Clip(clipId) {
+    if (!state.project || !clipId) return false;
+    const t0 = state.project.tracks?.track0 || [];
+    const idx = t0.findIndex((c) => c && c.id === clipId);
+    if (idx === -1) return false;
+    const removed = t0[idx];
+    const vId = removed.linkedVideoClipId;
+    closeTransitionPopover();
+    closeAudioClipContextMenu();
+    pushUndoState();
+    t0.splice(idx, 1);
+    silenceClipAudio(clipId);
+    if (vId && getLinkedA0Clips(vId).length === 0) {
+      const vClip = (state.project.tracks?.track1 || []).find((c) => c && c.id === vId);
+      if (vClip) vClip.a0Removed = true;
+    }
+    state.selectedClip = null;
+    state.selectedTrack1ClipIds = [];
+    state.selectedAudioClipIds = [];
+    renderTimelineAndInspector();
+    syncAudioPool();
+    syncPreviewAtCurrentFrame();
+    scheduleAutoSave();
+    showToast('Deleted A0 audio clip.', 'info');
+    return true;
+  }
+
+  function duplicateA0Clip(clipId) {
+    if (!state.project || !clipId) return null;
+    const t0 = state.project.tracks?.track0 || [];
+    const orig = t0.find((c) => c && c.id === clipId);
+    if (!orig) return null;
+    const dur = Math.max(1, getClipDurationFrames(orig, 'track0'));
+    const nextStart = Math.max(0, Math.round((orig.timelineStartFrame || 0) + dur));
+    const vClip = orig.linkedVideoClipId
+      ? (state.project.tracks?.track1 || []).find((v) => v && v.id === orig.linkedVideoClipId)
+      : null;
+    closeAudioClipContextMenu();
+    pushUndoState();
+    const clone = {
+      ...orig,
+      ...(Array.isArray(orig.beatTimesSec) ? { beatTimesSec: orig.beatTimesSec.slice() } : {}),
+      id: makeClipId(),
+      timelineStartFrame: nextStart,
+      independentEdit: true,
+      linkedOffsetFrames: vClip ? Math.round(nextStart - (vClip.timelineStartFrame || 0)) : 0,
+    };
+    t0.push(clone);
+    t0.sort(
+      (a, b) =>
+        (a.timelineStartFrame || 0) - (b.timelineStartFrame || 0) ||
+        String(a.id || '').localeCompare(String(b.id || ''))
+    );
+    state.selectedFilterId = null;
+    state.selectedTextId = null;
+    state.selectedTrack1ClipIds = [];
+    state.selectedAudioClipIds = [];
+    state.selectedClip = { trackKey: 'track0', clipId: clone.id };
+    renderTimelineAndInspector();
+    syncAudioPool();
+    syncPreviewAtCurrentFrame();
+    scheduleAutoSave();
+    showToast('Duplicated A0 audio clip.', 'success');
+    return clone;
+  }
+
   function deleteSelectedClip() {
     if (state.selectedTextId) {
       deleteSelectedText();
@@ -7210,7 +7664,7 @@
     const sel = getSelectedClipObj();
     if (!sel && t1Ids.length === 0 && audioIds.length === 0) return;
     if (sel && sel.trackKey === 'track0') {
-      showToast('A0 clips cannot be deleted directly. Delete the linked video clip or mute A0 instead.', 'warn');
+      deleteA0Clip(sel.clip.id);
       return;
     }
     if ((sel && sel.trackKey === 'track1') || (!sel && t1Ids.length > 0)) {
@@ -7282,10 +7736,6 @@
 
     let target = getSelectedClipObj();
     if (target) {
-      if (target.trackKey === 'track0') {
-        showToast('Trim or split the Video Track clip to adjust its linked A0 audio.', 'warn');
-        return null;
-      }
       const start = target.clip.timelineStartFrame || 0;
       const end = start + getClipDurationFrames(target.clip, target.trackKey);
       if (frame >= start && frame <= end) {
@@ -7426,7 +7876,13 @@
     const totalBefore = target.trackKey === 'track1' ? getTotalTrack1Frames() : 0;
     const list = state.project.tracks[target.trackKey];
     const idx = list.findIndex((c) => c.id === target.clip.id);
-    list.splice(idx, 1, segs.leftSeg, segs.rightSeg);
+    if (target.trackKey === 'track0') {
+      markA0ClipIndependent(segs.leftSeg);
+      markA0ClipIndependent(segs.rightSeg);
+      list.splice(idx, 1, segs.leftSeg, segs.rightSeg);
+    } else {
+      list.splice(idx, 1, segs.leftSeg, segs.rightSeg);
+    }
 
     if (target.trackKey === 'track1') {
       // Transfer any outgoing transition ownership from original clip ID to rightSeg
@@ -7435,18 +7891,54 @@
           t.fromClipId = segs.rightSeg.id;
         }
       }
-      // Also split any linked A0 clip so both video segments keep linked A0 audio
-      const linkedA0 = getLinkedA0Clip(target.clip.id);
-      if (linkedA0) {
-        const rightA0 = {
-          ...linkedA0,
-          ...(Array.isArray(linkedA0.beatTimesSec) ? { beatTimesSec: linkedA0.beatTimesSec.slice() } : {}),
-          id: makeClipId(),
-          linkedVideoClipId: segs.rightSeg.id,
-          fadeInSec: 0,
-        };
-        linkedA0.fadeOutSec = 0;
-        state.project.tracks.track0.push(rightA0);
+      // Split/re-link ALL linked A0 clips so both video segments stay properly synced
+      const linkedA0s = getLinkedA0Clips(target.clip.id);
+      for (const linkedA0 of linkedA0s) {
+        if (!linkedA0.independentEdit) {
+          const rightA0 = {
+            ...linkedA0,
+            ...(Array.isArray(linkedA0.beatTimesSec) ? { beatTimesSec: linkedA0.beatTimesSec.slice() } : {}),
+            id: makeClipId(),
+            linkedVideoClipId: segs.rightSeg.id,
+            fadeInSec: 0,
+          };
+          linkedA0.fadeOutSec = 0;
+          state.project.tracks.track0.push(rightA0);
+        } else {
+          const aStart = Math.round(linkedA0.timelineStartFrame || 0);
+          const aDur = getClipDurationFrames(linkedA0, 'track0');
+          const aEnd = aStart + aDur;
+          if (aEnd <= frame) {
+            linkedA0.linkedVideoClipId = segs.leftSeg.id;
+            linkedA0.linkedOffsetFrames = Math.round(aStart - target.start);
+          } else if (aStart >= frame) {
+            linkedA0.linkedVideoClipId = segs.rightSeg.id;
+            linkedA0.linkedOffsetFrames = Math.round(aStart - frame);
+          } else {
+            const aSegs = computeSplitSegments({ trackKey: 'track0', clip: linkedA0, start: aStart, end: aEnd }, frame);
+            if (aSegs) {
+              const t0List = state.project.tracks.track0;
+              const aIdx = t0List.findIndex((c) => c && c.id === linkedA0.id);
+              const leftA0 = {
+                ...aSegs.leftSeg,
+                linkedVideoClipId: segs.leftSeg.id,
+                independentEdit: true,
+                linkedOffsetFrames: Math.round(aStart - target.start),
+              };
+              const rightA0 = {
+                ...aSegs.rightSeg,
+                linkedVideoClipId: segs.rightSeg.id,
+                independentEdit: true,
+                linkedOffsetFrames: 0,
+              };
+              if (aIdx !== -1) t0List.splice(aIdx, 1, leftA0, rightA0);
+              else t0List.push(rightA0);
+            } else {
+              linkedA0.linkedVideoClipId = segs.leftSeg.id;
+              linkedA0.linkedOffsetFrames = Math.round(aStart - target.start);
+            }
+          }
+        }
       }
       repackTrack1();
       const totalAfter = getTotalTrack1Frames();
@@ -7538,6 +8030,38 @@
     list.splice(idx, 1, rightSeg);
 
     if (trackKey === 'track1') {
+      const linkedA0sBefore = getLinkedA0Clips(clip.id);
+      const t0List = state.project.tracks.track0 || [];
+      for (const a0 of linkedA0sBefore) {
+        if (!a0.independentEdit) continue;
+        const aStart = Math.round(a0.timelineStartFrame || 0);
+        const aDur = getClipDurationFrames(a0, 'track0');
+        const aEnd = aStart + aDur;
+        const aIdx = t0List.findIndex((c) => c && c.id === a0.id);
+        if (aIdx === -1) continue;
+        if (aEnd <= frame) {
+          t0List.splice(aIdx, 1);
+        } else if (aStart >= frame) {
+          a0.linkedOffsetFrames = Math.round(aStart - frame);
+        } else {
+          const aSegs = computeSplitSegments({ trackKey: 'track0', clip: a0, start: aStart, end: aEnd }, frame);
+          if (aSegs) {
+            t0List.splice(aIdx, 1, {
+              ...aSegs.rightSeg,
+              id: a0.id,
+              linkedVideoClipId: rightSeg.id,
+              independentEdit: true,
+              linkedOffsetFrames: 0,
+              timelineStartFrame: frame,
+            });
+          } else {
+            t0List.splice(aIdx, 1);
+          }
+        }
+      }
+      if (linkedA0sBefore.length > 0 && getLinkedA0Clips(rightSeg.id).length === 0) {
+        rightSeg.a0Removed = true;
+      }
       repackTrack1();
       const newDur = getClipDurationFrames(rightSeg, 'track1');
       const removedFrames = oldDur - newDur;
@@ -7550,6 +8074,9 @@
         shiftAudioFromSegmentStart(start, -removedFrames);
       }
       state.playheadFrame = rightSeg.timelineStartFrame;
+    } else if (trackKey === 'track0') {
+      rightSeg.timelineStartFrame = frame;
+      markA0ClipIndependent(rightSeg);
     } else {
       rightSeg.timelineStartFrame = frame;
     }
@@ -7645,6 +8172,34 @@
     list.splice(idx, 1, leftSeg);
 
     if (trackKey === 'track1') {
+      const linkedA0sBefore = getLinkedA0Clips(clip.id);
+      const t0List = state.project.tracks.track0 || [];
+      for (const a0 of linkedA0sBefore) {
+        if (!a0.independentEdit) continue;
+        const aStart = Math.round(a0.timelineStartFrame || 0);
+        const aDur = getClipDurationFrames(a0, 'track0');
+        const aEnd = aStart + aDur;
+        const aIdx = t0List.findIndex((c) => c && c.id === a0.id);
+        if (aIdx === -1) continue;
+        if (aStart >= frame) {
+          t0List.splice(aIdx, 1);
+        } else if (aEnd > frame) {
+          const aSegs = computeSplitSegments({ trackKey: 'track0', clip: a0, start: aStart, end: aEnd }, frame);
+          if (aSegs) {
+            t0List.splice(aIdx, 1, {
+              ...aSegs.leftSeg,
+              linkedVideoClipId: leftSeg.id,
+              independentEdit: true,
+              linkedOffsetFrames: Math.round(aStart - start),
+            });
+          } else {
+            t0List.splice(aIdx, 1);
+          }
+        }
+      }
+      if (linkedA0sBefore.length > 0 && getLinkedA0Clips(leftSeg.id).length === 0) {
+        leftSeg.a0Removed = true;
+      }
       repackTrack1();
       const newDur = getClipDurationFrames(leftSeg, 'track1');
       const removedFrames = oldDur - newDur;
@@ -7656,6 +8211,9 @@
       } else if (removedFrames < 0) {
         shiftAudioFromSegmentStart(start + oldDur, -removedFrames);
       }
+    } else if (trackKey === 'track0') {
+      leftSeg.timelineStartFrame = start;
+      markA0ClipIndependent(leftSeg);
     } else {
       leftSeg.timelineStartFrame = start;
     }
@@ -8291,9 +8849,7 @@
 
         let leftTrim = null;
         let rightTrim = null;
-        if (lane.key === 'track0') {
-          clipEl.append(header, footer);
-        } else if (lane.key === 'track1' && isV1Locked) {
+        if (lane.key === 'track1' && isV1Locked) {
           clipEl.append(header, footer);
           if (isFirstInGroup) {
             leftTrim = document.createElement('div');
@@ -8478,6 +9034,9 @@
             return;
           }
           selectAudioClipOrGroup(lane.key, clip.id);
+          if (e.button === 0) {
+            startClipDrag(e, lane.key, clip, clipEl);
+          }
         });
 
         if (lane.key === 'track1') {
@@ -9285,13 +9844,14 @@
   }
 
   function startClipDrag(downEvent, trackKey, clip, clipEl) {
-    if (trackKey === 'track0') return;
     const startX = downEvent.clientX;
     const startY = downEvent.clientY;
+    const isA0 = trackKey === 'track0';
     const isManualAudio = MANUAL_AUDIO_TRACK_KEYS.includes(trackKey);
     const avGroup = trackKey === 'track1' || isManualAudio ? getAvLockGroup(clip) : null;
     const isAvAudioDriven = Boolean(isManualAudio && avGroup);
     const origStartFrame = clip.timelineStartFrame || 0;
+    const origA0Dur = isA0 ? getClipDurationFrames(clip, 'track0') : 0;
     const beforeJunctions = trackKey === 'track1' || isAvAudioDriven ? snapshotValidJunctions() : [];
 
     const audioDragItems = isManualAudio && !isAvAudioDriven
@@ -9356,7 +9916,36 @@
         pushedUndo = true;
       }
 
-      if (trackKey === 'track1' || isAvAudioDriven) {
+      if (isA0) {
+        const deltaFrames = Math.round(dx / state.pxPerFrame);
+        const rawStart = Math.max(0, origStartFrame + deltaFrames);
+        const snapStart = snapFrameIfEnabled(rawStart, clip.id);
+        const snapEnd = snapFrameIfEnabled(rawStart + origA0Dur, clip.id);
+        let finalStart = rawStart;
+        let guide = null;
+        if (
+          snapStart.snappedTo !== null &&
+          (snapEnd.snappedTo === null ||
+            Math.abs(snapStart.frame - rawStart) <= Math.abs(snapEnd.frame - (rawStart + origA0Dur)))
+        ) {
+          finalStart = snapStart.frame;
+          guide = snapStart.snappedTo;
+        } else if (snapEnd.snappedTo !== null) {
+          finalStart = Math.max(0, snapEnd.frame - origA0Dur);
+          guide = snapEnd.snappedTo;
+        }
+        clip.timelineStartFrame = Math.max(0, Math.round(finalStart));
+        markA0ClipIndependent(clip);
+        if (el.track0Lane) {
+          const node = el.track0Lane.querySelector(`.tl-clip[data-clip-id="${clip.id}"]`);
+          if (node) node.style.left = `${clip.timelineStartFrame * state.pxPerFrame}px`;
+          const beatOv = el.track0Lane.querySelector(`.tl-beat-overlay[data-clip-id="${clip.id}"]`);
+          if (beatOv) beatOv.style.left = `${clip.timelineStartFrame * state.pxPerFrame}px`;
+        } else if (clipEl) {
+          clipEl.style.left = `${clip.timelineStartFrame * state.pxPerFrame}px`;
+        }
+        showSnapGuide(guide);
+      } else if (trackKey === 'track1' || isAvAudioDriven) {
         if (isAvAudioDriven) {
           let hoveredLaneKey = currentAudioTrackKey;
           for (const spec of manualAudioLaneEls) {
@@ -9517,6 +10106,15 @@
               );
             }
           }
+        } else if (isA0) {
+          const list = state.project.tracks.track0;
+          if (Array.isArray(list)) {
+            list.sort(
+              (a, b) =>
+                (a.timelineStartFrame || 0) - (b.timelineStartFrame || 0) ||
+                String(a.id || '').localeCompare(String(b.id || ''))
+            );
+          }
         } else if (MANUAL_AUDIO_TRACK_KEYS.includes(currentAudioTrackKey)) {
           const list = state.project.tracks[currentAudioTrackKey];
           if (Array.isArray(list)) {
@@ -9539,7 +10137,6 @@
   }
 
   function startClipTrim(downEvent, trackKey, clip, side) {
-    if (trackKey === 'track0') return;
     const drivenClip = clip;
     const origDrivenStart = Math.round(clip.timelineStartFrame || 0);
     const origDrivenEnd = origDrivenStart + getClipDurationFrames(clip, trackKey);
@@ -9580,8 +10177,9 @@
           ex.add(t1List[k].id);
         }
         for (let k = linkedStartIdx; k < t1List.length; k += 1) {
-          const a0 = getLinkedA0Clip(t1List[k].id);
-          if (a0) ex.add(a0.id);
+          for (const a0 of getLinkedA0Clips(t1List[k].id)) {
+            ex.add(a0.id);
+          }
         }
       }
       for (const v of t1List) {
@@ -9608,6 +10206,24 @@
     const origOut = clip.outFrame;
     const origTlStart = clip.timelineStartFrame || 0;
     const origTlDur = getClipDurationFrames(clip, trackKey);
+    const independentA0Snaps = [];
+    const hadLinkedA0Before = trackKey === 'track1' && getLinkedA0Clips(clip.id).length > 0;
+    if (trackKey === 'track1') {
+      for (const a0 of getLinkedA0Clips(clip.id)) {
+        if (a0.independentEdit) {
+          independentA0Snaps.push({
+            clip: a0,
+            origStart: Math.round(a0.timelineStartFrame || 0),
+            origIn: a0.inFrame,
+            origOut: a0.outFrame,
+            speed: Number(a0.speed) > 0 ? Number(a0.speed) : 1,
+            reversed: Boolean(a0.reversed),
+            origDur: Math.max(1, getClipDurationFrames(a0, 'track0')),
+            dropped: false,
+          });
+        }
+      }
+    }
     const maxAvInward = avSnap ? computeAvTrimMaxInwardFrames(avSnap, side) : Infinity;
     const avMinAllowedFrames = Number.isFinite(maxAvInward) ? Math.max(1, origTlDur - maxAvInward) : 1;
     const effectiveMinAllowedFrames = Math.max(minAllowedFrames, avMinAllowedFrames);
@@ -9715,6 +10331,64 @@
         }
         clip.inFrame = nextIn;
         clip.outFrame = nextOut;
+        if (independentA0Snaps.length > 0) {
+          const newTlDurPre = getClipDurationFrames(clip, 'track1');
+          const vStartPre = origTlStart;
+          const vEndPre = vStartPre + newTlDurPre;
+          const deltaLeft = side === 'left' ? origTlDur - newTlDurPre : 0;
+          for (const s of independentA0Snaps) {
+            const relStart = s.origStart - origTlStart - deltaLeft;
+            const unclampedStart = vStartPre + relStart;
+            const unclampedEnd = unclampedStart + s.origDur;
+            if (side === 'left') {
+              if (unclampedEnd <= vStartPre) {
+                s.dropped = true;
+              } else if (deltaLeft > 0 && unclampedStart < vStartPre) {
+                s.dropped = false;
+                const cutTl = vStartPre - unclampedStart;
+                const cutSrc = Math.round(cutTl * s.speed);
+                if (s.reversed) {
+                  s.clip.inFrame = s.origIn;
+                  s.clip.outFrame = Math.max(s.origIn + 1, s.origOut - cutSrc);
+                } else {
+                  s.clip.inFrame = Math.min(s.origOut - 1, s.origIn + cutSrc);
+                  s.clip.outFrame = s.origOut;
+                }
+                s.clip.linkedOffsetFrames = 0;
+                s.clip.timelineStartFrame = vStartPre;
+              } else {
+                s.dropped = false;
+                s.clip.inFrame = s.origIn;
+                s.clip.outFrame = s.origOut;
+                s.clip.linkedOffsetFrames = Math.max(0, Math.round(relStart));
+                s.clip.timelineStartFrame = vStartPre + s.clip.linkedOffsetFrames;
+              }
+            } else {
+              if (unclampedStart >= vEndPre) {
+                s.dropped = true;
+              } else if (unclampedEnd > vEndPre) {
+                s.dropped = false;
+                const keepTl = Math.max(1, vEndPre - unclampedStart);
+                const keepSrc = Math.max(1, Math.round(keepTl * s.speed));
+                if (s.reversed) {
+                  s.clip.inFrame = Math.max(0, s.origOut - keepSrc);
+                  s.clip.outFrame = s.origOut;
+                } else {
+                  s.clip.inFrame = s.origIn;
+                  s.clip.outFrame = Math.min(s.origOut, s.origIn + keepSrc);
+                }
+                s.clip.linkedOffsetFrames = Math.round(s.origStart - origTlStart);
+                s.clip.timelineStartFrame = unclampedStart;
+              } else {
+                s.dropped = false;
+                s.clip.inFrame = s.origIn;
+                s.clip.outFrame = s.origOut;
+                s.clip.linkedOffsetFrames = Math.round(s.origStart - origTlStart);
+                s.clip.timelineStartFrame = unclampedStart;
+              }
+            }
+          }
+        }
         repackTrack1({ syncAvLockedAudio: false });
         if (avSnap) {
           const newTlDur = getClipDurationFrames(clip, 'track1');
@@ -9727,6 +10401,38 @@
             a.clip.timelineStartFrame = Math.max(0, Math.round(a.origStart + dsShift));
           }
         }
+      } else if (trackKey === 'track0') {
+        if (side === 'left') {
+          const targetStartRaw = Math.max(0, origTlStart + rawDeltaTimelineFrames);
+          const snap = snapFrameIfEnabled(targetStartRaw, clip.id);
+          const actualDeltaTl = snap.frame - origTlStart;
+          const deltaSrc = Math.round(actualDeltaTl * speed);
+          if (clip.reversed) {
+            clip.outFrame = Math.min(maxSourceFrames, Math.max(clip.inFrame + 1, origOut - deltaSrc));
+          } else {
+            clip.inFrame = Math.max(0, Math.min(clip.outFrame - 1, origIn + deltaSrc));
+          }
+          const appliedTlDelta = clip.reversed
+            ? Math.round((origOut - clip.outFrame) / speed)
+            : Math.round((clip.inFrame - origIn) / speed);
+          clip.timelineStartFrame = Math.max(0, origTlStart + appliedTlDelta);
+          if (snap.snappedTo !== null && clip.timelineStartFrame === snap.frame) {
+            trimSnapGuide = snap.snappedTo;
+          }
+        } else {
+          const targetEndRaw = origTlStart + origTlDur + rawDeltaTimelineFrames;
+          const snap = snapFrameIfEnabled(targetEndRaw, clip.id);
+          const desiredDur = Math.max(1, snap.frame - origTlStart);
+          if (clip.reversed) {
+            clip.inFrame = Math.max(0, Math.min(clip.outFrame - 1, origOut - Math.round(desiredDur * speed)));
+          } else {
+            clip.outFrame = Math.max(clip.inFrame + 1, Math.min(maxSourceFrames, origIn + Math.round(desiredDur * speed)));
+          }
+          if (snap.snappedTo !== null && origTlStart + getClipDurationFrames(clip, 'track0') === snap.frame) {
+            trimSnapGuide = snap.snappedTo;
+          }
+        }
+        markA0ClipIndependent(clip);
       } else {
         // Free audio track: left edge trims inFrame + shifts timelineStartFrame; right edge trims outFrame
         if (side === 'left') {
@@ -9760,6 +10466,15 @@
       showSnapGuide(null);
       if (pushedUndo) {
         if (trackKey === 'track1') {
+          if (independentA0Snaps.length > 0) {
+            const dropIds = new Set(independentA0Snaps.filter((s) => s.dropped).map((s) => s.clip.id));
+            if (dropIds.size > 0) {
+              state.project.tracks.track0 = (state.project.tracks.track0 || []).filter((c) => !dropIds.has(c.id));
+            }
+            if (hadLinkedA0Before && getLinkedA0Clips(clip.id).length === 0) {
+              clip.a0Removed = true;
+            }
+          }
           const newTlDur = getClipDurationFrames(clip, 'track1');
           const deltaDur = newTlDur - origTlDur;
           if (deltaDur < 0) {
@@ -11207,10 +11922,10 @@
       if (el.clipMuteLabel) el.clipMuteLabel.textContent = isClipMuted ? 'Muted' : 'Mute';
     }
     if (el.deleteClipBtn) {
-      el.deleteClipBtn.disabled = trackKey === 'track0';
+      el.deleteClipBtn.disabled = false;
       el.deleteClipBtn.title =
         trackKey === 'track0'
-          ? 'Delete the linked Video clip to remove A0 audio'
+          ? 'Delete A0 Audio Clip (Delete / Backspace)'
           : isAvLockGroup
             ? 'Delete Locked Video + Audio Group (Delete / Backspace)'
             : isLockGroup
@@ -11350,13 +12065,13 @@
       }
       for (const btn of signBtns) btn.disabled = true;
       if (el.cgResetAllBtn) el.cgResetAllBtn.disabled = true;
-      if (el.cgExposureVal) el.cgExposureVal.textContent = '0';
-      if (el.cgSaturationVal) el.cgSaturationVal.textContent = '0';
-      if (el.cgContrastVal) el.cgContrastVal.textContent = '0';
-      if (el.cgHueVal) el.cgHueVal.textContent = '0°';
-      if (el.cgRedVal) el.cgRedVal.textContent = '0';
-      if (el.cgGreenVal) el.cgGreenVal.textContent = '0';
-      if (el.cgBlueVal) el.cgBlueVal.textContent = '0';
+      if (el.cgExposureVal) el.cgExposureVal.textContent = '';
+      if (el.cgSaturationVal) el.cgSaturationVal.textContent = '';
+      if (el.cgContrastVal) el.cgContrastVal.textContent = '';
+      if (el.cgHueVal) el.cgHueVal.textContent = '';
+      if (el.cgRedVal) el.cgRedVal.textContent = '';
+      if (el.cgGreenVal) el.cgGreenVal.textContent = '';
+      if (el.cgBlueVal) el.cgBlueVal.textContent = '';
       return;
     }
 
@@ -11652,12 +12367,11 @@
       }
     }
 
-    const linkedA0 = getLinkedA0Clip(clip.id);
+    const linkedA0s = getLinkedA0Clips(clip.id);
+    const linkedA0 = linkedA0s[0] || null;
     const groupA0s = isLockedGroup
-      ? groupClips.map((c) => getLinkedA0Clip(c.id)).filter(Boolean)
-      : linkedA0
-        ? [linkedA0]
-        : [];
+      ? groupClips.flatMap((c) => getLinkedA0Clips(c.id))
+      : linkedA0s;
     if (el.ctxAddLinkA0Btn) {
       el.ctxAddLinkA0Btn.disabled = !src || src.missing || !src.hasAudio;
       const lbl = el.ctxAddLinkA0Btn.querySelector('span:not(.material-symbols-rounded)');
@@ -11730,10 +12444,12 @@
     }
 
     if (el.ctxDuplicateAudioBtn) {
-      el.ctxDuplicateAudioBtn.classList.toggle('hidden', isA0);
+      el.ctxDuplicateAudioBtn.classList.remove('hidden');
       el.ctxDuplicateAudioBtn.disabled = false;
-      if (el.ctxDuplicateAudioLabel && !isA0) {
-        if (useAvGroup && avGroup) {
+      if (el.ctxDuplicateAudioLabel) {
+        if (isA0) {
+          el.ctxDuplicateAudioLabel.textContent = 'Duplicate A0 Audio';
+        } else if (useAvGroup && avGroup) {
           el.ctxDuplicateAudioLabel.textContent = `Duplicate Locked Video + Audio (${1 + avGroup.audioItems.length} clips)`;
         } else if (useGroup) {
           el.ctxDuplicateAudioLabel.textContent = `Duplicate Locked Group (${groupItems.length} clips)`;
@@ -11839,10 +12555,12 @@
     }
 
     if (el.ctxDeleteAudioBtn) {
-      el.ctxDeleteAudioBtn.classList.toggle('hidden', isA0);
+      el.ctxDeleteAudioBtn.classList.remove('hidden');
     }
-    if (el.ctxDeleteAudioLabel && !isA0) {
-      if (useAvGroup) {
+    if (el.ctxDeleteAudioLabel) {
+      if (isA0) {
+        el.ctxDeleteAudioLabel.textContent = 'Delete A0 Audio';
+      } else if (useAvGroup) {
         el.ctxDeleteAudioLabel.textContent = 'Delete Locked Video + Audio';
       } else if (useGroup) {
         el.ctxDeleteAudioLabel.textContent = `Delete Locked Group (${groupItems.length})`;
@@ -13501,7 +14219,7 @@
       return;
     }
 
-    const hasAudio = !forceMute && Boolean(src && src.hasAudio && !hasLinkedA0Clip(clip.id));
+    const hasAudio = !forceMute && Boolean(src && src.hasAudio && !isVideoEmbeddedAudioSuppressed(clip));
     if (player.muted === hasAudio) player.muted = !hasAudio;
     const g = hasAudio ? computeEnvelopeGain(clip, Math.max(0, elapsedInClip), durSec) * gainScale : 0;
     setSlotVideoGain(slot, g, 0.015);
@@ -13766,8 +14484,8 @@
       }
 
       setSlotVideoGain(slotB, 0, 0.008);
-      if (hasLinkedA0Clip(clipA.id)) playerA.muted = true;
-      if (!srcA || !srcA.hasAudio || clipA.reversed || hasLinkedA0Clip(clipA.id)) {
+      if (isVideoEmbeddedAudioSuppressed(clipA)) playerA.muted = true;
+      if (!srcA || !srcA.hasAudio || clipA.reversed || isVideoEmbeddedAudioSuppressed(clipA)) {
         setSlotVideoGain(slotA, 0, 0.01);
       }
 
@@ -15823,6 +16541,15 @@
   function drawVuMeter(zeroOut = false) {
     if (!zeroOut && state.fullscreenActive) return;
     const canvas = el.vuMeterCanvas;
+    if (!canvas) return;
+    const targetW = Math.max(44, Math.round(canvas.clientWidth || canvas.width || 54));
+    const targetH = Math.max(120, Math.round(canvas.clientHeight || canvas.height || 180));
+    if (canvas.clientHeight > 0 && (canvas.width !== targetW || canvas.height !== targetH)) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+      vuBarGrad = null;
+      vuBarGradH = 0;
+    }
     const ctx = canvas.getContext('2d');
     const w = canvas.width;
     const h = canvas.height;
@@ -15871,8 +16598,11 @@
       ctx.fillRect(x, h - 6 - fillH, barW, fillH);
     };
 
-    drawBar(8, 15, levelL);
-    drawBar(31, 15, levelR);
+    const padX = Math.max(6, Math.round(w * 0.15));
+    const barGap = Math.max(6, Math.round(w * 0.14));
+    const barW = Math.max(10, Math.floor((w - padX * 2 - barGap) / 2));
+    drawBar(padX, barW, levelL);
+    drawBar(padX + barW + barGap, barW, levelR);
   }
 
   // -------------------------------------------------------------------------
@@ -16741,6 +17471,47 @@
 
     el.projectsBtn.onclick = openProjectsModal;
     el.closeProjectsModalBtn.onclick = closeProjectsModal;
+    if (el.showNewTagInputBtn && el.createTagInlineForm && el.newProjectTagInput) {
+      el.showNewTagInputBtn.onclick = () => {
+        el.showNewTagInputBtn.classList.add('hidden');
+        el.createTagInlineForm.classList.remove('hidden');
+        el.newProjectTagInput.value = '';
+        el.newProjectTagInput.focus();
+      };
+      if (el.cancelNewTagBtn) {
+        el.cancelNewTagBtn.onclick = hideInlineNewTagForm;
+      }
+      el.createTagInlineForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const raw = el.newProjectTagInput.value;
+        const created = await createCustomProjectTag(raw);
+        if (created) {
+          hideInlineNewTagForm();
+          showToast(`Created tag "${created}".`, 'success');
+        }
+      };
+    }
+    if (el.closeProjectTagPopoverBtn) {
+      el.closeProjectTagPopoverBtn.onclick = closeProjectTagPopover;
+    }
+    if (el.projectTagPopoverCreateForm && el.projectTagPopoverInput) {
+      el.projectTagPopoverCreateForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const proj = state.projectsList.find((p) => p.id === state.tagPopoverProjectId);
+        const created = await createCustomProjectTag(el.projectTagPopoverInput.value);
+        if (created) {
+          el.projectTagPopoverInput.value = '';
+          if (proj) {
+            const cur = Array.isArray(proj.tags) ? proj.tags.slice() : [];
+            if (!cur.some((t) => t.toLowerCase() === created.toLowerCase())) {
+              await updateProjectTags(proj, [...cur, created]);
+            } else {
+              renderProjectTagPopoverContent(proj);
+            }
+          }
+        }
+      };
+    }
     if (el.importProjectZipBtn && el.importProjectZipInput) {
       el.importProjectZipBtn.onclick = () => el.importProjectZipInput.click();
       el.importProjectZipInput.onchange = async (e) => {
@@ -18073,7 +18844,7 @@
         const clip = (state.project?.tracks?.track1 || []).find((c) => c.id === clipId);
         if (!clip) return;
         const targetClips = getActiveTrack1TargetClips(clip);
-        const linkedList = targetClips.map((c) => getLinkedA0Clip(c.id)).filter(Boolean);
+        const linkedList = targetClips.flatMap((c) => getLinkedA0Clips(c.id));
         if (linkedList.length === 0) return;
         const nextMuted = !linkedList.every((a) => Boolean(a.muted));
         pushUndoState();
@@ -18112,6 +18883,12 @@
     if (el.ctxDuplicateAudioBtn) {
       el.ctxDuplicateAudioBtn.onclick = () => {
         const clipId = state.audioContextClipId;
+        const tk = state.audioContextTrackKey;
+        if (tk === 'track0') {
+          closeAudioClipContextMenu();
+          if (clipId) duplicateA0Clip(clipId);
+          return;
+        }
         const found = clipId ? findManualAudioClipById(clipId) : null;
         const avGrp = found ? getAvLockGroup(found.clip) : null;
         const targetIds = resolveAudioContextTargetIds();
@@ -18188,6 +18965,12 @@
     if (el.ctxDeleteAudioBtn) {
       el.ctxDeleteAudioBtn.onclick = () => {
         const clipId = state.audioContextClipId;
+        const tk = state.audioContextTrackKey;
+        if (tk === 'track0') {
+          closeAudioClipContextMenu();
+          if (clipId) deleteA0Clip(clipId);
+          return;
+        }
         const found = clipId ? findManualAudioClipById(clipId) : null;
         const avGrp = found ? getAvLockGroup(found.clip) : null;
         const targetIds = resolveAudioContextTargetIds();
@@ -18247,6 +19030,14 @@
         !(el.interpStatusBadge && el.interpStatusBadge.contains(e.target))
       ) {
         closeInterpQueuePopover();
+      }
+      if (
+        state.tagPopoverProjectId &&
+        el.projectTagAssignPopover &&
+        !el.projectTagAssignPopover.contains(e.target) &&
+        !(e.target && e.target.closest && e.target.closest('.project-tag-add-btn'))
+      ) {
+        closeProjectTagPopover();
       }
     });
 
@@ -18965,11 +19756,12 @@
         return; // Ignore timeline editing hotkeys while in full screen
       }
 
-      if (e.key === 'Escape' && (state.a0MenuOpen || state.fxMenuOpen || state.textMenuOpen || state.interpQueueOpen || state.videoContextClipId || state.audioContextClipId || state.fxContextFilterId || state.activeTextContextId)) {
+      if (e.key === 'Escape' && (state.a0MenuOpen || state.fxMenuOpen || state.textMenuOpen || state.interpQueueOpen || state.tagPopoverProjectId || state.videoContextClipId || state.audioContextClipId || state.fxContextFilterId || state.activeTextContextId)) {
         closeA0MenuPopover();
         closeFxMenuPopover();
         closeTextMenuPopover();
         closeInterpQueuePopover();
+        closeProjectTagPopover();
         closeVideoClipContextMenu();
         closeAudioClipContextMenu();
         closeFxClipContextMenu();
@@ -19084,6 +19876,14 @@
     syncSourcesFilterButtons();
     prepareMagSnapIcon();
     drawVuMeter(true);
+    if (typeof ResizeObserver !== 'undefined' && el.vuMeterCanvas && el.vuMeterCanvas.parentElement) {
+      try {
+        const vuObserver = new ResizeObserver(() => {
+          drawVuMeter(!state.playing);
+        });
+        vuObserver.observe(el.vuMeterCanvas.parentElement);
+      } catch {}
+    }
     wireEvents();
     loadCustomFonts();
 
@@ -19123,16 +19923,17 @@
     state.updateCheckTimer = setInterval(() => checkForAppUpdate(), UPDATE_CHECK_INTERVAL_MS);
 
     try {
-      const { projects } = await apiJson('/api/projects');
-      state.projectsList = projects || [];
-      const lastId = localStorage.getItem('montage_last_project');
-      const targetProj = state.projectsList.find((p) => p.id === lastId) || state.projectsList[0];
+      const data = await apiJson('/api/projects');
+      state.projectsList = data.projects || [];
+      state.availableTags = Array.isArray(data.availableTags) ? data.availableTags : [];
+      const targetProj = state.projectsList[0] || null;
 
       if (targetProj) {
+        // Automatically open the most recently modified project without showing Projects Hub
         await loadProject(targetProj.id);
+      } else {
+        openProjectsModal();
       }
-      // Always expose Projects Hub on startup so user can create, clone, or switch projects
-      openProjectsModal();
     } catch (err) {
       showToast(`Startup error: ${err.message}`, 'error');
     }

@@ -12,7 +12,7 @@
     rel="stylesheet"
   />
   <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261222f" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=20261222f" />
+  <link rel="stylesheet" href="/styles.css?v=20261222g" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -30,7 +30,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg?v=20261222f" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.8.3</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.9.0</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -52,13 +52,10 @@
       </button>
     </div>
 
-    <div class="toolbar-center">
+    <div class="toolbar-right">
       <button id="snapToggleBtn" class="btn btn-toggle btn-sm btn-magsnap active" title="MagSnap — Magnetic Snapping (~8px)" aria-label="Toggle MagSnap">
         <img id="magSnapIcon" class="magsnap-icon" src="/magnet.png" alt="MagSnap" width="14" height="14" />
       </button>
-    </div>
-
-    <div class="toolbar-right">
       <button id="masterAudioBtn" class="btn btn-outlined btn-sm master-audio-btn" title="Local Song &amp; Clip Audio Mastering Studio">
         <span class="material-symbols-rounded">graphic_eq</span>
         <span>Master Audio</span>
@@ -273,7 +270,7 @@
                 <button type="button" class="cg-sign-btn" data-cg-field="exposure" data-cg-step="-1" title="Decrease Exposure by 1" aria-label="Decrease Exposure by 1" disabled>−</button>
                 <input id="cgExposureSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Exposure to 0" disabled />
                 <button type="button" class="cg-sign-btn" data-cg-field="exposure" data-cg-step="1" title="Increase Exposure by 1" aria-label="Increase Exposure by 1" disabled>+</button>
-                <span id="cgExposureVal" class="cg-val-badge">0</span>
+                <span id="cgExposureVal" class="cg-val-badge"></span>
               </div>
 
               <div class="cg-group">
@@ -281,7 +278,7 @@
                 <button type="button" class="cg-sign-btn" data-cg-field="saturation" data-cg-step="-1" title="Decrease Saturation by 1" aria-label="Decrease Saturation by 1" disabled>−</button>
                 <input id="cgSaturationSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Saturation to 0" disabled />
                 <button type="button" class="cg-sign-btn" data-cg-field="saturation" data-cg-step="1" title="Increase Saturation by 1" aria-label="Increase Saturation by 1" disabled>+</button>
-                <span id="cgSaturationVal" class="cg-val-badge">0</span>
+                <span id="cgSaturationVal" class="cg-val-badge"></span>
               </div>
 
               <div class="cg-group">
@@ -289,7 +286,7 @@
                 <button type="button" class="cg-sign-btn" data-cg-field="contrast" data-cg-step="-1" title="Decrease Contrast by 1" aria-label="Decrease Contrast by 1" disabled>−</button>
                 <input id="cgContrastSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Contrast to 0" disabled />
                 <button type="button" class="cg-sign-btn" data-cg-field="contrast" data-cg-step="1" title="Increase Contrast by 1" aria-label="Increase Contrast by 1" disabled>+</button>
-                <span id="cgContrastVal" class="cg-val-badge">0</span>
+                <span id="cgContrastVal" class="cg-val-badge"></span>
               </div>
 
               <div class="cg-group">
@@ -297,7 +294,7 @@
                 <button type="button" class="cg-sign-btn" data-cg-field="hue" data-cg-step="-1" title="Decrease Hue by 1°" aria-label="Decrease Hue by 1 degree" disabled>−</button>
                 <input id="cgHueSlider" class="cg-slider" type="range" min="-180" max="180" step="1" value="0" title="Double-click to reset Hue to 0°" disabled />
                 <button type="button" class="cg-sign-btn" data-cg-field="hue" data-cg-step="1" title="Increase Hue by 1°" aria-label="Increase Hue by 1 degree" disabled>+</button>
-                <span id="cgHueVal" class="cg-val-badge">0°</span>
+                <span id="cgHueVal" class="cg-val-badge"></span>
               </div>
 
               <div class="cg-group">
@@ -305,7 +302,7 @@
                 <button type="button" class="cg-sign-btn" data-cg-field="red" data-cg-step="-1" title="Decrease Red by 1" aria-label="Decrease Red by 1" disabled>−</button>
                 <input id="cgRedSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Red to 0" disabled />
                 <button type="button" class="cg-sign-btn" data-cg-field="red" data-cg-step="1" title="Increase Red by 1" aria-label="Increase Red by 1" disabled>+</button>
-                <span id="cgRedVal" class="cg-val-badge">0</span>
+                <span id="cgRedVal" class="cg-val-badge"></span>
               </div>
 
               <div class="cg-group">
@@ -313,7 +310,7 @@
                 <button type="button" class="cg-sign-btn" data-cg-field="green" data-cg-step="-1" title="Decrease Green by 1" aria-label="Decrease Green by 1" disabled>−</button>
                 <input id="cgGreenSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Green to 0" disabled />
                 <button type="button" class="cg-sign-btn" data-cg-field="green" data-cg-step="1" title="Increase Green by 1" aria-label="Increase Green by 1" disabled>+</button>
-                <span id="cgGreenVal" class="cg-val-badge">0</span>
+                <span id="cgGreenVal" class="cg-val-badge"></span>
               </div>
 
               <div class="cg-group">
@@ -321,7 +318,7 @@
                 <button type="button" class="cg-sign-btn" data-cg-field="blue" data-cg-step="-1" title="Decrease Blue by 1" aria-label="Decrease Blue by 1" disabled>−</button>
                 <input id="cgBlueSlider" class="cg-slider" type="range" min="-100" max="100" step="1" value="0" title="Double-click to reset Blue to 0" disabled />
                 <button type="button" class="cg-sign-btn" data-cg-field="blue" data-cg-step="1" title="Increase Blue by 1" aria-label="Increase Blue by 1" disabled>+</button>
-                <span id="cgBlueVal" class="cg-val-badge">0</span>
+                <span id="cgBlueVal" class="cg-val-badge"></span>
               </div>
             </div>
           </aside>
@@ -844,6 +841,20 @@
         <div class="projects-storage-note">
           <span class="material-symbols-rounded">hard_drive</span>
           <span>Isolated workspaces stored in <code>~/Documents/MontageStudio/projects/</code> • Clones use APFS hardlinks (zero extra disk space)</span>
+        </div>
+        <div id="projectTagsBar" class="project-tags-bar" aria-label="Project Tags Filter">
+          <div id="projectTagsPills" class="project-tags-pills"></div>
+          <div id="projectTagCreateWrap" class="project-tag-create-wrap">
+            <button id="showNewTagInputBtn" type="button" class="btn btn-outlined btn-xs project-tag-new-btn" title="Create a new custom tag">
+              <span class="material-symbols-rounded">add</span>
+              <span>New Tag</span>
+            </button>
+            <form id="createTagInlineForm" class="project-tag-inline-form hidden">
+              <input id="newProjectTagInput" type="text" maxlength="32" placeholder="Tag name..." class="input-text project-tag-input" autocomplete="off" />
+              <button type="submit" class="btn btn-primary btn-xs">Add</button>
+              <button id="cancelNewTagBtn" type="button" class="btn btn-outlined btn-xs">Cancel</button>
+            </form>
+          </div>
         </div>
         <div id="projectsList" class="projects-list"></div>
       </div>
@@ -2314,7 +2325,22 @@
     <div id="interpQueueList" class="interp-queue-list"></div>
   </div>
 
-  <script src="/text-renderer.js?v=20261222f"></script>
-  <script src="/app.js?v=20261222f"></script>
+  <!-- Project Tag Assignment Popover -->
+  <div id="projectTagAssignPopover" class="project-tag-popover hidden" role="dialog" aria-label="Assign Project Tags">
+    <div class="project-tag-popover-header">
+      <strong id="projectTagPopoverTitle">Tags</strong>
+      <button id="closeProjectTagPopoverBtn" type="button" class="icon-btn icon-btn-sm" title="Close">
+        <span class="material-symbols-rounded">close</span>
+      </button>
+    </div>
+    <div id="projectTagPopoverList" class="project-tag-popover-list"></div>
+    <form id="projectTagPopoverCreateForm" class="project-tag-popover-create">
+      <input id="projectTagPopoverInput" type="text" maxlength="32" placeholder="New tag..." class="input-text project-tag-input" autocomplete="off" />
+      <button type="submit" class="btn btn-primary btn-xs">Add</button>
+    </form>
+  </div>
+
+  <script src="/text-renderer.js?v=20261222g"></script>
+  <script src="/app.js?v=20261222g"></script>
 </body>
 </html>
