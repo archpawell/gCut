@@ -7,6 +7,7 @@ Drop-in API & FFmpeg export parity with server.js.
 """
 
 import array
+import base64
 import copy
 import ctypes
 from datetime import datetime, timezone
@@ -43,7 +44,19 @@ FPS = 24
 SAMPLE_RATE = 48000
 MAX_IMPORT_BATCH = 10
 MAX_PNG_CONVERT_BATCH = 50
-MAX_JSON_BODY_BYTES = 25 * 1024 * 1024
+MAX_JSON_BODY_BYTES = 64 * 1024 * 1024
+ALLOWED_TEXT_TEMPLATES = {'act_center', 'lower_third', 'credits_scroll', 'end_card', 'custom'}
+ALLOWED_TEXT_ANIMS = {
+    'none', 'fade', 'slide_left', 'slide_right', 'slide_up', 'slide_down',
+    'wipe', 'blur_fade', 'zoom_in', 'zoom_out', 'pop', 'credits_scroll',
+    'typewriter', 'tracking_expand',
+}
+KINETIC_TEXT_ANIMS = {'typewriter', 'tracking_expand'}
+ALLOWED_TEXT_LAYERS = {'above_fx', 'under_fx'}
+ALLOWED_TEXT_ALIGNS = {'left', 'center', 'right'}
+ALLOWED_CUSTOM_FONT_EXTS = {'.ttf', '.otf', '.woff2', '.woff'}
+MAX_CUSTOM_FONT_BYTES = 12 * 1024 * 1024
+RE_SAFE_TEXT_ASSET_HASH = re.compile(r'^txta_[0-9a-f]{8,32}$')
 ALLOWED_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.wav', '.mp3', '.m4a'}
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.mkv'}
 MANUAL_AUDIO_TRACK_KEYS = ('track2', 'track3', 'track4')
@@ -114,7 +127,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.7.1',
+        'version': '1.8.0',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -123,7 +136,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.7.1').lstrip('vV').strip() or '1.7.1'
+                ver = str(data.get('version') or '1.8.0').lstrip('vV').strip() or '1.8.0'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -197,6 +210,7 @@ def get_home_dir():
 HOME_DIR = get_home_dir()
 MONTAGE_ROOT = os.path.join(HOME_DIR, 'Documents', 'MontageStudio')
 PROJECTS_ROOT = os.path.join(MONTAGE_ROOT, 'projects')
+CUSTOM_FONTS_DIR = os.path.join(MONTAGE_ROOT, 'fonts')
 DOWNLOADS_DIR = os.path.join(HOME_DIR, 'Downloads')
 PNG_TMP_UPLOAD_DIR = os.path.join(tempfile.gettempdir(), 'gcut_png_uploads')
 TOOL_TMP_UPLOAD_DIR = os.path.join(tempfile.gettempdir(), 'gcut_tool_uploads')
@@ -1647,6 +1661,7 @@ def get_project_paths(project_id):
         'sourcesDir': os.path.join(root, 'sources'),
         'cacheDir': os.path.join(root, 'cache'),
         'exportChunksDir': os.path.join(root, 'cache', 'export_chunks'),
+        'textAssetsDir': os.path.join(root, 'cache', 'text_assets'),
         'exportsDir': os.path.join(root, 'exports'),
     }
 
@@ -1656,6 +1671,8 @@ def ensure_project_dirs(paths_obj):
     os.makedirs(paths_obj['sourcesDir'], exist_ok=True)
     os.makedirs(paths_obj['cacheDir'], exist_ok=True)
     os.makedirs(paths_obj['exportChunksDir'], exist_ok=True)
+    if paths_obj.get('textAssetsDir'):
+        os.makedirs(paths_obj['textAssetsDir'], exist_ok=True)
     os.makedirs(paths_obj['exportsDir'], exist_ok=True)
 
 
@@ -2462,7 +2479,248 @@ def normalize_project_data(project):
                 norm_trans.append(tc)
     project['transitions'] = norm_trans
     project['filters'] = normalize_video_filters(project.get('filters'))
+    project['texts'] = normalize_text_overlays(project.get('texts'))
     return project
+
+
+def _sanitize_text_color(val, fallback):
+    if not isinstance(val, str):
+        return fallback
+    s = val.strip()
+    if re.match(r'^#[0-9a-fA-F]{3,8}$', s):
+        return s
+    if re.match(r'^rgba?\([0-9\s.,%]+\)$', s):
+        return s
+    return fallback
+
+
+def _clamp_float(val, lo, hi, default):
+    if val is None or val == '' or isinstance(val, bool):
+        return default
+    try:
+        n = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(n):
+        return default
+    return max(lo, min(hi, n))
+
+
+def is_kinetic_text_overlay(tc):
+    if not isinstance(tc, dict) or tc.get('template') == 'credits_scroll':
+        return False
+    return (tc.get('animIn') in KINETIC_TEXT_ANIMS) or (tc.get('animOut') in KINETIC_TEXT_ANIMS)
+
+
+def normalize_text_overlays(raw):
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        tpl = str(item.get('template') or 'custom').strip().lower()
+        if tpl not in ALLOWED_TEXT_TEMPLATES:
+            tpl = 'custom'
+        tid = str(item.get('id') or '').strip()[:80] or generate_id('txt', 5)
+        start_f = max(0, js_round(to_number(item.get('startFrame'), 0)))
+        dur_f = max(2, js_round(to_number(item.get('durationFrames'), 96)))
+        max_anim = max(0, dur_f // 2)
+
+        anim_in = str(item.get('animIn') or 'fade').strip().lower()
+        anim_out = str(item.get('animOut') or 'fade').strip().lower()
+        if anim_in not in ALLOWED_TEXT_ANIMS:
+            anim_in = 'fade'
+        if anim_out not in ALLOWED_TEXT_ANIMS:
+            anim_out = 'fade'
+        if tpl == 'credits_scroll':
+            anim_in = 'credits_scroll'
+            anim_out = 'none'
+        elif anim_in == 'credits_scroll':
+            anim_in = 'fade'
+        if anim_out == 'credits_scroll':
+            anim_out = 'none'
+
+        anim_in_f = 0 if (tpl == 'credits_scroll' or anim_in == 'none') else max(0, min(max_anim, js_round(to_number(item.get('animInFrames'), 14))))
+        anim_out_f = 0 if (tpl == 'credits_scroll' or anim_out == 'none') else max(0, min(max_anim, js_round(to_number(item.get('animOutFrames'), 14))))
+
+        layer = str(item.get('layer') or 'above_fx').strip().lower()
+        if layer not in ALLOWED_TEXT_LAYERS:
+            layer = 'above_fx'
+        align = str(item.get('align') or 'center').strip().lower()
+        if align not in ALLOWED_TEXT_ALIGNS:
+            align = 'center'
+
+        font_family = str(item.get('fontFamily') or 'gCut Montserrat').strip()[:120] or 'gCut Montserrat'
+        text_val = item.get('text') if isinstance(item.get('text'), str) else ''
+        sub_val = item.get('subtext') if isinstance(item.get('subtext'), str) else ''
+
+        entry = {
+            'id': tid,
+            'template': tpl,
+            'startFrame': start_f,
+            'durationFrames': dur_f,
+            'text': text_val[:4000],
+            'subtext': sub_val[:1000],
+            'fontFamily': font_family,
+            'fontWeight': max(100, min(900, js_round(to_number(item.get('fontWeight'), 700)))),
+            'italic': bool(item.get('italic')),
+            'uppercase': bool(item.get('uppercase')),
+            'fontSize': max(12, min(260, js_round(to_number(item.get('fontSize'), 60)))),
+            'subSize': max(10, min(160, js_round(to_number(item.get('subSize'), 26)))),
+            'letterSpacing': round(_clamp_float(item.get('letterSpacing'), -10.0, 60.0, 0.0), 1),
+            'lineHeight': round(_clamp_float(item.get('lineHeight'), 0.8, 3.0, 1.25), 2),
+            'align': align,
+            'color': _sanitize_text_color(item.get('color'), '#ffffff'),
+            'gradientEnabled': bool(item.get('gradientEnabled')),
+            'gradientColor2': _sanitize_text_color(item.get('gradientColor2'), '#d9b56c'),
+            'gradientAngle': max(0, min(360, js_round(to_number(item.get('gradientAngle'), 90)))),
+            'opacity': round(_clamp_float(item.get('opacity'), 0.0, 1.0, 1.0), 2),
+            'strokeWidth': round(_clamp_float(item.get('strokeWidth'), 0.0, 24.0, 0.0), 1),
+            'strokeColor': _sanitize_text_color(item.get('strokeColor'), '#000000'),
+            'shadowEnabled': bool(item.get('shadowEnabled', True)),
+            'shadowColor': _sanitize_text_color(item.get('shadowColor'), 'rgba(0,0,0,0.65)'),
+            'shadowBlur': max(0, min(60, js_round(to_number(item.get('shadowBlur'), 12)))),
+            'shadowOffsetX': max(-40, min(40, js_round(to_number(item.get('shadowOffsetX'), 0)))),
+            'shadowOffsetY': max(-40, min(40, js_round(to_number(item.get('shadowOffsetY'), 3)))),
+            'boxEnabled': bool(item.get('boxEnabled')),
+            'boxColor': _sanitize_text_color(item.get('boxColor'), '#0e1116'),
+            'boxOpacity': round(_clamp_float(item.get('boxOpacity'), 0.0, 1.0, 0.7), 2),
+            'boxPadding': max(0, min(80, js_round(to_number(item.get('boxPadding'), 16)))),
+            'boxRadius': max(0, min(80, js_round(to_number(item.get('boxRadius'), 10)))),
+            'accentBar': bool(item.get('accentBar')),
+            'accentColor': _sanitize_text_color(item.get('accentColor'), '#f5b942'),
+            'divider': bool(item.get('divider')),
+            'dimBackdrop': round(_clamp_float(item.get('dimBackdrop'), 0.0, 1.0, 0.0), 2),
+            'x': round(_clamp_float(item.get('x'), 0.0, 1.0, 0.5), 4),
+            'y': round(_clamp_float(item.get('y'), 0.0, 1.0, 0.5), 4),
+            'layer': layer,
+            'animIn': anim_in,
+            'animOut': anim_out,
+            'animInFrames': anim_in_f,
+            'animOutFrames': anim_out_f,
+        }
+        if isinstance(item.get('assetHash'), str) and RE_SAFE_TEXT_ASSET_HASH.match(item['assetHash'].strip()):
+            entry['assetHash'] = item['assetHash'].strip()
+        if isinstance(item.get('assetPath'), str) and item['assetPath'].strip():
+            entry['assetPath'] = item['assetPath'].strip()
+        out.append(entry)
+    return out
+
+
+def compute_text_asset_key_server(tc, width, height, fps):
+    """Mirror of JS text-renderer.js computeTextAssetKey payload for chunk hashing."""
+    kinetic = is_kinetic_text_overlay(tc)
+    payload = {
+        'v': 1,
+        'w': int(width or 1920),
+        'h': int(height or 1080),
+        'template': tc.get('template'),
+        'text': tc.get('text'),
+        'subtext': tc.get('subtext'),
+        'fontFamily': tc.get('fontFamily'),
+        'fontWeight': tc.get('fontWeight'),
+        'italic': bool(tc.get('italic')),
+        'uppercase': bool(tc.get('uppercase')),
+        'fontSize': tc.get('fontSize'),
+        'subSize': tc.get('subSize'),
+        'letterSpacing': tc.get('letterSpacing'),
+        'lineHeight': tc.get('lineHeight'),
+        'align': tc.get('align'),
+        'color': tc.get('color'),
+        'gradientEnabled': bool(tc.get('gradientEnabled')),
+        'gradientColor2': tc.get('gradientColor2'),
+        'gradientAngle': tc.get('gradientAngle'),
+        'opacity': tc.get('opacity'),
+        'strokeWidth': tc.get('strokeWidth'),
+        'strokeColor': tc.get('strokeColor'),
+        'shadowEnabled': bool(tc.get('shadowEnabled')),
+        'shadowColor': tc.get('shadowColor'),
+        'shadowBlur': tc.get('shadowBlur'),
+        'shadowOffsetX': tc.get('shadowOffsetX'),
+        'shadowOffsetY': tc.get('shadowOffsetY'),
+        'boxEnabled': bool(tc.get('boxEnabled')),
+        'boxColor': tc.get('boxColor'),
+        'boxOpacity': tc.get('boxOpacity'),
+        'boxPadding': tc.get('boxPadding'),
+        'boxRadius': tc.get('boxRadius'),
+        'accentBar': bool(tc.get('accentBar')),
+        'accentColor': tc.get('accentColor'),
+        'divider': bool(tc.get('divider')),
+        'dimBackdrop': tc.get('dimBackdrop'),
+        'x': tc.get('x'),
+        'y': tc.get('y'),
+    }
+    if kinetic:
+        payload['fps'] = int(fps or 24)
+        payload['animIn'] = tc.get('animIn')
+        payload['animOut'] = tc.get('animOut')
+        payload['animInFrames'] = tc.get('animInFrames')
+        payload['animOutFrames'] = tc.get('animOutFrames')
+        payload['durationFrames'] = tc.get('durationFrames')
+    raw = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _validate_custom_font_bytes(ext, data):
+    if not data or len(data) < 16 or len(data) > MAX_CUSTOM_FONT_BYTES:
+        return False
+    magic = data[:4]
+    if ext == '.woff2':
+        return magic == b'wOF2'
+    if ext == '.woff':
+        return magic == b'wOFF'
+    if ext == '.otf':
+        return magic == b'OTTO'
+    if ext == '.ttf':
+        return magic in (b'\x00\x01\x00\x00', b'true', b'typ1')
+    return False
+
+
+def _custom_font_mime(ext):
+    return {
+        '.woff2': 'font/woff2',
+        '.woff': 'font/woff',
+        '.otf': 'font/otf',
+        '.ttf': 'font/ttf',
+    }.get(ext, 'application/octet-stream')
+
+
+def _list_custom_fonts():
+    os.makedirs(CUSTOM_FONTS_DIR, exist_ok=True)
+    items = []
+    for entry in sorted(os.listdir(CUSTOM_FONTS_DIR)):
+        if entry.startswith('.'):
+            continue
+        full = os.path.join(CUSTOM_FONTS_DIR, entry)
+        if not os.path.isfile(full):
+            continue
+        stem, ext = os.path.splitext(entry)
+        ext_l = ext.lower()
+        if ext_l not in ALLOWED_CUSTOM_FONT_EXTS:
+            continue
+        label = re.sub(r'[_-]+', ' ', stem).strip() or stem
+        items.append({
+            'id': 'custom_' + re.sub(r'[^a-zA-Z0-9]+', '_', stem).lower(),
+            'label': label,
+            'family': 'gCut Custom ' + label,
+            'filename': entry,
+            'format': ext_l.lstrip('.'),
+            'url': '/api/fonts/file/' + urllib.parse.quote(entry),
+            'sizeBytes': os.path.getsize(full),
+        })
+    return items
+
+
+def _resolve_text_asset_path(tc, text_assets_dir):
+    if isinstance(tc.get('assetPath'), str) and os.path.isfile(tc['assetPath']):
+        return tc['assetPath']
+    ah = tc.get('assetHash') or ''
+    if not text_assets_dir or not ah or not RE_SAFE_TEXT_ASSET_HASH.match(str(ah)):
+        return None
+    ext = '.mov' if is_kinetic_text_overlay(tc) else '.png'
+    candidate = os.path.join(text_assets_dir, '{}{}'.format(ah, ext))
+    return candidate if (os.path.isfile(candidate) and os.path.getsize(candidate) > 0) else None
 
 
 def normalize_filter_opacity(val):
@@ -2531,6 +2789,7 @@ def make_default_project(project_id, name, target_fps=24, interpolation_engine='
         },
         'transitions': [],
         'filters': [],
+        'texts': [],
     }
 
 
@@ -3959,7 +4218,32 @@ def _slice_filters_for_window(norm_filters, window_start_frame, window_end_frame
     return local_filters
 
 
-def _compute_export_chunk_hash(encoding_sig, chunk_duration_frames, chunk_clips, chunk_transitions, local_filters, local_audio_jobs):
+def _slice_texts_for_window(norm_texts, window_start_frame, window_end_frame, text_assets_dir=None, out_w=1920, out_h=1080, out_fps=24):
+    chunk_frames = max(1, window_end_frame - window_start_frame)
+    local_texts = []
+    for tc in (norm_texts or []):
+        if float(tc.get('opacity', 1.0)) <= 0.001:
+            continue
+        s_raw = tc['startFrame']
+        e_raw = tc['startFrame'] + tc['durationFrames']
+        s_f = max(0, s_raw - window_start_frame)
+        e_f = min(chunk_frames, e_raw - window_start_frame)
+        if e_f <= s_f:
+            continue
+        item = dict(tc)
+        item['startFrame'] = s_f
+        item['endFrame'] = e_f
+        item['origStartFrame'] = s_raw - window_start_frame
+        item['origDurationFrames'] = max(2, tc['durationFrames'])
+        resolved_path = _resolve_text_asset_path(tc, text_assets_dir)
+        if resolved_path:
+            item['assetPath'] = resolved_path
+        item['sigKey'] = compute_text_asset_key_server(tc, out_w, out_h, out_fps)
+        local_texts.append(item)
+    return local_texts
+
+
+def _compute_export_chunk_hash(encoding_sig, chunk_duration_frames, chunk_clips, chunk_transitions, local_filters, local_audio_jobs, local_texts=None):
     video_sig = []
     for c in chunk_clips:
         src = c['source']
@@ -4037,6 +4321,25 @@ def _compute_export_chunk_hash(encoding_sig, chunk_duration_frames, chunk_clips,
             'ffBounds': aj.get('ffBounds'),
         })
 
+    texts_sig = []
+    for tc in (local_texts or []):
+        ap = tc.get('assetPath') or ''
+        texts_sig.append({
+            'sigKey': tc.get('sigKey') or '',
+            'assetHash': tc.get('assetHash') or '',
+            'assetStat': _get_file_stat_sig(ap) if ap else None,
+            'layer': tc.get('layer') or 'above_fx',
+            'animIn': tc.get('animIn') or 'none',
+            'animOut': tc.get('animOut') or 'none',
+            'animInFrames': tc.get('animInFrames', 0),
+            'animOutFrames': tc.get('animOutFrames', 0),
+            'startFrame': tc['startFrame'],
+            'endFrame': tc['endFrame'],
+            'origStartFrame': tc.get('origStartFrame', tc['startFrame']),
+            'origDurationFrames': tc.get('origDurationFrames', max(2, tc['endFrame'] - tc['startFrame'])),
+            'dimBackdrop': tc.get('dimBackdrop', 0),
+        })
+
     payload = {
         'encoding': encoding_sig,
         'durationFrames': chunk_duration_frames,
@@ -4044,6 +4347,7 @@ def _compute_export_chunk_hash(encoding_sig, chunk_duration_frames, chunk_clips,
         'transitions': trans_sig,
         'filters': filters_sig,
         'audio': audio_sig,
+        'texts': texts_sig,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
     return hashlib.sha256(raw).hexdigest()[:24]
@@ -4063,6 +4367,7 @@ def _build_segment_ffmpeg_spec(
     video_codec_args,
     audio_bitrate,
     mode='final_mp4',
+    local_texts=None,
 ):
     samples_per_frame = SAMPLE_RATE // FPS
     chunk_samples = max(1, chunk_duration_frames * samples_per_frame)
@@ -4109,6 +4414,18 @@ def _build_segment_ffmpeg_spec(
             t_entries.append(t_copy)
         else:
             t_entries.append(t)
+
+    txt_entries = []
+    for tc in (local_texts or []):
+        ap = tc.get('assetPath') or ''
+        if not ap or not os.path.isfile(ap):
+            continue
+        tc_copy = dict(tc)
+        ah_key = tc_copy.get('assetHash') or ap
+        idx = ensure_input('text::' + str(ah_key), ap)
+        tc_copy['textInputIdx'] = idx
+        video_use_count[idx] = video_use_count.get(idx, 0) + 1
+        txt_entries.append(tc_copy)
 
     filter_lines = []
     video_pad_cursor = {}
@@ -4456,13 +4773,15 @@ def _build_segment_ffmpeg_spec(
             filter_by_op[f_type].setdefault(op, []).append(seg_expr)
 
     has_any_filter = bool(blur_io_segments) or any(bool(v) for v in filter_by_op.values())
-    v_concat_out = '[vout_raw]' if has_any_filter else '[vout]'
+    has_any_text = bool(txt_entries)
+    v_concat_out = '[vout_raw]' if (has_any_filter or has_any_text) else '[vout]'
 
     if len(v_concat_pads) == 1:
         filter_lines.append('{}null{}'.format(v_concat_pads[0], v_concat_out))
     else:
         filter_lines.append('{}concat=n={}:v=1:a=0{}'.format(''.join(v_concat_pads), len(v_concat_pads), v_concat_out))
 
+    fx_stages = []
     if has_any_filter:
         fx_chain = []
         for op, exprs in filter_by_op['sepia'].items():
@@ -4550,7 +4869,6 @@ def _build_segment_ffmpeg_spec(
                 )
             )
 
-        fx_stages = []
         if fx_chain:
             chain_str = ','.join(fx_chain)
             fx_stages.append(
@@ -4748,9 +5066,259 @@ def _build_segment_ffmpeg_spec(
                 )
             fx_stages.append(_add_film_dust)
 
+    if has_any_filter or has_any_text:
+        def _make_text_stage(tc, idx_t):
+            def _stage(inp, outp):
+                t_in_pad = next_video_pad(tc['textInputIdx'])
+                s_f = max(0, int(tc['startFrame']))
+                e_f = min(chunk_duration_frames, int(tc['endFrame']))
+                t0 = s_f / float(FPS)
+                t1 = max(t0 + 0.001, (e_f - 0.05) / float(FPS))
+                orig_s_f = int(tc.get('origStartFrame', s_f))
+                orig_dur_f = max(2, int(tc.get('origDurationFrames', e_f - s_f)))
+                to0 = orig_s_f / float(FPS)
+                orig_dur = orig_dur_f / float(FPS)
+                skip_sec = max(0.0, -to0)
+                seg_dur = max(0.04, (e_f - s_f) / float(FPS))
+                n_out = max(1, int(math.ceil(seg_dur * out_fps)))
+                in_sec = min(orig_dur / 2.0, max(0.0, float(tc.get('animInFrames', 0)) / float(FPS)))
+                out_sec = min(orig_dur / 2.0, max(0.0, float(tc.get('animOutFrames', 0)) / float(FPS)))
+                anim_in = str(tc.get('animIn') or 'none')
+                anim_out = str(tc.get('animOut') or 'none')
+                tpl = str(tc.get('template') or 'custom')
+                dim_b = max(0.0, min(1.0, float(tc.get('dimBackdrop') or 0.0)))
+                enable_expr = "between(t,{:.6f},{:.6f})".format(t0, t1)
+
+                base_pad = inp
+                if dim_b > 0.005:
+                    dim_pad = 'vtxt_dim_{}'.format(idx_t)
+                    filter_lines.append(
+                        "[{ip}]drawbox=c=black@{dim:.3f}:t=fill:enable='{ex}'[{dp}]".format(
+                            ip=inp, dim=dim_b, ex=enable_expr, dp=dim_pad
+                        )
+                    )
+                    base_pad = dim_pad
+
+                if tpl == 'credits_scroll':
+                    tp_ready = 'vtxt_r_{}'.format(idx_t)
+                    loop_cnt = max(0, n_out - 1)
+                    if loop_cnt > 0:
+                        filter_lines.append(
+                            "{tin}format=rgba,loop=loop={lc}:size=1:start=0,setpts=N/({fps}*TB)+{t0:.6f}/TB[{tr}]".format(
+                                tin=t_in_pad, lc=loop_cnt, fps=out_fps, t0=t0, tr=tp_ready
+                            )
+                        )
+                    else:
+                        filter_lines.append(
+                            "{tin}format=rgba,setpts=PTS-STARTPTS+{t0:.6f}/TB[{tr}]".format(
+                                tin=t_in_pad, t0=t0, tr=tp_ready
+                            )
+                        )
+                    filter_lines.append(
+                        "[{bp}][{tr}]overlay=x=0:y='H-(H+h)*clip((t-({to0:.6f}))/{od:.6f},0,1)':"
+                        "eof_action=pass:enable='{ex}',format=yuv420p[{opad}]".format(
+                            bp=base_pad, tr=tp_ready, to0=to0, od=orig_dur, ex=enable_expr, opad=outp
+                        )
+                    )
+                    return
+
+                if is_kinetic_text_overlay(tc):
+                    tp_ready = 'vtxt_r_{}'.format(idx_t)
+                    trim_str = (
+                        "trim=start={sk:.6f}:duration={sd:.6f}".format(sk=skip_sec, sd=seg_dur)
+                        if skip_sec > 0.001
+                        else "trim=duration={sd:.6f}".format(sd=seg_dur)
+                    )
+                    filter_lines.append(
+                        "{tin}fps={fps},format=rgba,{trm},setpts=PTS-STARTPTS+{t0:.6f}/TB[{tr}]".format(
+                            tin=t_in_pad, fps=out_fps, trm=trim_str, t0=t0, tr=tp_ready
+                        )
+                    )
+                    filter_lines.append(
+                        "[{bp}][{tr}]overlay=x=0:y=0:eof_action=pass:enable='{ex}',format=yuv420p[{opad}]".format(
+                            bp=base_pad, tr=tp_ready, ex=enable_expr, opad=outp
+                        )
+                    )
+                    return
+
+                # Static PNG + native FFmpeg animations (clip-local PTS starts at skip_sec)
+                loop_cnt = max(0, n_out - 1)
+                cur_t = 'vtxt_l0_{}'.format(idx_t)
+                if loop_cnt > 0:
+                    filter_lines.append(
+                        "{tin}format=rgba,loop=loop={lc}:size=1:start=0,setpts=N/({fps}*TB)+{sk:.6f}/TB[{ct}]".format(
+                            tin=t_in_pad, lc=loop_cnt, fps=out_fps, sk=skip_sec, ct=cur_t
+                        )
+                    )
+                else:
+                    filter_lines.append(
+                        "{tin}format=rgba,setpts=PTS-STARTPTS+{sk:.6f}/TB[{ct}]".format(
+                            tin=t_in_pad, sk=skip_sec, ct=cur_t
+                        )
+                    )
+
+                has_in = (anim_in != 'none' and in_sec > 0.001)
+                has_out = (anim_out != 'none' and out_sec > 0.001)
+                d_out_st = max(0.0, orig_dur - out_sec)
+
+                # Edge enable expression (skip expensive pixel ops during static middle frames)
+                edge_terms = []
+                if has_in:
+                    edge_terms.append("lt(t,{:.6f})".format(in_sec))
+                if has_out:
+                    edge_terms.append("gt(t,{:.6f})".format(d_out_st))
+                edge_enable = '+'.join(edge_terms) if edge_terms else '0'
+
+                # Wipe mask via alphaextract + geq + alphamerge
+                if (has_in and anim_in == 'wipe') or (has_out and anim_out == 'wipe'):
+                    w_terms = []
+                    w_edge = []
+                    if has_in and anim_in == 'wipe':
+                        w_terms.append("(1-pow(1-clip(T/{d:.6f},0,1),3))".format(d=in_sec))
+                        w_edge.append("lt(t,{:.6f})".format(in_sec))
+                    if has_out and anim_out == 'wipe':
+                        w_terms.append("(1-pow(1-clip(({od:.6f}-T)/{d:.6f},0,1),3))".format(od=orig_dur, d=out_sec))
+                        w_edge.append("gt(t,{:.6f})".format(d_out_st))
+                    w_expr = w_terms[0] if len(w_terms) == 1 else "min({},{})".format(w_terms[0], w_terms[1])
+                    w_en = '+'.join(w_edge)
+                    wc = 'vtxt_wc_{}'.format(idx_t)
+                    wa = 'vtxt_wa_{}'.format(idx_t)
+                    wm = 'vtxt_wm_{}'.format(idx_t)
+                    wn = 'vtxt_wn_{}'.format(idx_t)
+                    filter_lines.append("[{}]split=2[{}][{}]".format(cur_t, wc, wa))
+                    filter_lines.append(
+                        "[{wa}]alphaextract,geq=lum='p(X,Y)*if(lte(X/W,{we}),1,0)':enable='{en}'[{wm}]".format(wa=wa, we=w_expr, en=w_en, wm=wm)
+                    )
+                    filter_lines.append("[{wc}][{wm}]alphamerge,format=rgba[{wn}]".format(wc=wc, wm=wm, wn=wn))
+                    cur_t = wn
+
+                # Blur fade via gblur + blend
+                if (has_in and anim_in == 'blur_fade') or (has_out and anim_out == 'blur_fade'):
+                    b_terms = []
+                    b_edge = []
+                    if has_in and anim_in == 'blur_fade':
+                        b_terms.append("if(lt(T,{d:.6f}),pow(1-T/{d:.6f},3),0)".format(d=in_sec))
+                        b_edge.append("lt(t,{:.6f})".format(in_sec))
+                    if has_out and anim_out == 'blur_fade':
+                        b_terms.append("if(gt(T,{st:.6f}),pow(1-({od:.6f}-T)/{d:.6f},3),0)".format(st=d_out_st, od=orig_dur, d=out_sec))
+                        b_edge.append("gt(t,{:.6f})".format(d_out_st))
+                    b_expr = b_terms[0] if len(b_terms) == 1 else "max({},{})".format(b_terms[0], b_terms[1])
+                    b_en = '+'.join(b_edge)
+                    sigma = max(2.0, 10.0 * (out_w / 1920.0))
+                    bc = 'vtxt_bc_{}'.format(idx_t)
+                    bb = 'vtxt_bb_{}'.format(idx_t)
+                    bg = 'vtxt_bg_{}'.format(idx_t)
+                    bn = 'vtxt_bn_{}'.format(idx_t)
+                    filter_lines.append("[{}]split=2[{}][{}]".format(cur_t, bc, bb))
+                    filter_lines.append("[{bb}]gblur=sigma={sig:.2f}:steps=2:enable='{en}'[{bg}]".format(bb=bb, sig=sigma, en=b_en, bg=bg))
+                    filter_lines.append(
+                        "[{bc}][{bg}]blend=all_expr='A*(1-({be}))+B*({be})':enable='{en}',format=rgba[{bn}]".format(
+                            bc=bc, bg=bg, be=b_expr, en=b_en, bn=bn
+                        )
+                    )
+                    cur_t = bn
+
+                # Alpha fade for fade / slide / blur_fade / zoom / pop
+                # MUST run before scale=eval=frame because fade rejects dynamic resolution changes.
+                alpha_fades = []
+                if has_in and anim_in != 'wipe' and anim_in != 'none':
+                    fd_in = in_sec if anim_in in ('fade', 'blur_fade') else max(0.04, in_sec * 0.65)
+                    alpha_fades.append("fade=t=in:st=0:d={:.6f}:alpha=1".format(fd_in))
+                if has_out and anim_out != 'wipe' and anim_out != 'none':
+                    fd_out = out_sec if anim_out in ('fade', 'blur_fade', 'pop') else max(0.04, out_sec * 0.65)
+                    alpha_fades.append("fade=t=out:st={:.6f}:d={:.6f}:alpha=1".format(max(0.0, orig_dur - fd_out), fd_out))
+                if alpha_fades:
+                    fn = 'vtxt_fd_{}'.format(idx_t)
+                    filter_lines.append("[{ct}]{fd}[{fn}]".format(ct=cur_t, fd=','.join(alpha_fades), fn=fn))
+                    cur_t = fn
+
+                # Zoom / Pop scaling (eval=frame)
+                sc_terms = []
+                if has_in and anim_in in ('zoom_in', 'zoom_out', 'pop'):
+                    p_in = "clip(t/{:.6f},0,1)".format(in_sec)
+                    e_in = "(1-pow(1-{p},3))".format(p=p_in)
+                    if anim_in == 'zoom_in':
+                        sc_terms.append("if(lt(t,{d:.6f}),0.8+0.2*{e},1)".format(d=in_sec, e=e_in))
+                    elif anim_in == 'zoom_out':
+                        sc_terms.append("if(lt(t,{d:.6f}),1.24-0.24*{e},1)".format(d=in_sec, e=e_in))
+                    else:
+                        sc_terms.append(
+                            "if(lt(t,{d:.6f}),max(0.05,min(1.12,1+2.70158*pow({p}-1,3)+1.70158*pow({p}-1,2))),1)".format(
+                                d=in_sec, p=p_in
+                            )
+                        )
+                if has_out and anim_out in ('zoom_in', 'zoom_out', 'pop'):
+                    p_out = "clip(({od:.6f}-t)/{d:.6f},0,1)".format(od=orig_dur, d=out_sec)
+                    e_out = "(1-pow(1-{p},3))".format(p=p_out)
+                    if anim_out == 'zoom_in':
+                        sc_terms.append("if(gt(t,{st:.6f}),1.2-0.2*{e},1)".format(st=d_out_st, e=e_out))
+                    elif anim_out == 'zoom_out':
+                        sc_terms.append("if(gt(t,{st:.6f}),0.8+0.2*{e},1)".format(st=d_out_st, e=e_out))
+                    else:
+                        sc_terms.append("if(gt(t,{st:.6f}),max(0.05,pow({p},3)),1)".format(st=d_out_st, p=p_out))
+                sc_expr = '*'.join(sc_terms) if sc_terms else None
+                if sc_expr:
+                    sn = 'vtxt_sc_{}'.format(idx_t)
+                    filter_lines.append(
+                        "[{ct}]scale=w='max(2,trunc(iw*({sc})/2)*2)':h='max(2,trunc(ih*({sc})/2)*2)':eval=frame,format=rgba[{sn}]".format(
+                            ct=cur_t, sc=sc_expr, sn=sn
+                        )
+                    )
+                    cur_t = sn
+
+                tp_ready = 'vtxt_r_{}'.format(idx_t)
+                filter_lines.append("[{ct}]setpts=PTS-STARTPTS+{t0:.6f}/TB[{tr}]".format(ct=cur_t, t0=t0, tr=tp_ready))
+
+                # Overlay position (chunk time t -> clip-local lt = (t-(to0)))
+                lt = "(t-({:.6f}))".format(to0)
+                x_terms = []
+                y_terms = []
+                if has_in and anim_in in ('slide_left', 'slide_right', 'slide_up', 'slide_down'):
+                    e_i = "(1-pow(1-clip({lt}/{d:.6f},0,1),3))".format(lt=lt, d=in_sec)
+                    if anim_in == 'slide_left':
+                        x_terms.append("if(lt({lt},{d:.6f}),(1-{e})*W*0.24,0)".format(lt=lt, d=in_sec, e=e_i))
+                    elif anim_in == 'slide_right':
+                        x_terms.append("if(lt({lt},{d:.6f}),-(1-{e})*W*0.24,0)".format(lt=lt, d=in_sec, e=e_i))
+                    elif anim_in == 'slide_up':
+                        y_terms.append("if(lt({lt},{d:.6f}),(1-{e})*H*0.18,0)".format(lt=lt, d=in_sec, e=e_i))
+                    elif anim_in == 'slide_down':
+                        y_terms.append("if(lt({lt},{d:.6f}),-(1-{e})*H*0.18,0)".format(lt=lt, d=in_sec, e=e_i))
+                if has_out and anim_out in ('slide_left', 'slide_right', 'slide_up', 'slide_down'):
+                    e_o = "(1-pow(1-clip(({od:.6f}-{lt})/{d:.6f},0,1),3))".format(od=orig_dur, lt=lt, d=out_sec)
+                    if anim_out == 'slide_left':
+                        x_terms.append("if(gt({lt},{st:.6f}),-(1-{e})*W*0.24,0)".format(lt=lt, st=d_out_st, e=e_o))
+                    elif anim_out == 'slide_right':
+                        x_terms.append("if(gt({lt},{st:.6f}),(1-{e})*W*0.24,0)".format(lt=lt, st=d_out_st, e=e_o))
+                    elif anim_out == 'slide_up':
+                        y_terms.append("if(gt({lt},{st:.6f}),-(1-{e})*H*0.18,0)".format(lt=lt, st=d_out_st, e=e_o))
+                    elif anim_out == 'slide_down':
+                        y_terms.append("if(gt({lt},{st:.6f}),(1-{e})*H*0.18,0)".format(lt=lt, st=d_out_st, e=e_o))
+
+                x_base = "(W-w)/2" if sc_expr else "0"
+                y_base = "(H-h)/2" if sc_expr else "0"
+                x_expr = x_base + ('' if not x_terms else '+' + '+'.join(x_terms))
+                y_expr = y_base + ('' if not y_terms else '+' + '+'.join(y_terms))
+
+                filter_lines.append(
+                    "[{bp}][{tr}]overlay=x='{xe}':y='{ye}':eof_action=pass:enable='{ex}',format=yuv420p[{opad}]".format(
+                        bp=base_pad, tr=tp_ready, xe=x_expr, ye=y_expr, ex=enable_expr, opad=outp
+                    )
+                )
+            return _stage
+
+        under_text_stages = []
+        above_text_stages = []
+        for idx_t, tc in enumerate(txt_entries):
+            st_fn = _make_text_stage(tc, idx_t)
+            if tc.get('layer') == 'under_fx':
+                under_text_stages.append(st_fn)
+            else:
+                above_text_stages.append(st_fn)
+
+        all_stages = under_text_stages + fx_stages + above_text_stages
         cur_pad = 'vout_raw'
-        for idx_s, fn_stage in enumerate(fx_stages):
-            nxt_pad = 'vout' if idx_s == len(fx_stages) - 1 else 'vfx_s_{}'.format(idx_s)
+        for idx_s, fn_stage in enumerate(all_stages):
+            nxt_pad = 'vout' if idx_s == len(all_stages) - 1 else 'vfx_s_{}'.format(idx_s)
             fn_stage(cur_pad, nxt_pad)
             cur_pad = nxt_pad
 
@@ -5049,6 +5617,23 @@ def build_export_pipeline(project, paths_obj, options):
             })
 
     norm_filters = normalize_video_filters(project.get('filters'))
+    norm_texts = normalize_text_overlays(project.get('texts'))
+    text_asset_hashes = options.get('textAssetHashes') if isinstance(options.get('textAssetHashes'), dict) else {}
+    text_assets_dir = paths_obj.get('textAssetsDir')
+    for tc in norm_texts:
+        override_h = text_asset_hashes.get(tc['id'])
+        if isinstance(override_h, str) and RE_SAFE_TEXT_ASSET_HASH.match(override_h.strip()):
+            tc['assetHash'] = override_h.strip()
+        if float(tc.get('opacity', 1.0)) <= 0.001:
+            continue
+        if tc['startFrame'] >= total_track1_frames:
+            continue
+        if not _resolve_text_asset_path(tc, text_assets_dir):
+            raise ValueError(
+                'Missing baked text overlay asset for "{}". Please retry Export from the gCut UI.'.format(
+                    (tc.get('text') or tc.get('template') or 'Text').splitlines()[0][:40]
+                )
+            )
 
     codec = 'h265' if options.get('codec') == 'h265' else 'h264'
     encoder_mode = 'software' if options.get('encoderMode') == 'software' else 'hardware'
@@ -5215,6 +5800,7 @@ def build_export_pipeline(project, paths_obj, options):
 
             for ch in chunks:
                 local_filters = _slice_filters_for_window(norm_filters, ch['startFrame'], ch['endFrame'])
+                local_texts = _slice_texts_for_window(norm_texts, ch['startFrame'], ch['endFrame'], text_assets_dir, out_w, out_h, out_fps)
                 local_audio = _slice_audio_jobs_for_window(audio_jobs, ch['startFrame'], ch['endFrame'])
                 chunk_hash = _compute_export_chunk_hash(
                     encoding_sig,
@@ -5223,6 +5809,7 @@ def build_export_pipeline(project, paths_obj, options):
                     ch['junctionTransitions'],
                     local_filters,
                     local_audio,
+                    local_texts=local_texts,
                 )
                 cache_path = os.path.join(paths_obj['exportChunksDir'], 'chunk_{}.mov'.format(chunk_hash))
                 is_cached = os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0
@@ -5277,6 +5864,7 @@ def build_export_pipeline(project, paths_obj, options):
                     video_codec_args,
                     audio_bitrate,
                     mode='cache_chunk_mov',
+                    local_texts=local_texts,
                 )
                 chunk_plans.append({
                     'index': ch['index'],
@@ -5352,6 +5940,7 @@ def build_export_pipeline(project, paths_obj, options):
                 })
 
     local_filters = _slice_filters_for_window(norm_filters, 0, max(1, total_track1_frames))
+    local_texts = _slice_texts_for_window(norm_texts, 0, max(1, total_track1_frames), text_assets_dir, out_w, out_h, out_fps)
     local_audio = _slice_audio_jobs_for_window(audio_jobs, 0, max(1, total_track1_frames))
     seg_spec = _build_segment_ffmpeg_spec(
         t1_resolved,
@@ -5367,6 +5956,7 @@ def build_export_pipeline(project, paths_obj, options):
         video_codec_args,
         audio_bitrate,
         mode='final_mp4',
+        local_texts=local_texts,
     )
 
     ffmpeg_args = list(seg_spec['inputArgs'])
@@ -7576,6 +8166,10 @@ RE_PROJECT_INTERPOLATE_LIST = re.compile(r'^/api/projects/([^/]+)/interpolate$')
 RE_PROJECT_INTERPOLATE_JOB = re.compile(r'^/api/projects/([^/]+)/interpolate/([^/]+)$')
 RE_PROJECT_AI_MORPH_PROMOTE = re.compile(r'^/api/projects/([^/]+)/transitions/ai-morph/promote$')
 RE_PROJECT_AI_MORPH = re.compile(r'^/api/projects/([^/]+)/transitions/ai-morph$')
+RE_PROJECT_TEXT_ASSETS_CHECK = re.compile(r'^/api/projects/([^/]+)/text-assets/check$')
+RE_PROJECT_TEXT_ASSETS = re.compile(r'^/api/projects/([^/]+)/text-assets$')
+RE_CUSTOM_FONT_FILE = re.compile(r'^/api/fonts/file/([^/]+)$')
+RE_CUSTOM_FONT_ITEM = re.compile(r'^/api/fonts/([^/]+)$')
 RE_TOOL_REGISTRY_ITEM = re.compile(r'^/api/tools/registry/([^/]+)$')
 RE_PROJECT_MASTER_START = re.compile(r'^/api/projects/([^/]+)/master/start$')
 RE_PROJECT_MASTER_UPLOAD = re.compile(r'^/api/projects/([^/]+)/master/upload$')
@@ -7734,6 +8328,13 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_get_or_head(self, head_only=False):
         req_path, query = self._parse_url()
+
+        if req_path == '/api/fonts':
+            return self._handle_list_custom_fonts(head_only=head_only)
+
+        m = RE_CUSTOM_FONT_FILE.match(req_path)
+        if m:
+            return self._handle_get_custom_font_file(urllib.parse.unquote(m.group(1)), head_only=head_only)
 
         if req_path == '/api/system/status':
             ver_info = load_local_version_info()
@@ -7913,8 +8514,230 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         # Static file serving from PUBLIC_DIR
         return self._handle_static(req_path, head_only=head_only)
 
+    def _handle_list_custom_fonts(self, head_only=False):
+        try:
+            return self.send_json(200, {'fonts': _list_custom_fonts()}, head_only=head_only)
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)}, head_only=head_only)
+
+    def _handle_get_custom_font_file(self, filename, head_only=False):
+        safe_name = os.path.basename(str(filename or '').strip())
+        if not safe_name or safe_name != filename or safe_name.startswith('.'):
+            return self.send_text(400, 'Invalid font filename', head_only=head_only)
+        _, ext = os.path.splitext(safe_name)
+        ext_l = ext.lower()
+        if ext_l not in ALLOWED_CUSTOM_FONT_EXTS:
+            return self.send_text(404, 'Font not found', head_only=head_only)
+        fonts_real = os.path.realpath(CUSTOM_FONTS_DIR)
+        full = os.path.realpath(os.path.join(fonts_real, safe_name))
+        if not full.startswith(fonts_real + os.sep) or not os.path.isfile(full):
+            return self.send_text(404, 'Font not found', head_only=head_only)
+        return self.send_file_response(
+            full,
+            content_type=_custom_font_mime(ext_l),
+            no_store=False,
+            cache_control='public, max-age=31536000, immutable',
+            head_only=head_only,
+        )
+
+    def _handle_upload_custom_font(self):
+        try:
+            payload = self.read_json_body()
+            raw_name = str(payload.get('filename') or '').strip()
+            raw_b64 = str(payload.get('dataBase64') or '').strip()
+            if not raw_name or not raw_b64:
+                return self.send_json(400, {'error': 'filename and dataBase64 are required'})
+            if ',' in raw_b64 and raw_b64.startswith('data:'):
+                raw_b64 = raw_b64.split(',', 1)[1]
+            stem, ext = os.path.splitext(os.path.basename(raw_name))
+            ext_l = ext.lower()
+            if ext_l not in ALLOWED_CUSTOM_FONT_EXTS:
+                return self.send_json(400, {'error': 'Unsupported font extension. Use .ttf, .otf, .woff2, or .woff'})
+            safe_stem = re.sub(r'[^a-zA-Z0-9_-]+', '_', stem).strip('_')[:60] or 'custom_font'
+            safe_name = safe_stem + ext_l
+            try:
+                blob = base64.b64decode(raw_b64, validate=False)
+            except Exception:
+                return self.send_json(400, {'error': 'Invalid base64 font payload'})
+            if not _validate_custom_font_bytes(ext_l, blob):
+                return self.send_json(400, {'error': 'Invalid font file data or exceeds 12 MB limit'})
+            os.makedirs(CUSTOM_FONTS_DIR, exist_ok=True)
+            dest = os.path.join(CUSTOM_FONTS_DIR, safe_name)
+            tmp = dest + '.tmp'
+            with open(tmp, 'wb') as f:
+                f.write(blob)
+            os.replace(tmp, dest)
+            label = re.sub(r'[_-]+', ' ', safe_stem).strip() or safe_stem
+            return self.send_json(200, {
+                'font': {
+                    'id': 'custom_' + safe_stem.lower(),
+                    'label': label,
+                    'family': 'gCut Custom ' + label,
+                    'filename': safe_name,
+                    'format': ext_l.lstrip('.'),
+                    'url': '/api/fonts/file/' + urllib.parse.quote(safe_name),
+                    'sizeBytes': len(blob),
+                }
+            })
+        except ValueError as exc:
+            return self.send_json(413, {'error': str(exc)})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_delete_custom_font(self, filename):
+        safe_name = os.path.basename(str(filename or '').strip())
+        if not safe_name or safe_name != filename or safe_name.startswith('.'):
+            return self.send_json(400, {'error': 'Invalid font filename'})
+        _, ext = os.path.splitext(safe_name)
+        if ext.lower() not in ALLOWED_CUSTOM_FONT_EXTS:
+            return self.send_json(404, {'error': 'Font not found'})
+        fonts_real = os.path.realpath(CUSTOM_FONTS_DIR)
+        full = os.path.realpath(os.path.join(fonts_real, safe_name))
+        if not full.startswith(fonts_real + os.sep) or not os.path.isfile(full):
+            return self.send_json(404, {'error': 'Font not found'})
+        try:
+            os.remove(full)
+            return self.send_json(200, {'deleted': safe_name})
+        except OSError as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_check_text_assets(self, proj_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj or not os.path.isfile(paths_obj['jsonFile']):
+            self._drain_request_body()
+            return self.send_json(404, {'error': 'Project not found'})
+        ensure_project_dirs(paths_obj)
+        try:
+            payload = self.read_json_body()
+            hashes = payload.get('hashes') if isinstance(payload.get('hashes'), list) else []
+            existing = {}
+            tdir = paths_obj['textAssetsDir']
+            for h in hashes:
+                if not isinstance(h, str) or not RE_SAFE_TEXT_ASSET_HASH.match(h):
+                    continue
+                mov_p = os.path.join(tdir, h + '.mov')
+                png_p = os.path.join(tdir, h + '.png')
+                if os.path.isfile(mov_p) and os.path.getsize(mov_p) > 0:
+                    existing[h] = 'mov'
+                elif os.path.isfile(png_p) and os.path.getsize(png_p) > 0:
+                    existing[h] = 'png'
+            return self.send_json(200, {'existing': existing})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_upload_text_asset(self, proj_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj or not os.path.isfile(paths_obj['jsonFile']):
+            self._drain_request_body()
+            return self.send_json(404, {'error': 'Project not found'})
+        ensure_project_dirs(paths_obj)
+        try:
+            payload = self.read_json_body()
+            asset_hash = str(payload.get('assetHash') or '').strip()
+            mode = str(payload.get('mode') or 'static').strip().lower()
+            fps = 48 if int(to_number(payload.get('fps'), 24)) == 48 else 24
+            if not RE_SAFE_TEXT_ASSET_HASH.match(asset_hash):
+                return self.send_json(400, {'error': 'Invalid assetHash'})
+            tdir = paths_obj['textAssetsDir']
+
+            def _decode_png(b64_val):
+                s = str(b64_val or '').strip()
+                if ',' in s and s.startswith('data:'):
+                    s = s.split(',', 1)[1]
+                blob = base64.b64decode(s, validate=False)
+                if len(blob) < 24 or blob[:8] != b'\x89PNG\r\n\x1a\n':
+                    raise ValueError('Invalid PNG image payload')
+                return blob
+
+            if mode in ('static', 'credits_scroll'):
+                blob = _decode_png(payload.get('pngBase64'))
+                dest = os.path.join(tdir, asset_hash + '.png')
+                tmp = dest + '.tmp'
+                with open(tmp, 'wb') as f:
+                    f.write(blob)
+                os.replace(tmp, dest)
+                return self.send_json(200, {'assetHash': asset_hash, 'kind': 'png', 'sizeBytes': len(blob)})
+
+            if mode == 'kinetic':
+                if not ffmpeg_path:
+                    return self.send_json(503, {'error': 'FFmpeg is required to bake kinetic text assets'})
+                intro_list = payload.get('introFrames') if isinstance(payload.get('introFrames'), list) else []
+                outro_list = payload.get('outroFrames') if isinstance(payload.get('outroFrames'), list) else []
+                mid_b64 = payload.get('midPngBase64')
+                total_frames = max(1, js_round(to_number(payload.get('totalFrames'), len(intro_list) + len(outro_list))))
+                mid_count = max(0, total_frames - len(intro_list) - len(outro_list))
+                if not intro_list and not outro_list and not mid_b64:
+                    return self.send_json(400, {'error': 'Kinetic text asset has no frames'})
+
+                tmp_dir = tempfile.mkdtemp(prefix='gcut_ktxt_', dir=tdir)
+                dest_mov = os.path.join(tdir, asset_hash + '.mov')
+                tmp_mov = dest_mov + '.tmp.mov'
+                try:
+                    concat_lines = []
+                    frame_dur = 1.0 / float(fps)
+                    for i, b64_val in enumerate(intro_list):
+                        fp = os.path.join(tmp_dir, 'in_{:05d}.png'.format(i))
+                        with open(fp, 'wb') as f:
+                            f.write(_decode_png(b64_val))
+                        safe_fp = fp.replace('\\', '/').replace("'", "'\\''")
+                        concat_lines.append("file '{}'\nduration {:.8f}\n".format(safe_fp, frame_dur))
+                    if mid_b64 and mid_count > 0:
+                        mp = os.path.join(tmp_dir, 'mid.png')
+                        with open(mp, 'wb') as f:
+                            f.write(_decode_png(mid_b64))
+                        safe_mp = mp.replace('\\', '/').replace("'", "'\\''")
+                        concat_lines.append("file '{}'\nduration {:.8f}\n".format(safe_mp, mid_count * frame_dur))
+                    last_path = None
+                    for i, b64_val in enumerate(outro_list):
+                        fp = os.path.join(tmp_dir, 'out_{:05d}.png'.format(i))
+                        with open(fp, 'wb') as f:
+                            f.write(_decode_png(b64_val))
+                        safe_fp = fp.replace('\\', '/').replace("'", "'\\''")
+                        concat_lines.append("file '{}'\nduration {:.8f}\n".format(safe_fp, frame_dur))
+                        last_path = safe_fp
+                    if not last_path:
+                        if mid_b64 and mid_count > 0:
+                            last_path = os.path.join(tmp_dir, 'mid.png').replace('\\', '/').replace("'", "'\\''")
+                        elif intro_list:
+                            last_path = os.path.join(tmp_dir, 'in_{:05d}.png'.format(len(intro_list) - 1)).replace('\\', '/').replace("'", "'\\''")
+                    if last_path:
+                        concat_lines.append("file '{}'\n".format(last_path))
+                    list_file = os.path.join(tmp_dir, 'list.txt')
+                    with open(list_file, 'w', encoding='utf-8', newline='\n') as f:
+                        f.writelines(concat_lines)
+
+                    cmd = [
+                        ffmpeg_path, '-hide_banner', '-loglevel', 'error', '-y',
+                        '-f', 'concat', '-safe', '0', '-i', list_file,
+                        '-vf', 'fps={},format=rgba'.format(fps),
+                        '-frames:v', str(total_frames),
+                        '-c:v', 'png', '-pix_fmt', 'rgba', '-r', str(fps),
+                        tmp_mov,
+                    ]
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+                    if proc.returncode != 0 or not os.path.isfile(tmp_mov):
+                        raise RuntimeError((proc.stderr or 'FFmpeg kinetic text bake failed').strip()[-400:])
+                    os.replace(tmp_mov, dest_mov)
+                    return self.send_json(200, {'assetHash': asset_hash, 'kind': 'mov', 'sizeBytes': os.path.getsize(dest_mov)})
+                finally:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    if os.path.exists(tmp_mov):
+                        try:
+                            os.remove(tmp_mov)
+                        except OSError:
+                            pass
+
+            return self.send_json(400, {'error': 'Unsupported text asset mode'})
+        except ValueError as exc:
+            return self.send_json(400, {'error': str(exc)})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
     def do_POST(self):
         req_path, _ = self._parse_url()
+
+        if req_path == '/api/fonts/upload':
+            return self._handle_upload_custom_font()
 
         if req_path == '/api/system/update':
             return self._handle_system_update()
@@ -8000,6 +8823,14 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         if m:
             return self._handle_generate_ai_morph(urllib.parse.unquote(m.group(1)))
 
+        m = RE_PROJECT_TEXT_ASSETS_CHECK.match(req_path)
+        if m:
+            return self._handle_check_text_assets(urllib.parse.unquote(m.group(1)))
+
+        m = RE_PROJECT_TEXT_ASSETS.match(req_path)
+        if m:
+            return self._handle_upload_text_asset(urllib.parse.unquote(m.group(1)))
+
         m = RE_PROJECT_EXPORT_CANCEL.match(req_path)
         if m:
             return self._handle_cancel_export(
@@ -8047,6 +8878,9 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         req_path, query = self._parse_url()
+        m = RE_CUSTOM_FONT_ITEM.match(req_path)
+        if m:
+            return self._handle_delete_custom_font(urllib.parse.unquote(m.group(1)))
         m = RE_TOOL_REGISTRY_ITEM.match(req_path)
         if m:
             return self._handle_tool_registry_delete(urllib.parse.unquote(m.group(1)), query)
@@ -8736,6 +9570,11 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     if isinstance(payload.get('filters'), list)
                     else (existing.get('filters') or [])
                 )
+                merged['texts'] = (
+                    payload['texts']
+                    if isinstance(payload.get('texts'), list)
+                    else (existing.get('texts') or [])
+                )
                 merged['trackMuted'] = normalize_track_muted(
                     payload['trackMuted']
                     if isinstance(payload.get('trackMuted'), dict)
@@ -9135,6 +9974,14 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                         'durationFrames': max(1, js_round(to_number(flt.get('durationFrames'), FPS))),
                         'opacity': normalize_filter_opacity(flt.get('opacity')),
                     })
+
+                if not isinstance(dst_proj.get('texts'), list):
+                    dst_proj['texts'] = []
+                for tc in normalize_text_overlays(src_proj.get('texts')):
+                    new_tc = copy.deepcopy(tc)
+                    new_tc['id'] = generate_id('txt', 5)
+                    new_tc['startFrame'] = max(0, js_round(to_number(tc.get('startFrame'), 0))) + offset_frames
+                    dst_proj['texts'].append(new_tc)
 
                 resolved_t1 = resolve_track1_layout_and_transitions(
                     dst_tracks['track1'],

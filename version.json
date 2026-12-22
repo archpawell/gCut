@@ -1,11 +1,24 @@
 {
-  "version": "1.7.1",
+  "version": "1.8.0",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.8.0",
+      "type": "minor",
+      "date": "2026-12-22",
+      "title": "Text & Titles Over Video (Templates, Animations, Local & Custom Fonts)",
+      "changes": [
+        "Added a dedicated TXT track above the FX line with 5 ready-made templates (Act / Chapter Center Title, Lower Third Location Card, Scrolling Final Credits, End Card, and Custom Free Text) and direct drag-to-position on the preview stage with center guides",
+        "Added 14 appearance and disappearance animations (None, Fade, Slide Left/Right/Up/Down, Wipe, Blur Fade, Zoom In/Out, Pop, Credits Scroll, plus per-frame kinetic Typewriter and Tracking Expand) rendered with exact Canvas2D parity between live preview and FFmpeg export",
+        "Added per-clip Layer Order toggle (Above FX vs Under FX) so titles can either stay crisp above Video FX or blend underneath Fog, Sepia, Black & White, Vignette, VHS, Blur, and other FX filters in both preview and export",
+        "Bundled 6 local offline Latin-only OFL fonts (Montserrat, Cinzel, Playfair Display, Oswald, Fredoka, JetBrains Mono) plus custom .ttf/.otf/.woff2/.woff font upload stored in the local fonts library",
+        "Integrated Undo/Redo, MagSnap drag/trim, duplicate/delete context menu, 24p/48p and 5-minute chunked export caching, and updated the local Material Symbols Rounded icon font to 112 icons"
+      ]
+    },
     {
       "version": "1.7.1",
       "type": "tiny",

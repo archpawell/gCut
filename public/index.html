@@ -11,8 +11,8 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&display=swap"
     rel="stylesheet"
   />
-  <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261221c" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=20261222b" />
+  <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261222c" crossorigin />
+  <link rel="stylesheet" href="/styles.css?v=20261222c" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -30,7 +30,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.7.1</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.8.0</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -192,10 +192,17 @@
                   <video id="videoPlayerA" class="stage-video active" playsinline preload="auto"></video>
                   <video id="videoPlayerB" class="stage-video" playsinline preload="auto"></video>
                   <canvas id="previewBridgeCanvas" class="stage-bridge-canvas hidden"></canvas>
+                  <canvas id="previewTextUnderCanvas" class="preview-text-canvas preview-text-under-canvas hidden" width="1920" height="1080"></canvas>
                 </div>
                 <audio id="sourceAudioPlayer" preload="auto"></audio>
                 <div id="previewFilterOverlay" class="preview-filter-overlay"></div>
                 <canvas id="previewFxCanvas" class="preview-fx-canvas hidden" width="320" height="180"></canvas>
+                <canvas id="previewTextOverCanvas" class="preview-text-canvas preview-text-over-canvas hidden" width="1920" height="1080"></canvas>
+                <div id="previewTextGuides" class="preview-text-guides hidden" aria-hidden="true">
+                  <div class="text-guide-v"></div>
+                  <div class="text-guide-h"></div>
+                  <div id="previewTextSelectionBox" class="text-selection-box hidden"></div>
+                </div>
                 <div id="previewTransitionOverlay" class="preview-transition-overlay"></div>
                 <div id="previewEmptyOverlay" class="preview-empty">
                   <span class="material-symbols-rounded">videocam_off</span>
@@ -298,6 +305,164 @@
             </div>
           </aside>
 
+          <!-- Per-Clip Text & Titles Inspector Panel (swaps with Color panel when a text clip is selected) -->
+          <aside id="textInspectorPanel" class="text-inspector-panel hidden" aria-label="Text Inspector">
+            <div class="cg-header">
+              <div class="cg-title-row">
+                <span class="material-symbols-rounded">title</span>
+                <span class="cg-title">Text</span>
+              </div>
+              <div class="txt-header-actions">
+                <button id="txtDuplicateBtn" type="button" class="btn btn-outlined btn-xs" title="Duplicate Text Clip">Dup</button>
+                <button id="txtCloseBtn" type="button" class="btn btn-outlined btn-xs" title="Back to Color Panel">Done</button>
+              </div>
+            </div>
+
+            <div class="txt-form">
+              <div class="txt-row-2">
+                <label class="txt-field">
+                  <span>Template</span>
+                  <select id="txtTemplateSelect" class="select-sm">
+                    <option value="act_center">Act / Chapter</option>
+                    <option value="lower_third">Lower Third</option>
+                    <option value="credits_scroll">Credits Scroll</option>
+                    <option value="end_card">End Card</option>
+                    <option value="custom">Custom</option>
+                  </select>
+                </label>
+                <div class="txt-field">
+                  <span>Layer vs FX</span>
+                  <div class="txt-seg-group" role="group" aria-label="Text layer order with Video FX">
+                    <button id="txtLayerAboveBtn" type="button" class="txt-seg-btn active" title="Render text above Video FX">Above FX</button>
+                    <button id="txtLayerUnderBtn" type="button" class="txt-seg-btn" title="Render text under Video FX (affected by Fog, Sepia, B&amp;W, Blur, etc.)">Under FX</button>
+                  </div>
+                </div>
+              </div>
+
+              <label class="txt-field">
+                <span id="txtMainLabel">Main Text</span>
+                <textarea id="txtMainInput" class="txt-textarea" rows="2" placeholder="Enter title text..."></textarea>
+              </label>
+              <label id="txtSubWrap" class="txt-field">
+                <span>Subtitle</span>
+                <input id="txtSubInput" type="text" class="txt-input" placeholder="Optional subtitle..." />
+              </label>
+
+              <div class="txt-font-row">
+                <label class="txt-field" style="flex:1;min-width:0;">
+                  <span>Font</span>
+                  <select id="txtFontSelect" class="select-sm"></select>
+                </label>
+                <button id="txtUploadFontBtn" type="button" class="icon-btn icon-btn-sm txt-font-btn" title="Upload Custom Font (.ttf, .otf, .woff2, .woff)">
+                  <span class="material-symbols-rounded">upload_file</span>
+                </button>
+                <button id="txtDeleteFontBtn" type="button" class="icon-btn icon-btn-sm txt-font-btn hidden" title="Delete Selected Custom Font">
+                  <span class="material-symbols-rounded">delete</span>
+                </button>
+                <input id="customFontUploadInput" type="file" accept=".ttf,.otf,.woff2,.woff" class="hidden" />
+              </div>
+
+              <div class="txt-style-row">
+                <select id="txtWeightSelect" class="select-sm" title="Font Weight">
+                  <option value="400">Regular</option>
+                  <option value="600">SemiBold</option>
+                  <option value="700">Bold</option>
+                </select>
+                <button id="txtItalicBtn" type="button" class="txt-mini-toggle" title="Italic">
+                  <span class="material-symbols-rounded">format_italic</span>
+                </button>
+                <button id="txtUppercaseBtn" type="button" class="txt-mini-toggle" title="Uppercase">AA</button>
+                <div class="txt-seg-group txt-align-group" role="group" aria-label="Text align">
+                  <button id="txtAlignLeftBtn" type="button" class="txt-seg-btn" data-align="left" title="Align Left">L</button>
+                  <button id="txtAlignCenterBtn" type="button" class="txt-seg-btn active" data-align="center" title="Align Center">C</button>
+                  <button id="txtAlignRightBtn" type="button" class="txt-seg-btn" data-align="right" title="Align Right">R</button>
+                </div>
+              </div>
+
+              <div class="txt-row-4">
+                <label class="txt-field"><span>Size</span><input id="txtFontSizeInput" type="number" min="12" max="260" step="1" class="txt-num" /></label>
+                <label class="txt-field"><span>Sub</span><input id="txtSubSizeInput" type="number" min="10" max="160" step="1" class="txt-num" /></label>
+                <label class="txt-field"><span>Track</span><input id="txtLetterSpacingInput" type="number" min="-10" max="60" step="0.5" class="txt-num" /></label>
+                <label class="txt-field"><span>Line</span><input id="txtLineHeightInput" type="number" min="0.8" max="3" step="0.05" class="txt-num" /></label>
+              </div>
+
+              <div class="txt-row-3">
+                <label class="txt-field"><span>Color</span><input id="txtColorInput" type="color" class="txt-color" value="#ffffff" /></label>
+                <label class="txt-field">
+                  <span class="txt-check-inline"><input id="txtGradientToggle" type="checkbox" /> Grad</span>
+                  <input id="txtGradientColor2Input" type="color" class="txt-color" value="#d9b56c" />
+                </label>
+                <label class="txt-field"><span>Opacity</span><input id="txtOpacityInput" type="number" min="0" max="100" step="5" class="txt-num" /></label>
+              </div>
+
+              <div class="txt-row-3">
+                <label class="txt-field"><span>Stroke</span><input id="txtStrokeWidthInput" type="number" min="0" max="24" step="0.5" class="txt-num" /></label>
+                <label class="txt-field"><span>S.Col</span><input id="txtStrokeColorInput" type="color" class="txt-color" value="#000000" /></label>
+                <label class="txt-field">
+                  <span class="txt-check-inline"><input id="txtShadowToggle" type="checkbox" /> Shad</span>
+                  <input id="txtShadowBlurInput" type="number" min="0" max="60" step="1" class="txt-num" title="Shadow Blur" />
+                </label>
+              </div>
+
+              <div class="txt-row-3">
+                <label class="txt-field">
+                  <span class="txt-check-inline"><input id="txtBoxToggle" type="checkbox" /> Box</span>
+                  <input id="txtBoxColorInput" type="color" class="txt-color" value="#0e1116" />
+                </label>
+                <label class="txt-field"><span>B.Alpha</span><input id="txtBoxOpacityInput" type="number" min="0" max="100" step="5" class="txt-num" /></label>
+                <label class="txt-field"><span>Radius</span><input id="txtBoxRadiusInput" type="number" min="0" max="80" step="1" class="txt-num" /></label>
+              </div>
+
+              <div class="txt-row-3">
+                <label class="txt-field">
+                  <span class="txt-check-inline"><input id="txtAccentBarToggle" type="checkbox" /> Bar</span>
+                  <input id="txtAccentColorInput" type="color" class="txt-color" value="#f5b942" />
+                </label>
+                <label class="txt-field">
+                  <span class="txt-check-inline"><input id="txtDividerToggle" type="checkbox" /> Line</span>
+                  <span class="txt-mini-muted">Divider</span>
+                </label>
+                <label class="txt-field"><span>Dim %</span><input id="txtDimBackdropInput" type="number" min="0" max="100" step="5" class="txt-num" /></label>
+              </div>
+
+              <div class="txt-row-2">
+                <label class="txt-field"><span>Pos X %</span><input id="txtPosXInput" type="number" min="0" max="100" step="1" class="txt-num" /></label>
+                <label class="txt-field"><span>Pos Y %</span><input id="txtPosYInput" type="number" min="0" max="100" step="1" class="txt-num" /></label>
+              </div>
+              <div class="txt-pos-presets" role="group" aria-label="Quick text position">
+                <button type="button" class="txt-preset-btn" data-pos-x="0.06" data-pos-y="0.12" data-pos-align="left">TL</button>
+                <button type="button" class="txt-preset-btn" data-pos-x="0.5" data-pos-y="0.12" data-pos-align="center">TC</button>
+                <button type="button" class="txt-preset-btn" data-pos-x="0.94" data-pos-y="0.12" data-pos-align="right">TR</button>
+                <button type="button" class="txt-preset-btn" data-pos-x="0.5" data-pos-y="0.5" data-pos-align="center">C</button>
+                <button type="button" class="txt-preset-btn" data-pos-x="0.06" data-pos-y="0.82" data-pos-align="left">BL</button>
+                <button type="button" class="txt-preset-btn" data-pos-x="0.5" data-pos-y="0.82" data-pos-align="center">BC</button>
+                <button type="button" class="txt-preset-btn" data-pos-x="0.94" data-pos-y="0.82" data-pos-align="right">BR</button>
+              </div>
+
+              <div class="txt-row-anim">
+                <label class="txt-field" style="flex:1;">
+                  <span>In Anim</span>
+                  <select id="txtAnimInSelect" class="select-sm"></select>
+                </label>
+                <label class="txt-field" style="width:52px;">
+                  <span>Frames</span>
+                  <input id="txtAnimInFramesInput" type="number" min="0" max="240" step="1" class="txt-num" />
+                </label>
+              </div>
+              <div class="txt-row-anim">
+                <label class="txt-field" style="flex:1;">
+                  <span>Out Anim</span>
+                  <select id="txtAnimOutSelect" class="select-sm"></select>
+                </label>
+                <label class="txt-field" style="width:52px;">
+                  <span>Frames</span>
+                  <input id="txtAnimOutFramesInput" type="number" min="0" max="240" step="1" class="txt-num" />
+                </label>
+              </div>
+              <div id="txtKineticNote" class="txt-kinetic-note hidden">Kinetic animation renders frame-accurate alpha on Export.</div>
+            </div>
+          </aside>
+
           <!-- Stereo L/R Peak VU Meter -->
           <div class="vu-panel" title="Live Stereo Peak / VU Meter">
             <span class="vu-label">VU</span>
@@ -385,6 +550,11 @@
           <button id="trackBtnFx" type="button" class="btn btn-tonal btn-sm btn-add-fx" title="Add Video Filter (Fog, Sepia, Black &amp; White) at playhead">
             <span class="material-symbols-rounded">auto_fix_high</span>
             <span>Add FX</span>
+          </button>
+
+          <button id="trackBtnText" type="button" class="btn btn-tonal btn-sm btn-add-text" title="Add Text / Title Over Video at playhead">
+            <span class="material-symbols-rounded">title</span>
+            <span>Add Text</span>
           </button>
 
           <div class="inspector-empty timeline-selection-hint" id="inspectorEmpty">
@@ -480,6 +650,19 @@
                 <span id="filterOpacityLabel" class="val-readout">100%</span>
               </label>
             </div>
+
+            <!-- Text Clip Quick Toolbar Inspector -->
+            <div id="textBarInspectorGroup" class="inspector-group hidden" title="Edit styling in the Text panel on the right • Drag text directly on preview">
+              <span id="textBarTemplatePill" class="track-pill txt-pill">Act</span>
+              <button id="textBarLayerBtn" type="button" class="btn btn-toggle btn-sm" title="Toggle layer order relative to Video FX">
+                <span class="material-symbols-rounded">layers</span>
+                <span id="textBarLayerLabel">Above FX</span>
+              </button>
+              <button id="textBarDuplicateBtn" type="button" class="btn btn-outlined btn-sm" title="Duplicate Text Clip">
+                <span class="material-symbols-rounded">content_copy</span>
+                <span>Duplicate</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -508,6 +691,9 @@
         <!-- Track Headers -->
         <div class="track-headers">
           <div class="ruler-corner">24fps</div>
+          <div class="track-header track-header-txt">
+            <button id="trackHeaderTxtBtn" type="button" class="track-btn badge-txt" title="Text &amp; Titles Track — Right-click lane to add a title">TXT</button>
+          </div>
           <div class="track-header track-header-fx" aria-hidden="true"></div>
           <div class="track-header track-header-v1">
             <button id="trackBtnV1" type="button" class="track-btn badge-v1" title="Video Track (Magnetic Ripple)">VID</button>
@@ -531,6 +717,9 @@
           <div id="timelineInner" class="timeline-inner">
             <canvas id="timelineRuler" class="timeline-ruler" height="28"></canvas>
 
+            <div id="textLane" class="track-lane track-lane-txt" data-track="texts" title="Text &amp; Titles Track — Left-click to seek • Right-click to add a title">
+              <div class="lane-drop-hint lane-drop-hint-txt">Click Add Text or right-click here to add Titles &amp; Credits</div>
+            </div>
             <div id="filterLane" class="track-lane track-lane-fx" data-track="filters" title="Video Filters Line — Left-click to move playhead • Right-click to add Fog, Sepia, or Black &amp; White">
               <div class="fx-lane-rail"></div>
             </div>
@@ -2040,6 +2229,48 @@
     </defs>
   </svg>
 
-  <script src="/app.js?v=20261222b"></script>
+  <!-- Text Template Picker Popover -->
+  <div id="textMenuPopover" class="text-menu-popover hidden" role="menu" aria-label="Add Text Template">
+    <div class="text-menu-header">Add Text / Title at Playhead</div>
+    <button type="button" class="text-menu-item" data-text-template="act_center">
+      <span class="material-symbols-rounded">title</span>
+      <span><strong>Act / Chapter Title</strong><small>Centered two-line cinematic title</small></span>
+    </button>
+    <button type="button" class="text-menu-item" data-text-template="lower_third">
+      <span class="material-symbols-rounded">label</span>
+      <span><strong>Lower Third / Location</strong><small>Bottom card with accent bar</small></span>
+    </button>
+    <button type="button" class="text-menu-item" data-text-template="credits_scroll">
+      <span class="material-symbols-rounded">history_edu</span>
+      <span><strong>Final Credits (Scroll)</strong><small>Rolling # Sections &amp; Role | Name</small></span>
+    </button>
+    <button type="button" class="text-menu-item" data-text-template="end_card">
+      <span class="material-symbols-rounded">movie_edit</span>
+      <span><strong>End Card</strong><small>Closing card over dimmed video</small></span>
+    </button>
+    <button type="button" class="text-menu-item" data-text-template="custom">
+      <span class="material-symbols-rounded">edit</span>
+      <span><strong>Custom Free Text</strong><small>Drag freely anywhere on preview</small></span>
+    </button>
+  </div>
+
+  <!-- Text Clip Right-Click Context Menu -->
+  <div id="textClipContextMenu" class="fx-context-menu hidden" role="menu" aria-label="Text Clip Actions">
+    <button id="txtCtxDuplicateBtn" type="button" class="fx-ctx-btn">
+      <span class="material-symbols-rounded">content_copy</span>
+      <span>Duplicate Text</span>
+    </button>
+    <button id="txtCtxToggleLayerBtn" type="button" class="fx-ctx-btn">
+      <span class="material-symbols-rounded">layers</span>
+      <span id="txtCtxToggleLayerLabel">Send Under FX</span>
+    </button>
+    <button id="txtCtxDeleteBtn" type="button" class="fx-ctx-btn fx-ctx-delete">
+      <span class="material-symbols-rounded">delete</span>
+      <span>Delete Text</span>
+    </button>
+  </div>
+
+  <script src="/text-renderer.js?v=20261222c"></script>
+  <script src="/app.js?v=20261222c"></script>
 </body>
 </html>

@@ -1,0 +1,60 @@
+{
+  "note": "Bundled Latin-only OFL fonts for gCut Text & Titles Over Video. Zero Cyrillic subsets; 100% offline.",
+  "fonts": [
+    {
+      "id": "montserrat",
+      "label": "Montserrat",
+      "family": "gCut Montserrat",
+      "category": "Clean Sans",
+      "weights": [
+        { "weight": 400, "file": "/fonts/text/montserrat-400.woff2" },
+        { "weight": 700, "file": "/fonts/text/montserrat-700.woff2" }
+      ]
+    },
+    {
+      "id": "cinzel",
+      "label": "Cinzel",
+      "family": "gCut Cinzel",
+      "category": "Epic Cinematic",
+      "weights": [
+        { "weight": 700, "file": "/fonts/text/cinzel-700.woff2" }
+      ]
+    },
+    {
+      "id": "playfair",
+      "label": "Playfair Display",
+      "family": "gCut Playfair Display",
+      "category": "Editorial Serif",
+      "weights": [
+        { "weight": 700, "file": "/fonts/text/playfair-700.woff2" }
+      ]
+    },
+    {
+      "id": "oswald",
+      "label": "Oswald",
+      "family": "gCut Oswald",
+      "category": "Condensed Impact",
+      "weights": [
+        { "weight": 700, "file": "/fonts/text/oswald-700.woff2" }
+      ]
+    },
+    {
+      "id": "fredoka",
+      "label": "Fredoka",
+      "family": "gCut Fredoka",
+      "category": "Playful Cartoon",
+      "weights": [
+        { "weight": 700, "file": "/fonts/text/fredoka-700.woff2" }
+      ]
+    },
+    {
+      "id": "jetbrains-mono",
+      "label": "JetBrains Mono",
+      "family": "gCut JetBrains Mono",
+      "category": "Tech / Location",
+      "weights": [
+        { "weight": 600, "file": "/fonts/text/jetbrains-mono-600.woff2" }
+      ]
+    }
+  ]
+}

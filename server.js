@@ -76,6 +76,19 @@ const aiMorphInflight = new Map();
 
 const MONTAGE_ROOT = path.join(os.homedir(), 'Documents', 'MontageStudio');
 const PROJECTS_ROOT = path.join(MONTAGE_ROOT, 'projects');
+const CUSTOM_FONTS_DIR = path.join(MONTAGE_ROOT, 'fonts');
+const ALLOWED_TEXT_TEMPLATES = new Set(['act_center', 'lower_third', 'credits_scroll', 'end_card', 'custom']);
+const ALLOWED_TEXT_ANIMS = new Set([
+  'none', 'fade', 'slide_left', 'slide_right', 'slide_up', 'slide_down',
+  'wipe', 'blur_fade', 'zoom_in', 'zoom_out', 'pop', 'credits_scroll',
+  'typewriter', 'tracking_expand',
+]);
+const KINETIC_TEXT_ANIMS = new Set(['typewriter', 'tracking_expand']);
+const ALLOWED_TEXT_LAYERS = new Set(['above_fx', 'under_fx']);
+const ALLOWED_TEXT_ALIGNS = new Set(['left', 'center', 'right']);
+const ALLOWED_CUSTOM_FONT_EXTS = new Set(['.ttf', '.otf', '.woff2', '.woff']);
+const MAX_CUSTOM_FONT_BYTES = 12 * 1024 * 1024;
+const RE_SAFE_TEXT_ASSET_HASH = /^txta_[0-9a-f]{8,32}$/;
 const DOWNLOADS_DIR = path.join(os.homedir(), 'Downloads');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -97,7 +110,7 @@ function syncAssetToPublic(filename) {
 fs.mkdirSync(PROJECTS_ROOT, { recursive: true });
 syncAssetToPublic('magnet.png');
 
-app.use(express.json({ limit: '25mb' }));
+app.use(express.json({ limit: '64mb' }));
 app.use(
   express.static(PUBLIC_DIR, {
     etag: false,
@@ -1248,6 +1261,7 @@ function getProjectPaths(projectId) {
     sourcesDir: path.join(root, 'sources'),
     cacheDir: path.join(root, 'cache'),
     exportChunksDir: path.join(root, 'cache', 'export_chunks'),
+    textAssetsDir: path.join(root, 'cache', 'text_assets'),
     exportsDir: path.join(root, 'exports'),
   };
 }
@@ -1257,6 +1271,7 @@ function ensureProjectDirs(pathsObj) {
   fs.mkdirSync(pathsObj.sourcesDir, { recursive: true });
   fs.mkdirSync(pathsObj.cacheDir, { recursive: true });
   fs.mkdirSync(pathsObj.exportChunksDir, { recursive: true });
+  if (pathsObj.textAssetsDir) fs.mkdirSync(pathsObj.textAssetsDir, { recursive: true });
   fs.mkdirSync(pathsObj.exportsDir, { recursive: true });
 }
 
@@ -2059,7 +2074,229 @@ function normalizeProjectData(project) {
         })
     : [];
   project.filters = normalizeVideoFilters(project.filters);
+  project.texts = normalizeTextOverlays(project.texts);
   return project;
+}
+
+function sanitizeTextColor(val, fallback) {
+  if (typeof val !== 'string') return fallback;
+  const s = val.trim();
+  if (/^#[0-9a-fA-F]{3,8}$/.test(s)) return s;
+  if (/^rgba?\([0-9\s.,%]+\)$/.test(s)) return s;
+  return fallback;
+}
+
+function clampFloat(val, lo, hi, fallback) {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(lo, Math.min(hi, n));
+}
+
+function isKineticTextOverlay(tc) {
+  if (!tc || typeof tc !== 'object' || tc.template === 'credits_scroll') return false;
+  return KINETIC_TEXT_ANIMS.has(tc.animIn) || KINETIC_TEXT_ANIMS.has(tc.animOut);
+}
+
+function normalizeTextOverlays(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rawTpl = String(item.template || 'custom').trim().toLowerCase();
+    const tpl = ALLOWED_TEXT_TEMPLATES.has(rawTpl) ? rawTpl : 'custom';
+    const tid = (typeof item.id === 'string' && item.id.trim().slice(0, 80)) || `txt_${crypto.randomBytes(5).toString('hex')}`;
+    const startF = Math.max(0, Math.round(Number(item.startFrame) || 0));
+    const durF = Math.max(2, Math.round(Number.isFinite(Number(item.durationFrames)) ? Number(item.durationFrames) : 96));
+    const maxAnim = Math.max(0, Math.floor(durF / 2));
+
+    let animIn = String(item.animIn || 'fade').trim().toLowerCase();
+    let animOut = String(item.animOut || 'fade').trim().toLowerCase();
+    if (!ALLOWED_TEXT_ANIMS.has(animIn)) animIn = 'fade';
+    if (!ALLOWED_TEXT_ANIMS.has(animOut)) animOut = 'fade';
+    if (tpl === 'credits_scroll') {
+      animIn = 'credits_scroll';
+      animOut = 'none';
+    } else if (animIn === 'credits_scroll') {
+      animIn = 'fade';
+    }
+    if (animOut === 'credits_scroll') animOut = 'none';
+
+    const animInF = tpl === 'credits_scroll' || animIn === 'none'
+      ? 0
+      : Math.max(0, Math.min(maxAnim, Math.round(Number.isFinite(Number(item.animInFrames)) ? Number(item.animInFrames) : 14)));
+    const animOutF = tpl === 'credits_scroll' || animOut === 'none'
+      ? 0
+      : Math.max(0, Math.min(maxAnim, Math.round(Number.isFinite(Number(item.animOutFrames)) ? Number(item.animOutFrames) : 14)));
+
+    const rawLayer = String(item.layer || 'above_fx').trim().toLowerCase();
+    const layer = ALLOWED_TEXT_LAYERS.has(rawLayer) ? rawLayer : 'above_fx';
+    const rawAlign = String(item.align || 'center').trim().toLowerCase();
+    const align = ALLOWED_TEXT_ALIGNS.has(rawAlign) ? rawAlign : 'center';
+
+    const entry = {
+      id: tid,
+      template: tpl,
+      startFrame: startF,
+      durationFrames: durF,
+      text: typeof item.text === 'string' ? item.text.slice(0, 4000) : '',
+      subtext: typeof item.subtext === 'string' ? item.subtext.slice(0, 1000) : '',
+      fontFamily: String(item.fontFamily || 'gCut Montserrat').trim().slice(0, 120) || 'gCut Montserrat',
+      fontWeight: Math.max(100, Math.min(900, Math.round(Number(item.fontWeight) || 700))),
+      italic: Boolean(item.italic),
+      uppercase: Boolean(item.uppercase),
+      fontSize: Math.max(12, Math.min(260, Math.round(Number(item.fontSize) || 60))),
+      subSize: Math.max(10, Math.min(160, Math.round(Number(item.subSize) || 26))),
+      letterSpacing: Math.round(clampFloat(item.letterSpacing, -10, 60, 0) * 10) / 10,
+      lineHeight: Math.round(clampFloat(item.lineHeight, 0.8, 3.0, 1.25) * 100) / 100,
+      align,
+      color: sanitizeTextColor(item.color, '#ffffff'),
+      gradientEnabled: Boolean(item.gradientEnabled),
+      gradientColor2: sanitizeTextColor(item.gradientColor2, '#d9b56c'),
+      gradientAngle: Math.max(0, Math.min(360, Math.round(Number(item.gradientAngle) || 90))),
+      opacity: Math.round(clampFloat(item.opacity, 0, 1, 1) * 100) / 100,
+      strokeWidth: Math.round(clampFloat(item.strokeWidth, 0, 24, 0) * 10) / 10,
+      strokeColor: sanitizeTextColor(item.strokeColor, '#000000'),
+      shadowEnabled: item.shadowEnabled === undefined ? true : Boolean(item.shadowEnabled),
+      shadowColor: sanitizeTextColor(item.shadowColor, 'rgba(0,0,0,0.65)'),
+      shadowBlur: Math.max(0, Math.min(60, Math.round(Number.isFinite(Number(item.shadowBlur)) ? Number(item.shadowBlur) : 12))),
+      shadowOffsetX: Math.max(-40, Math.min(40, Math.round(Number(item.shadowOffsetX) || 0))),
+      shadowOffsetY: Math.max(-40, Math.min(40, Math.round(Number.isFinite(Number(item.shadowOffsetY)) ? Number(item.shadowOffsetY) : 3))),
+      boxEnabled: Boolean(item.boxEnabled),
+      boxColor: sanitizeTextColor(item.boxColor, '#0e1116'),
+      boxOpacity: Math.round(clampFloat(item.boxOpacity, 0, 1, 0.7) * 100) / 100,
+      boxPadding: Math.max(0, Math.min(80, Math.round(Number.isFinite(Number(item.boxPadding)) ? Number(item.boxPadding) : 16))),
+      boxRadius: Math.max(0, Math.min(80, Math.round(Number.isFinite(Number(item.boxRadius)) ? Number(item.boxRadius) : 10))),
+      accentBar: Boolean(item.accentBar),
+      accentColor: sanitizeTextColor(item.accentColor, '#f5b942'),
+      divider: Boolean(item.divider),
+      dimBackdrop: Math.round(clampFloat(item.dimBackdrop, 0, 1, 0) * 100) / 100,
+      x: Math.round(clampFloat(item.x, 0, 1, 0.5) * 10000) / 10000,
+      y: Math.round(clampFloat(item.y, 0, 1, 0.5) * 10000) / 10000,
+      layer,
+      animIn,
+      animOut,
+      animInFrames: animInF,
+      animOutFrames: animOutF,
+    };
+    if (typeof item.assetHash === 'string' && RE_SAFE_TEXT_ASSET_HASH.test(item.assetHash.trim())) {
+      entry.assetHash = item.assetHash.trim();
+    }
+    if (typeof item.assetPath === 'string' && item.assetPath.trim()) {
+      entry.assetPath = item.assetPath.trim();
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+function computeTextAssetKeyServer(tc, width, height, fps) {
+  const kinetic = isKineticTextOverlay(tc);
+  const payload = {
+    v: 1,
+    w: Math.round(Number(width) || 1920),
+    h: Math.round(Number(height) || 1080),
+    template: tc.template,
+    text: tc.text,
+    subtext: tc.subtext,
+    fontFamily: tc.fontFamily,
+    fontWeight: tc.fontWeight,
+    italic: Boolean(tc.italic),
+    uppercase: Boolean(tc.uppercase),
+    fontSize: tc.fontSize,
+    subSize: tc.subSize,
+    letterSpacing: tc.letterSpacing,
+    lineHeight: tc.lineHeight,
+    align: tc.align,
+    color: tc.color,
+    gradientEnabled: Boolean(tc.gradientEnabled),
+    gradientColor2: tc.gradientColor2,
+    gradientAngle: tc.gradientAngle,
+    opacity: tc.opacity,
+    strokeWidth: tc.strokeWidth,
+    strokeColor: tc.strokeColor,
+    shadowEnabled: Boolean(tc.shadowEnabled),
+    shadowColor: tc.shadowColor,
+    shadowBlur: tc.shadowBlur,
+    shadowOffsetX: tc.shadowOffsetX,
+    shadowOffsetY: tc.shadowOffsetY,
+    boxEnabled: Boolean(tc.boxEnabled),
+    boxColor: tc.boxColor,
+    boxOpacity: tc.boxOpacity,
+    boxPadding: tc.boxPadding,
+    boxRadius: tc.boxRadius,
+    accentBar: Boolean(tc.accentBar),
+    accentColor: tc.accentColor,
+    divider: Boolean(tc.divider),
+    dimBackdrop: tc.dimBackdrop,
+    x: tc.x,
+    y: tc.y,
+  };
+  if (kinetic) {
+    payload.fps = Math.round(Number(fps) || 24);
+    payload.animIn = tc.animIn;
+    payload.animOut = tc.animOut;
+    payload.animInFrames = tc.animInFrames;
+    payload.animOutFrames = tc.animOutFrames;
+    payload.durationFrames = tc.durationFrames;
+  }
+  return crypto.createHash('sha256').update(canonicalJsonStringify(payload), 'utf8').digest('hex').slice(0, 24);
+}
+
+function validateCustomFontBytes(ext, buf) {
+  if (!buf || buf.length < 16 || buf.length > MAX_CUSTOM_FONT_BYTES) return false;
+  const m = buf.slice(0, 4).toString('latin1');
+  if (ext === '.woff2') return m === 'wOF2';
+  if (ext === '.woff') return m === 'wOFF';
+  if (ext === '.otf') return m === 'OTTO';
+  if (ext === '.ttf') {
+    return (buf[0] === 0 && buf[1] === 1 && buf[2] === 0 && buf[3] === 0) || m === 'true' || m === 'typ1';
+  }
+  return false;
+}
+
+function customFontMime(ext) {
+  return ({ '.woff2': 'font/woff2', '.woff': 'font/woff', '.otf': 'font/otf', '.ttf': 'font/ttf' })[ext] || 'application/octet-stream';
+}
+
+function listCustomFonts() {
+  fs.mkdirSync(CUSTOM_FONTS_DIR, { recursive: true });
+  const entries = fs.readdirSync(CUSTOM_FONTS_DIR).sort();
+  const out = [];
+  for (const entry of entries) {
+    if (entry.startsWith('.')) continue;
+    const full = path.join(CUSTOM_FONTS_DIR, entry);
+    let st;
+    try { st = fs.statSync(full); } catch (_) { continue; }
+    if (!st.isFile()) continue;
+    const ext = path.extname(entry).toLowerCase();
+    if (!ALLOWED_CUSTOM_FONT_EXTS.has(ext)) continue;
+    const stem = path.basename(entry, ext);
+    const label = stem.replace(/[_-]+/g, ' ').trim() || stem;
+    out.push({
+      id: 'custom_' + stem.replace(/[^a-zA-Z0-9]+/g, '_').toLowerCase(),
+      label,
+      family: 'gCut Custom ' + label,
+      filename: entry,
+      format: ext.slice(1),
+      url: '/api/fonts/file/' + encodeURIComponent(entry),
+      sizeBytes: st.size,
+    });
+  }
+  return out;
+}
+
+function resolveTextAssetPath(tc, textAssetsDir) {
+  if (tc && typeof tc.assetPath === 'string' && fs.existsSync(tc.assetPath)) return tc.assetPath;
+  const ah = tc && tc.assetHash ? String(tc.assetHash) : '';
+  if (!textAssetsDir || !ah || !RE_SAFE_TEXT_ASSET_HASH.test(ah)) return null;
+  const ext = isKineticTextOverlay(tc) ? '.mov' : '.png';
+  const candidate = path.join(textAssetsDir, `${ah}${ext}`);
+  try {
+    const st = fs.statSync(candidate);
+    if (st.isFile() && st.size > 0) return candidate;
+  } catch (_) {}
+  return null;
 }
 
 function computeTrack1DurationFrames(track1, transitions = []) {
@@ -2093,6 +2330,7 @@ function makeDefaultProject(id, name, targetFps = 24, interpolationEngine = 'ffm
     },
     transitions: [],
     filters: [],
+    texts: [],
   };
 }
 
@@ -2872,7 +3110,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.7.1',
+    version: '1.8.0',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -2880,7 +3118,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.7.1').replace(/^v/i, '').trim() || '1.7.1';
+        const version = String(data.version || '1.8.0').replace(/^v/i, '').trim() || '1.8.0';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -3943,6 +4181,7 @@ app.put('/api/projects/:id', (req, res) => {
       } : existing.tracks,
       transitions: Array.isArray(payload.transitions) ? payload.transitions : (existing.transitions || []),
       filters: Array.isArray(payload.filters) ? payload.filters : (existing.filters || []),
+      texts: Array.isArray(payload.texts) ? payload.texts : (existing.texts || []),
       trackMuted: normalizeTrackMuted(
         payload.trackMuted && typeof payload.trackMuted === 'object' ? payload.trackMuted : existing.trackMuted
       ),
@@ -4349,6 +4588,14 @@ app.post('/api/projects/:id/merge-into', (req, res) => {
         durationFrames: durF,
         opacity: normalizeFilterOpacity(flt.opacity),
       });
+    }
+
+    if (!Array.isArray(dstProj.texts)) dstProj.texts = [];
+    for (const tc of normalizeTextOverlays(srcProj.texts)) {
+      const newTc = JSON.parse(JSON.stringify(tc));
+      newTc.id = `txt_${crypto.randomBytes(5).toString('hex')}`;
+      newTc.startFrame = Math.max(0, Math.round(Number(tc.startFrame) || 0)) + offsetFrames;
+      dstProj.texts.push(newTc);
     }
 
     const resolvedT1 = resolveTrack1LayoutAndTransitions(dstTracks.track1, dstProj.transitions || []);
@@ -5931,6 +6178,203 @@ async function ensureAiMorphBridge({
   }
 }
 
+app.get('/api/fonts', (req, res) => {
+  try {
+    res.json({ fonts: listCustomFonts() });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/fonts/file/:filename', (req, res) => {
+  const filename = String(req.params.filename || '');
+  const safeName = path.basename(filename.trim());
+  if (!safeName || safeName !== filename || safeName.startsWith('.')) {
+    return res.status(400).send('Invalid font filename');
+  }
+  const ext = path.extname(safeName).toLowerCase();
+  if (!ALLOWED_CUSTOM_FONT_EXTS.has(ext)) return res.status(404).send('Font not found');
+  const fontsReal = path.resolve(CUSTOM_FONTS_DIR);
+  const full = path.resolve(fontsReal, safeName);
+  if (!full.startsWith(fontsReal + path.sep) || !fs.existsSync(full)) return res.status(404).send('Font not found');
+  res.setHeader('Content-Type', customFontMime(ext));
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.sendFile(full);
+});
+
+app.post('/api/fonts/upload', (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawName = String(body.filename || '').trim();
+    let rawB64 = String(body.dataBase64 || '').trim();
+    if (!rawName || !rawB64) return res.status(400).json({ error: 'filename and dataBase64 are required' });
+    if (rawB64.startsWith('data:') && rawB64.includes(',')) rawB64 = rawB64.split(',', 2)[1];
+    const base = path.basename(rawName);
+    const ext = path.extname(base).toLowerCase();
+    if (!ALLOWED_CUSTOM_FONT_EXTS.has(ext)) {
+      return res.status(400).json({ error: 'Unsupported font extension. Use .ttf, .otf, .woff2, or .woff' });
+    }
+    const stem = path.basename(base, ext).replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 60) || 'custom_font';
+    const safeName = stem + ext;
+    const buf = Buffer.from(rawB64, 'base64');
+    if (!validateCustomFontBytes(ext, buf)) {
+      return res.status(400).json({ error: 'Invalid font file data or exceeds 12 MB limit' });
+    }
+    fs.mkdirSync(CUSTOM_FONTS_DIR, { recursive: true });
+    const dest = path.join(CUSTOM_FONTS_DIR, safeName);
+    const tmp = dest + '.tmp';
+    fs.writeFileSync(tmp, buf);
+    fs.renameSync(tmp, dest);
+    const label = stem.replace(/[_-]+/g, ' ').trim() || stem;
+    res.json({
+      font: {
+        id: 'custom_' + stem.toLowerCase(),
+        label,
+        family: 'gCut Custom ' + label,
+        filename: safeName,
+        format: ext.slice(1),
+        url: '/api/fonts/file/' + encodeURIComponent(safeName),
+        sizeBytes: buf.length,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/fonts/:filename', (req, res) => {
+  const filename = String(req.params.filename || '');
+  const safeName = path.basename(filename.trim());
+  if (!safeName || safeName !== filename || safeName.startsWith('.')) {
+    return res.status(400).json({ error: 'Invalid font filename' });
+  }
+  const ext = path.extname(safeName).toLowerCase();
+  if (!ALLOWED_CUSTOM_FONT_EXTS.has(ext)) return res.status(404).json({ error: 'Font not found' });
+  const fontsReal = path.resolve(CUSTOM_FONTS_DIR);
+  const full = path.resolve(fontsReal, safeName);
+  if (!full.startsWith(fontsReal + path.sep) || !fs.existsSync(full)) return res.status(404).json({ error: 'Font not found' });
+  try {
+    fs.unlinkSync(full);
+    res.json({ deleted: safeName });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/projects/:id/text-assets/check', (req, res) => {
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj || !fs.existsSync(pathsObj.jsonFile)) return res.status(404).json({ error: 'Project not found' });
+  ensureProjectDirs(pathsObj);
+  const hashes = Array.isArray(req.body?.hashes) ? req.body.hashes : [];
+  const existing = {};
+  for (const h of hashes) {
+    if (typeof h !== 'string' || !RE_SAFE_TEXT_ASSET_HASH.test(h)) continue;
+    const movP = path.join(pathsObj.textAssetsDir, `${h}.mov`);
+    const pngP = path.join(pathsObj.textAssetsDir, `${h}.png`);
+    if (fs.existsSync(movP) && fs.statSync(movP).size > 0) existing[h] = 'mov';
+    else if (fs.existsSync(pngP) && fs.statSync(pngP).size > 0) existing[h] = 'png';
+  }
+  res.json({ existing });
+});
+
+app.post('/api/projects/:id/text-assets', (req, res) => {
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj || !fs.existsSync(pathsObj.jsonFile)) return res.status(404).json({ error: 'Project not found' });
+  ensureProjectDirs(pathsObj);
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const assetHash = String(body.assetHash || '').trim();
+    const mode = String(body.mode || 'static').trim().toLowerCase();
+    const fps = Number(body.fps) === 48 ? 48 : 24;
+    if (!RE_SAFE_TEXT_ASSET_HASH.test(assetHash)) return res.status(400).json({ error: 'Invalid assetHash' });
+
+    const decodePng = (val) => {
+      let s = String(val || '').trim();
+      if (s.startsWith('data:') && s.includes(',')) s = s.split(',', 2)[1];
+      const buf = Buffer.from(s, 'base64');
+      if (buf.length < 24 || buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) {
+        throw new Error('Invalid PNG image payload');
+      }
+      return buf;
+    };
+
+    const tdir = pathsObj.textAssetsDir;
+    if (mode === 'static' || mode === 'credits_scroll') {
+      const buf = decodePng(body.pngBase64);
+      const dest = path.join(tdir, `${assetHash}.png`);
+      const tmp = dest + '.tmp';
+      fs.writeFileSync(tmp, buf);
+      fs.renameSync(tmp, dest);
+      return res.json({ assetHash, kind: 'png', sizeBytes: buf.length });
+    }
+
+    if (mode === 'kinetic') {
+      if (!ffmpegPath) return res.status(503).json({ error: 'FFmpeg is required to bake kinetic text assets' });
+      const introList = Array.isArray(body.introFrames) ? body.introFrames : [];
+      const outroList = Array.isArray(body.outroFrames) ? body.outroFrames : [];
+      const midB64 = body.midPngBase64;
+      const totalFrames = Math.max(1, Math.round(Number(body.totalFrames) || (introList.length + outroList.length)));
+      const midCount = Math.max(0, totalFrames - introList.length - outroList.length);
+      if (!introList.length && !outroList.length && !midB64) {
+        return res.status(400).json({ error: 'Kinetic text asset has no frames' });
+      }
+      const tmpDir = fs.mkdtempSync(path.join(tdir, 'gcut_ktxt_'));
+      const destMov = path.join(tdir, `${assetHash}.mov`);
+      const tmpMov = destMov + '.tmp.mov';
+      try {
+        const lines = [];
+        const frameDur = 1 / fps;
+        const esc = (p) => p.replace(/\\/g, '/').replace(/'/g, "'\\''");
+        introList.forEach((b64, i) => {
+          const fp = path.join(tmpDir, `in_${String(i).padStart(5, '0')}.png`);
+          fs.writeFileSync(fp, decodePng(b64));
+          lines.push(`file '${esc(fp)}'\nduration ${frameDur.toFixed(8)}\n`);
+        });
+        if (midB64 && midCount > 0) {
+          const mp = path.join(tmpDir, 'mid.png');
+          fs.writeFileSync(mp, decodePng(midB64));
+          lines.push(`file '${esc(mp)}'\nduration ${(midCount * frameDur).toFixed(8)}\n`);
+        }
+        let lastPath = null;
+        outroList.forEach((b64, i) => {
+          const fp = path.join(tmpDir, `out_${String(i).padStart(5, '0')}.png`);
+          fs.writeFileSync(fp, decodePng(b64));
+          lines.push(`file '${esc(fp)}'\nduration ${frameDur.toFixed(8)}\n`);
+          lastPath = esc(fp);
+        });
+        if (!lastPath) {
+          if (midB64 && midCount > 0) lastPath = esc(path.join(tmpDir, 'mid.png'));
+          else if (introList.length) lastPath = esc(path.join(tmpDir, `in_${String(introList.length - 1).padStart(5, '0')}.png`));
+        }
+        if (lastPath) lines.push(`file '${lastPath}'\n`);
+        const listFile = path.join(tmpDir, 'list.txt');
+        fs.writeFileSync(listFile, lines.join(''), 'utf8');
+        const args = [
+          '-hide_banner', '-loglevel', 'error', '-y',
+          '-f', 'concat', '-safe', '0', '-i', listFile,
+          '-vf', `fps=${fps},format=rgba`,
+          '-frames:v', String(totalFrames),
+          '-c:v', 'png', '-pix_fmt', 'rgba', '-r', String(fps),
+          tmpMov,
+        ];
+        const r = spawnSync(ffmpegPath, args, { encoding: 'utf8', timeout: 180000 });
+        if (r.status !== 0 || !fs.existsSync(tmpMov)) {
+          throw new Error(String(r.stderr || 'FFmpeg kinetic text bake failed').trim().slice(-400));
+        }
+        fs.renameSync(tmpMov, destMov);
+        return res.json({ assetHash, kind: 'mov', sizeBytes: fs.statSync(destMov).size });
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        if (fs.existsSync(tmpMov)) { try { fs.unlinkSync(tmpMov); } catch (_) {} }
+      }
+    }
+
+    res.status(400).json({ error: 'Unsupported text asset mode' });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 app.post('/api/projects/:id/transitions/ai-morph', async (req, res) => {
   if (!ffmpegPath) return res.status(400).json({ error: 'FFmpeg not found. Install via: brew install ffmpeg' });
   const pathsObj = getProjectPaths(req.params.id);
@@ -6619,7 +7063,26 @@ function sliceFiltersForWindow(normFilters, windowStartFrame, windowEndFrame) {
   return localFilters;
 }
 
-function computeExportChunkHash(encodingSig, chunkDurationFrames, chunkClips, chunkTransitions, localFilters, localAudioJobs) {
+function sliceTextsForWindow(normTexts, windowStartFrame, windowEndFrame, textAssetsDir, outW, outH, outFps) {
+  const chunkFrames = Math.max(1, windowEndFrame - windowStartFrame);
+  const out = [];
+  for (const tc of normTexts || []) {
+    if ((Number(tc.opacity) ?? 1) <= 0.001) continue;
+    const sRaw = tc.startFrame;
+    const eRaw = tc.startFrame + tc.durationFrames;
+    const sF = Math.max(0, sRaw - windowStartFrame);
+    const eF = Math.min(chunkFrames, eRaw - windowStartFrame);
+    if (eF <= sF) continue;
+    const item = { ...tc, startFrame: sF, endFrame: eF, origStartFrame: sRaw - windowStartFrame, origDurationFrames: Math.max(2, tc.durationFrames) };
+    const rp = resolveTextAssetPath(tc, textAssetsDir);
+    if (rp) item.assetPath = rp;
+    item.sigKey = computeTextAssetKeyServer(tc, outW || 1920, outH || 1080, outFps || 24);
+    out.push(item);
+  }
+  return out;
+}
+
+function computeExportChunkHash(encodingSig, chunkDurationFrames, chunkClips, chunkTransitions, localFilters, localAudioJobs, localTexts = []) {
   const videoSig = chunkClips.map((c) => {
     const srcPath = c.source?.path || '';
     return {
@@ -6689,6 +7152,22 @@ function computeExportChunkHash(encodingSig, chunkDurationFrames, chunkClips, ch
     };
   });
 
+  const textsSig = (localTexts || []).map((tc) => ({
+    sigKey: tc.sigKey || '',
+    assetHash: tc.assetHash || '',
+    assetStat: tc.assetPath ? getFileStatSig(tc.assetPath) : null,
+    layer: tc.layer || 'above_fx',
+    animIn: tc.animIn || 'none',
+    animOut: tc.animOut || 'none',
+    animInFrames: tc.animInFrames || 0,
+    animOutFrames: tc.animOutFrames || 0,
+    startFrame: tc.startFrame,
+    endFrame: tc.endFrame,
+    origStartFrame: tc.origStartFrame !== undefined ? tc.origStartFrame : tc.startFrame,
+    origDurationFrames: tc.origDurationFrames !== undefined ? tc.origDurationFrames : Math.max(2, tc.endFrame - tc.startFrame),
+    dimBackdrop: tc.dimBackdrop || 0,
+  }));
+
   const payload = {
     encoding: encodingSig,
     durationFrames: chunkDurationFrames,
@@ -6696,6 +7175,7 @@ function computeExportChunkHash(encodingSig, chunkDurationFrames, chunkClips, ch
     transitions: transSig,
     filters: filtersSig,
     audio: audioSig,
+    texts: textsSig,
   };
   return crypto.createHash('sha256').update(canonicalJsonStringify(payload), 'utf8').digest('hex').slice(0, 24);
 }
@@ -6714,6 +7194,7 @@ function buildSegmentFfmpegSpec({
   videoCodecArgs,
   audioBitrate,
   mode = 'final_mp4',
+  localTexts = [],
 }) {
   const samplesPerFrame = Math.floor(SAMPLE_RATE / FPS);
   const chunkSamples = Math.max(1, chunkDurationFrames * samplesPerFrame);
@@ -6761,6 +7242,17 @@ function buildSegmentFfmpegSpec({
     }
     return t;
   });
+
+  const txtEntries = [];
+  for (const tc of localTexts || []) {
+    const ap = tc.assetPath || '';
+    if (!ap || !fs.existsSync(ap)) continue;
+    const tcCopy = { ...tc };
+    const idx = ensureInput(`text::${tcCopy.assetHash || ap}`, ap);
+    tcCopy.textInputIdx = idx;
+    videoUseCount.set(idx, (videoUseCount.get(idx) || 0) + 1);
+    txtEntries.push(tcCopy);
+  }
 
   const filterLines = [];
   const videoPadCursor = new Map();
@@ -7089,7 +7581,8 @@ function buildSegmentFfmpegSpec({
   }
   const hasAnyFilter =
     blurIoSegments.length > 0 || Object.values(filterByOp).some((m) => m.size > 0);
-  const vConcatOut = hasAnyFilter ? '[vout_raw]' : '[vout]';
+  const hasAnyText = txtEntries.length > 0;
+  const vConcatOut = hasAnyFilter || hasAnyText ? '[vout_raw]' : '[vout]';
 
   if (vConcatPads.length === 1) {
     filterLines.push(`${vConcatPads[0]}null${vConcatOut}`);
@@ -7097,6 +7590,7 @@ function buildSegmentFfmpegSpec({
     filterLines.push(`${vConcatPads.join('')}concat=n=${vConcatPads.length}:v=1:a=0${vConcatOut}`);
   }
 
+  const fxStages = [];
   if (hasAnyFilter) {
     const fxChain = [];
     for (const [op, exprs] of filterByOp.sepia.entries()) {
@@ -7180,7 +7674,6 @@ function buildSegmentFfmpegSpec({
       );
     }
 
-    const fxStages = [];
     if (fxChain.length > 0) {
       const chainStr = fxChain.join(',');
       fxStages.push((inp, outp) => filterLines.push(`[${inp}]${chainStr},format=yuv420p[${outp}]`));
@@ -7333,9 +7826,181 @@ function buildSegmentFfmpegSpec({
       });
     });
 
+  }
+
+  if (hasAnyFilter || hasAnyText) {
+    const makeTextStage = (tc, idxT) => (inp, outp) => {
+      const tInPad = nextVideoPad(tc.textInputIdx);
+      const sF = Math.max(0, Math.round(tc.startFrame));
+      const eF = Math.min(chunkDurationFrames, Math.round(tc.endFrame));
+      const t0 = sF / FPS;
+      const t1 = Math.max(t0 + 0.001, (eF - 0.05) / FPS);
+      const origSF = tc.origStartFrame !== undefined ? Math.round(tc.origStartFrame) : sF;
+      const origDF = Math.max(2, tc.origDurationFrames !== undefined ? Math.round(tc.origDurationFrames) : eF - sF);
+      const to0 = origSF / FPS;
+      const origDur = origDF / FPS;
+      const skipSec = Math.max(0, -to0);
+      const segDur = Math.max(0.04, (eF - sF) / FPS);
+      const nOut = Math.max(1, Math.ceil(segDur * outFps));
+      const loopCnt = Math.max(0, nOut - 1);
+      const inSec = Math.min(origDur / 2, Math.max(0, Number(tc.animInFrames || 0) / FPS));
+      const outSec = Math.min(origDur / 2, Math.max(0, Number(tc.animOutFrames || 0) / FPS));
+      const animIn = String(tc.animIn || 'none');
+      const animOut = String(tc.animOut || 'none');
+      const tpl = String(tc.template || 'custom');
+      const dimB = Math.max(0, Math.min(1, Number(tc.dimBackdrop || 0)));
+      const enableExpr = `between(t,${t0.toFixed(6)},${t1.toFixed(6)})`;
+
+      let basePad = inp;
+      if (dimB > 0.005) {
+        const dimPad = `vtxt_dim_${idxT}`;
+        filterLines.push(`[${inp}]drawbox=c=black@${dimB.toFixed(3)}:t=fill:enable='${enableExpr}'[${dimPad}]`);
+        basePad = dimPad;
+      }
+
+      if (tpl === 'credits_scroll') {
+        const tr = `vtxt_r_${idxT}`;
+        if (loopCnt > 0) {
+          filterLines.push(`${tInPad}format=rgba,loop=loop=${loopCnt}:size=1:start=0,setpts=N/(${outFps}*TB)+${t0.toFixed(6)}/TB[${tr}]`);
+        } else {
+          filterLines.push(`${tInPad}format=rgba,setpts=PTS-STARTPTS+${t0.toFixed(6)}/TB[${tr}]`);
+        }
+        filterLines.push(`[${basePad}][${tr}]overlay=x=0:y='H-(H+h)*clip((t-(${to0.toFixed(6)}))/${origDur.toFixed(6)},0,1)':eof_action=pass:enable='${enableExpr}',format=yuv420p[${outp}]`);
+        return;
+      }
+
+      if (isKineticTextOverlay(tc)) {
+        const tr = `vtxt_r_${idxT}`;
+        const trimStr = skipSec > 0.001 ? `trim=start=${skipSec.toFixed(6)}:duration=${segDur.toFixed(6)}` : `trim=duration=${segDur.toFixed(6)}`;
+        filterLines.push(`${tInPad}fps=${outFps},format=rgba,${trimStr},setpts=PTS-STARTPTS+${t0.toFixed(6)}/TB[${tr}]`);
+        filterLines.push(`[${basePad}][${tr}]overlay=x=0:y=0:eof_action=pass:enable='${enableExpr}',format=yuv420p[${outp}]`);
+        return;
+      }
+
+      let curT = `vtxt_l0_${idxT}`;
+      if (loopCnt > 0) {
+        filterLines.push(`${tInPad}format=rgba,loop=loop=${loopCnt}:size=1:start=0,setpts=N/(${outFps}*TB)+${skipSec.toFixed(6)}/TB[${curT}]`);
+      } else {
+        filterLines.push(`${tInPad}format=rgba,setpts=PTS-STARTPTS+${skipSec.toFixed(6)}/TB[${curT}]`);
+      }
+
+      const hasIn = animIn !== 'none' && inSec > 0.001;
+      const hasOut = animOut !== 'none' && outSec > 0.001;
+      const dOutSt = Math.max(0, origDur - outSec);
+
+      if ((hasIn && animIn === 'wipe') || (hasOut && animOut === 'wipe')) {
+        const wt = [];
+        const wEdge = [];
+        if (hasIn && animIn === 'wipe') {
+          wt.push(`(1-pow(1-clip(T/${inSec.toFixed(6)},0,1),3))`);
+          wEdge.push(`lt(t,${inSec.toFixed(6)})`);
+        }
+        if (hasOut && animOut === 'wipe') {
+          wt.push(`(1-pow(1-clip((${origDur.toFixed(6)}-T)/${outSec.toFixed(6)},0,1),3))`);
+          wEdge.push(`gt(t,${dOutSt.toFixed(6)})`);
+        }
+        const wExpr = wt.length === 1 ? wt[0] : `min(${wt[0]},${wt[1]})`;
+        const wEn = wEdge.join('+');
+        const wc = `vtxt_wc_${idxT}`, wa = `vtxt_wa_${idxT}`, wm = `vtxt_wm_${idxT}`, wn = `vtxt_wn_${idxT}`;
+        filterLines.push(`[${curT}]split=2[${wc}][${wa}]`);
+        filterLines.push(`[${wa}]alphaextract,geq=lum='p(X,Y)*if(lte(X/W,${wExpr}),1,0)':enable='${wEn}'[${wm}]`);
+        filterLines.push(`[${wc}][${wm}]alphamerge,format=rgba[${wn}]`);
+        curT = wn;
+      }
+
+      if ((hasIn && animIn === 'blur_fade') || (hasOut && animOut === 'blur_fade')) {
+        const bt = [];
+        const bEdge = [];
+        if (hasIn && animIn === 'blur_fade') {
+          bt.push(`if(lt(T,${inSec.toFixed(6)}),pow(1-T/${inSec.toFixed(6)},3),0)`);
+          bEdge.push(`lt(t,${inSec.toFixed(6)})`);
+        }
+        if (hasOut && animOut === 'blur_fade') {
+          bt.push(`if(gt(T,${dOutSt.toFixed(6)}),pow(1-(${origDur.toFixed(6)}-T)/${outSec.toFixed(6)},3),0)`);
+          bEdge.push(`gt(t,${dOutSt.toFixed(6)})`);
+        }
+        const bExpr = bt.length === 1 ? bt[0] : `max(${bt[0]},${bt[1]})`;
+        const bEn = bEdge.join('+');
+        const sigma = Math.max(2.0, 10.0 * (outW / 1920.0));
+        const bc = `vtxt_bc_${idxT}`, bb = `vtxt_bb_${idxT}`, bg = `vtxt_bg_${idxT}`, bn = `vtxt_bn_${idxT}`;
+        filterLines.push(`[${curT}]split=2[${bc}][${bb}]`);
+        filterLines.push(`[${bb}]gblur=sigma=${sigma.toFixed(2)}:steps=2:enable='${bEn}'[${bg}]`);
+        filterLines.push(`[${bc}][${bg}]blend=all_expr='A*(1-(${bExpr}))+B*(${bExpr})':enable='${bEn}',format=rgba[${bn}]`);
+        curT = bn;
+      }
+
+      // Alpha fade MUST run before scale=eval=frame because fade rejects dynamic resolution changes.
+      const fades = [];
+      if (hasIn && animIn !== 'wipe' && animIn !== 'none') {
+        const fdIn = animIn === 'fade' || animIn === 'blur_fade' ? inSec : Math.max(0.04, inSec * 0.65);
+        fades.push(`fade=t=in:st=0:d=${fdIn.toFixed(6)}:alpha=1`);
+      }
+      if (hasOut && animOut !== 'wipe' && animOut !== 'none') {
+        const fdOut = animOut === 'fade' || animOut === 'blur_fade' || animOut === 'pop' ? outSec : Math.max(0.04, outSec * 0.65);
+        fades.push(`fade=t=out:st=${Math.max(0, origDur - fdOut).toFixed(6)}:d=${fdOut.toFixed(6)}:alpha=1`);
+      }
+      if (fades.length) {
+        const fn = `vtxt_fd_${idxT}`;
+        filterLines.push(`[${curT}]${fades.join(',')}[${fn}]`);
+        curT = fn;
+      }
+
+      const scTerms = [];
+      if (hasIn && ['zoom_in', 'zoom_out', 'pop'].includes(animIn)) {
+        const pIn = `clip(t/${inSec.toFixed(6)},0,1)`;
+        const eIn = `(1-pow(1-${pIn},3))`;
+        if (animIn === 'zoom_in') scTerms.push(`if(lt(t,${inSec.toFixed(6)}),0.8+0.2*${eIn},1)`);
+        else if (animIn === 'zoom_out') scTerms.push(`if(lt(t,${inSec.toFixed(6)}),1.24-0.24*${eIn},1)`);
+        else scTerms.push(`if(lt(t,${inSec.toFixed(6)}),max(0.05,min(1.12,1+2.70158*pow(${pIn}-1,3)+1.70158*pow(${pIn}-1,2))),1)`);
+      }
+      if (hasOut && ['zoom_in', 'zoom_out', 'pop'].includes(animOut)) {
+        const pOut = `clip((${origDur.toFixed(6)}-t)/${outSec.toFixed(6)},0,1)`;
+        const eOut = `(1-pow(1-${pOut},3))`;
+        if (animOut === 'zoom_in') scTerms.push(`if(gt(t,${dOutSt.toFixed(6)}),1.2-0.2*${eOut},1)`);
+        else if (animOut === 'zoom_out') scTerms.push(`if(gt(t,${dOutSt.toFixed(6)}),0.8+0.2*${eOut},1)`);
+        else scTerms.push(`if(gt(t,${dOutSt.toFixed(6)}),max(0.05,pow(${pOut},3)),1)`);
+      }
+      const scExpr = scTerms.length ? scTerms.join('*') : null;
+      if (scExpr) {
+        const sn = `vtxt_sc_${idxT}`;
+        filterLines.push(`[${curT}]scale=w='max(2,trunc(iw*(${scExpr})/2)*2)':h='max(2,trunc(ih*(${scExpr})/2)*2)':eval=frame,format=rgba[${sn}]`);
+        curT = sn;
+      }
+
+      const tr = `vtxt_r_${idxT}`;
+      filterLines.push(`[${curT}]setpts=PTS-STARTPTS+${t0.toFixed(6)}/TB[${tr}]`);
+
+      const lt = `(t-(${to0.toFixed(6)}))`;
+      const xt = [], yt = [];
+      if (hasIn && ['slide_left', 'slide_right', 'slide_up', 'slide_down'].includes(animIn)) {
+        const eI = `(1-pow(1-clip(${lt}/${inSec.toFixed(6)},0,1),3))`;
+        if (animIn === 'slide_left') xt.push(`if(lt(${lt},${inSec.toFixed(6)}),(1-${eI})*W*0.24,0)`);
+        else if (animIn === 'slide_right') xt.push(`if(lt(${lt},${inSec.toFixed(6)}),-(1-${eI})*W*0.24,0)`);
+        else if (animIn === 'slide_up') yt.push(`if(lt(${lt},${inSec.toFixed(6)}),(1-${eI})*H*0.18,0)`);
+        else if (animIn === 'slide_down') yt.push(`if(lt(${lt},${inSec.toFixed(6)}),-(1-${eI})*H*0.18,0)`);
+      }
+      if (hasOut && ['slide_left', 'slide_right', 'slide_up', 'slide_down'].includes(animOut)) {
+        const eO = `(1-pow(1-clip((${origDur.toFixed(6)}-${lt})/${outSec.toFixed(6)},0,1),3))`;
+        if (animOut === 'slide_left') xt.push(`if(gt(${lt},${dOutSt.toFixed(6)}),-(1-${eO})*W*0.24,0)`);
+        else if (animOut === 'slide_right') xt.push(`if(gt(${lt},${dOutSt.toFixed(6)}),(1-${eO})*W*0.24,0)`);
+        else if (animOut === 'slide_up') yt.push(`if(gt(${lt},${dOutSt.toFixed(6)}),-(1-${eO})*H*0.18,0)`);
+        else if (animOut === 'slide_down') yt.push(`if(gt(${lt},${dOutSt.toFixed(6)}),(1-${eO})*H*0.18,0)`);
+      }
+      const xExpr = (scExpr ? '(W-w)/2' : '0') + (xt.length ? '+' + xt.join('+') : '');
+      const yExpr = (scExpr ? '(H-h)/2' : '0') + (yt.length ? '+' + yt.join('+') : '');
+      filterLines.push(`[${basePad}][${tr}]overlay=x='${xExpr}':y='${yExpr}':eof_action=pass:enable='${enableExpr}',format=yuv420p[${outp}]`);
+    };
+
+    const underTextStages = [];
+    const aboveTextStages = [];
+    txtEntries.forEach((tc, idxT) => {
+      if (tc.layer === 'under_fx') underTextStages.push(makeTextStage(tc, idxT));
+      else aboveTextStages.push(makeTextStage(tc, idxT));
+    });
+    const allStages = [...underTextStages, ...fxStages, ...aboveTextStages];
     let curPad = 'vout_raw';
-    fxStages.forEach((fnStage, idxS) => {
-      const nxtPad = idxS === fxStages.length - 1 ? 'vout' : `vfx_s_${idxS}`;
+    allStages.forEach((fnStage, idxS) => {
+      const nxtPad = idxS === allStages.length - 1 ? 'vout' : `vfx_s_${idxS}`;
       fnStage(curPad, nxtPad);
       curPad = nxtPad;
     });
@@ -7664,6 +8329,20 @@ function buildExportPipeline(project, pathsObj, options) {
   }
 
   const normFilters = normalizeVideoFilters(project.filters);
+  const normTexts = normalizeTextOverlays(project.texts);
+  const textAssetHashes = options.textAssetHashes && typeof options.textAssetHashes === 'object' ? options.textAssetHashes : {};
+  const textAssetsDir = pathsObj.textAssetsDir;
+  for (const tc of normTexts) {
+    const ov = textAssetHashes[tc.id];
+    if (typeof ov === 'string' && RE_SAFE_TEXT_ASSET_HASH.test(ov.trim())) {
+      tc.assetHash = ov.trim();
+    }
+    if ((Number(tc.opacity) ?? 1) <= 0.001) continue;
+    if (tc.startFrame >= totalTrack1Frames) continue;
+    if (!resolveTextAssetPath(tc, textAssetsDir)) {
+      throw new Error(`Missing baked text overlay asset for "${String(tc.text || tc.template || 'Text').split('\n')[0].slice(0, 40)}". Please retry Export from the gCut UI.`);
+    }
+  }
 
   const codec = options.codec === 'h265' ? 'h265' : 'h264';
   const encoderMode = options.encoderMode === 'software' ? 'software' : 'hardware';
@@ -7785,6 +8464,7 @@ function buildExportPipeline(project, pathsObj, options) {
 
       for (const ch of chunks) {
         const localFilters = sliceFiltersForWindow(normFilters, ch.startFrame, ch.endFrame);
+        const localTexts = sliceTextsForWindow(normTexts, ch.startFrame, ch.endFrame, textAssetsDir, outW, outH, outFps);
         const localAudio = sliceAudioJobsForWindow(audioJobs, ch.startFrame, ch.endFrame);
         const chunkHash = computeExportChunkHash(
           encodingSig,
@@ -7792,7 +8472,8 @@ function buildExportPipeline(project, pathsObj, options) {
           ch.clips,
           ch.junctionTransitions,
           localFilters,
-          localAudio
+          localAudio,
+          localTexts
         );
         const cachePath = path.join(pathsObj.exportChunksDir, `chunk_${chunkHash}.mov`);
         const isCached = fs.existsSync(cachePath) && fs.statSync(cachePath).size > 0;
@@ -7854,6 +8535,7 @@ function buildExportPipeline(project, pathsObj, options) {
           videoCodecArgs,
           audioBitrate,
           mode: 'cache_chunk_mov',
+          localTexts,
         });
 
         chunkPlans.push({
@@ -7936,6 +8618,7 @@ function buildExportPipeline(project, pathsObj, options) {
 
   const safeTotalFrames = Math.max(1, totalTrack1Frames);
   const localFilters = sliceFiltersForWindow(normFilters, 0, safeTotalFrames);
+  const localTexts = sliceTextsForWindow(normTexts, 0, safeTotalFrames, textAssetsDir, outW, outH, outFps);
   const localAudio = sliceAudioJobsForWindow(audioJobs, 0, safeTotalFrames);
   const segSpec = buildSegmentFfmpegSpec({
     chunkClips: t1Resolved,
@@ -7951,6 +8634,7 @@ function buildExportPipeline(project, pathsObj, options) {
     videoCodecArgs,
     audioBitrate,
     mode: 'final_mp4',
+    localTexts,
   });
 
   const ffmpegArgs = [...segSpec.inputArgs];

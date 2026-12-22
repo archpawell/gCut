@@ -150,7 +150,7 @@
 
   const state = {
     systemStatus: {
-      version: '1.7.1',
+      version: '1.8.0',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -163,7 +163,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.7.1',
+    appVersion: '1.8.0',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -204,6 +204,15 @@
     selectedTrack1ClipIds: [],
     selectedAudioClipIds: [],
     selectedFilterId: null,
+    selectedTextId: null,
+    customFonts: [],
+    textHitBounds: new Map(),
+    lastTextRenderKey: null,
+    textMenuOpen: false,
+    textMenuTargetFrame: 0,
+    activeTextContextId: null,
+    textStageDrag: null,
+    textInspectorUndoPending: false,
     playheadFrame: 0,
     isPlaying: false,
     pxPerFrame: 4.0,
@@ -352,6 +361,10 @@
     videoPlayerA: document.getElementById('videoPlayerA'),
     videoPlayerB: document.getElementById('videoPlayerB'),
     previewBridgeCanvas: document.getElementById('previewBridgeCanvas'),
+    previewTextUnderCanvas: document.getElementById('previewTextUnderCanvas'),
+    previewTextOverCanvas: document.getElementById('previewTextOverCanvas'),
+    previewTextGuides: document.getElementById('previewTextGuides'),
+    previewTextSelectionBox: document.getElementById('previewTextSelectionBox'),
     sourceAudioPlayer: document.getElementById('sourceAudioPlayer'),
     sourceAudioOverlay: document.getElementById('sourceAudioOverlay'),
     sourceAudioTitle: document.getElementById('sourceAudioTitle'),
@@ -366,6 +379,53 @@
     fsPlayPauseLabel: document.getElementById('fsPlayPauseLabel'),
     fsExitBtn: document.getElementById('fsExitBtn'),
     colorGradingPanel: document.getElementById('colorGradingPanel'),
+    textInspectorPanel: document.getElementById('textInspectorPanel'),
+    txtDuplicateBtn: document.getElementById('txtDuplicateBtn'),
+    txtCloseBtn: document.getElementById('txtCloseBtn'),
+    txtTemplateSelect: document.getElementById('txtTemplateSelect'),
+    txtLayerAboveBtn: document.getElementById('txtLayerAboveBtn'),
+    txtLayerUnderBtn: document.getElementById('txtLayerUnderBtn'),
+    txtMainLabel: document.getElementById('txtMainLabel'),
+    txtMainInput: document.getElementById('txtMainInput'),
+    txtSubWrap: document.getElementById('txtSubWrap'),
+    txtSubInput: document.getElementById('txtSubInput'),
+    txtFontSelect: document.getElementById('txtFontSelect'),
+    txtUploadFontBtn: document.getElementById('txtUploadFontBtn'),
+    txtDeleteFontBtn: document.getElementById('txtDeleteFontBtn'),
+    customFontUploadInput: document.getElementById('customFontUploadInput'),
+    txtWeightSelect: document.getElementById('txtWeightSelect'),
+    txtItalicBtn: document.getElementById('txtItalicBtn'),
+    txtUppercaseBtn: document.getElementById('txtUppercaseBtn'),
+    txtAlignLeftBtn: document.getElementById('txtAlignLeftBtn'),
+    txtAlignCenterBtn: document.getElementById('txtAlignCenterBtn'),
+    txtAlignRightBtn: document.getElementById('txtAlignRightBtn'),
+    txtFontSizeInput: document.getElementById('txtFontSizeInput'),
+    txtSubSizeInput: document.getElementById('txtSubSizeInput'),
+    txtLetterSpacingInput: document.getElementById('txtLetterSpacingInput'),
+    txtLineHeightInput: document.getElementById('txtLineHeightInput'),
+    txtColorInput: document.getElementById('txtColorInput'),
+    txtGradientToggle: document.getElementById('txtGradientToggle'),
+    txtGradientColor2Input: document.getElementById('txtGradientColor2Input'),
+    txtOpacityInput: document.getElementById('txtOpacityInput'),
+    txtStrokeWidthInput: document.getElementById('txtStrokeWidthInput'),
+    txtStrokeColorInput: document.getElementById('txtStrokeColorInput'),
+    txtShadowToggle: document.getElementById('txtShadowToggle'),
+    txtShadowBlurInput: document.getElementById('txtShadowBlurInput'),
+    txtBoxToggle: document.getElementById('txtBoxToggle'),
+    txtBoxColorInput: document.getElementById('txtBoxColorInput'),
+    txtBoxOpacityInput: document.getElementById('txtBoxOpacityInput'),
+    txtBoxRadiusInput: document.getElementById('txtBoxRadiusInput'),
+    txtAccentBarToggle: document.getElementById('txtAccentBarToggle'),
+    txtAccentColorInput: document.getElementById('txtAccentColorInput'),
+    txtDividerToggle: document.getElementById('txtDividerToggle'),
+    txtDimBackdropInput: document.getElementById('txtDimBackdropInput'),
+    txtPosXInput: document.getElementById('txtPosXInput'),
+    txtPosYInput: document.getElementById('txtPosYInput'),
+    txtAnimInSelect: document.getElementById('txtAnimInSelect'),
+    txtAnimInFramesInput: document.getElementById('txtAnimInFramesInput'),
+    txtAnimOutSelect: document.getElementById('txtAnimOutSelect'),
+    txtAnimOutFramesInput: document.getElementById('txtAnimOutFramesInput'),
+    txtKineticNote: document.getElementById('txtKineticNote'),
     cgClipTargetLabel: document.getElementById('cgClipTargetLabel'),
     cgResetAllBtn: document.getElementById('cgResetAllBtn'),
     cgExposureSlider: document.getElementById('cgExposureSlider'),
@@ -426,6 +486,11 @@
     filterTypeSelect: document.getElementById('filterTypeSelect'),
     filterOpacityRange: document.getElementById('filterOpacityRange'),
     filterOpacityLabel: document.getElementById('filterOpacityLabel'),
+    textBarInspectorGroup: document.getElementById('textBarInspectorGroup'),
+    textBarTemplatePill: document.getElementById('textBarTemplatePill'),
+    textBarLayerBtn: document.getElementById('textBarLayerBtn'),
+    textBarLayerLabel: document.getElementById('textBarLayerLabel'),
+    textBarDuplicateBtn: document.getElementById('textBarDuplicateBtn'),
     deleteClipBtn: document.getElementById('deleteClipBtn'),
 
     zoomFitBtn: document.getElementById('zoomFitBtn'),
@@ -434,13 +499,22 @@
     timelineViewport: document.getElementById('timelineViewport'),
     timelineInner: document.getElementById('timelineInner'),
     timelineRuler: document.getElementById('timelineRuler'),
+    textLane: document.getElementById('textLane'),
     filterLane: document.getElementById('filterLane'),
     track1Lane: document.getElementById('track1Lane'),
     track0Lane: document.getElementById('track0Lane'),
     track2Lane: document.getElementById('track2Lane'),
     track3Lane: document.getElementById('track3Lane'),
     track4Lane: document.getElementById('track4Lane'),
+    trackHeaderTxtBtn: document.getElementById('trackHeaderTxtBtn'),
+    trackBtnText: document.getElementById('trackBtnText'),
     trackBtnFx: document.getElementById('trackBtnFx'),
+    textMenuPopover: document.getElementById('textMenuPopover'),
+    textClipContextMenu: document.getElementById('textClipContextMenu'),
+    txtCtxDuplicateBtn: document.getElementById('txtCtxDuplicateBtn'),
+    txtCtxToggleLayerBtn: document.getElementById('txtCtxToggleLayerBtn'),
+    txtCtxToggleLayerLabel: document.getElementById('txtCtxToggleLayerLabel'),
+    txtCtxDeleteBtn: document.getElementById('txtCtxDeleteBtn'),
     trackBtnV1: document.getElementById('trackBtnV1'),
     trackBtnA0: document.getElementById('trackBtnA0'),
     trackBtnA1: document.getElementById('trackBtnA1'),
@@ -1237,6 +1311,10 @@
           })
       : [];
     project.filters = normalizeVideoFilters(project.filters);
+    const tr = typeof window !== 'undefined' && window.gCutTextRenderer ? window.gCutTextRenderer : null;
+    project.texts = Array.isArray(project.texts)
+      ? project.texts.map((tc) => (tr ? tr.normalizeTextClip(tc) : tc)).filter(Boolean)
+      : [];
     return project;
   }
 
@@ -1579,6 +1657,10 @@
     for (const f of state.project.filters || []) {
       const fEnd = (f.startFrame || 0) + (f.durationFrames || 0);
       if (fEnd > maxF) maxF = fEnd;
+    }
+    for (const tc of state.project.texts || []) {
+      const tEnd = (tc.startFrame || 0) + (tc.durationFrames || 0);
+      if (tEnd > maxF) maxF = tEnd;
     }
     return maxF;
   }
@@ -2137,6 +2219,7 @@
       tracks: state.project.tracks,
       transitions: state.project.transitions || [],
       filters: state.project.filters || [],
+      texts: state.project.texts || [],
       trackMuted: state.project.trackMuted || { track0: false, track2: false, track3: false, track4: false },
       snapEnabled: state.project.snapEnabled,
       rippleSyncAudio: state.project.rippleSyncAudio,
@@ -2158,7 +2241,11 @@
     state.project.tracks = snap.tracks;
     state.project.transitions = Array.isArray(snap.transitions) ? snap.transitions : [];
     state.project.filters = Array.isArray(snap.filters) ? snap.filters : [];
+    state.project.texts = Array.isArray(snap.texts) ? snap.texts : [];
     state.selectedFilterId = null;
+    state.selectedTextId = null;
+    closeTextMenuPopover();
+    closeTextClipContextMenu();
     state.project.trackMuted = snap.trackMuted || { track0: false, track2: false, track3: false, track4: false };
     state.project.snapEnabled = snap.snapEnabled;
     state.project.rippleSyncAudio = snap.rippleSyncAudio;
@@ -2295,6 +2382,7 @@
         trackMuted: state.project.trackMuted || { track0: false, track2: false, track3: false, track4: false },
         transitions: state.project.transitions || [],
         filters: state.project.filters || [],
+        texts: state.project.texts || [],
       }),
     });
     state.isDirty = false;
@@ -3015,9 +3103,12 @@
     state.selectedTrack1ClipIds = [];
     state.selectedAudioClipIds = [];
     state.selectedFilterId = null;
+    state.selectedTextId = null;
     closeTransitionPopover();
     closeFxMenuPopover();
     closeFxClipContextMenu();
+    closeTextMenuPopover();
+    closeTextClipContextMenu();
     closeVideoClipContextMenu();
     closeAudioClipContextMenu();
     state.playheadFrame = 0;
@@ -5523,6 +5614,8 @@
       const clip0 = t0.find((c) => c && c.id === clipId);
       if (!clip0) return;
       state.selectedFilterId = null;
+      state.selectedTextId = null;
+      Array.from(document.querySelectorAll('.tl-text-clip.selected')).forEach((n) => n.classList.remove('selected'));
       state.selectedTrack1ClipIds = [];
       state.selectedAudioClipIds = [];
       state.selectedClip = { trackKey: 'track0', clipId: clip0.id };
@@ -5534,6 +5627,8 @@
     const found = findManualAudioClipById(clipId);
     if (!found) return;
     state.selectedFilterId = null;
+    state.selectedTextId = null;
+    Array.from(document.querySelectorAll('.tl-text-clip.selected')).forEach((n) => n.classList.remove('selected'));
     if (!additive && !range) {
       state.selectedTrack1ClipIds = [];
     }
@@ -5977,7 +6072,9 @@
 
   function selectTrack1ClipOrGroup(clip) {
     state.selectedFilterId = null;
+    state.selectedTextId = null;
     Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
+    Array.from(document.querySelectorAll('.tl-text-clip.selected')).forEach((n) => n.classList.remove('selected'));
     if (!clip) {
       state.selectedClip = null;
       state.selectedTrack1ClipIds = [];
@@ -6847,6 +6944,10 @@
   }
 
   function deleteSelectedClip() {
+    if (state.selectedTextId) {
+      deleteSelectedText();
+      return;
+    }
     if (state.selectedFilterId) {
       deleteSelectedFilter();
       return;
@@ -7996,7 +8097,9 @@
             const curIds = getSelectedTrack1ClipIds();
             if (e.button === 2) {
               state.selectedFilterId = null;
+              state.selectedTextId = null;
               Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
+              Array.from(document.querySelectorAll('.tl-text-clip.selected')).forEach((n) => n.classList.remove('selected'));
               if (!curIds.includes(clip.id)) {
                 selectTrack1ClipOrGroup(clip);
                 syncTrack1SelectionClasses();
@@ -8024,7 +8127,9 @@
                   while (hi < t1.length - 1 && t1[hi + 1]?.lockGroupId === hiGid) hi += 1;
                 }
                 state.selectedFilterId = null;
+                state.selectedTextId = null;
                 Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
+                Array.from(document.querySelectorAll('.tl-text-clip.selected')).forEach((n) => n.classList.remove('selected'));
                 state.selectedClip = { trackKey: 'track1', clipId: anchorId };
                 state.selectedTrack1ClipIds = t1.slice(lo, hi + 1).map((c) => c.id);
                 state.selectedAudioClipIds = [];
@@ -8057,7 +8162,9 @@
                 .filter((it) => nextAudioSet.has(it.clip.id))
                 .map((it) => it.clip.id);
               state.selectedFilterId = null;
+              state.selectedTextId = null;
               Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
+              Array.from(document.querySelectorAll('.tl-text-clip.selected')).forEach((n) => n.classList.remove('selected'));
               state.selectedTrack1ClipIds = ordered;
               state.selectedAudioClipIds = orderedAudio;
               if (ordered.length === 0 && orderedAudio.length === 0) {
@@ -8089,7 +8196,9 @@
             const curAudioIds = getSelectedAudioClipIds();
             if (e.button === 2) {
               state.selectedFilterId = null;
+              state.selectedTextId = null;
               Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
+              Array.from(document.querySelectorAll('.tl-text-clip.selected')).forEach((n) => n.classList.remove('selected'));
               if (!curAudioIds.includes(clip.id)) {
                 selectAudioClipOrGroup(lane.key, clip.id);
               }
@@ -8122,7 +8231,9 @@
             e.preventDefault();
             e.stopPropagation();
             state.selectedFilterId = null;
+            state.selectedTextId = null;
             Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
+            Array.from(document.querySelectorAll('.tl-text-clip.selected')).forEach((n) => n.classList.remove('selected'));
             const curIds = getSelectedTrack1ClipIds();
             const curAudioIds = getSelectedAudioClipIds();
             if (!curIds.includes(clip.id) || (curIds.length <= 1 && curAudioIds.length === 0)) {
@@ -8137,7 +8248,9 @@
             e.preventDefault();
             e.stopPropagation();
             state.selectedFilterId = null;
+            state.selectedTextId = null;
             Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
+            Array.from(document.querySelectorAll('.tl-text-clip.selected')).forEach((n) => n.classList.remove('selected'));
             const curIds = getSelectedAudioClipIds();
             if (!curIds.includes(clip.id)) {
               selectAudioClipOrGroup(lane.key, clip.id);
@@ -8365,6 +8478,7 @@
       }
     }
     renderFilterLaneClips();
+    renderTextLaneClips();
     scheduleStaleAiMorphRegens();
   }
 
@@ -9703,7 +9817,9 @@
         state.selectedClip = null;
         state.selectedTrack1ClipIds = [];
         state.selectedAudioClipIds = [];
+        state.selectedTextId = null;
         state.selectedFilterId = flt.id;
+        Array.from(document.querySelectorAll('.tl-text-clip.selected')).forEach((n) => n.classList.remove('selected'));
         syncTrack1SelectionClasses();
         Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
         fltEl.classList.add('selected');
@@ -9717,7 +9833,9 @@
         state.selectedClip = null;
         state.selectedTrack1ClipIds = [];
         state.selectedAudioClipIds = [];
+        state.selectedTextId = null;
         state.selectedFilterId = flt.id;
+        Array.from(document.querySelectorAll('.tl-text-clip.selected')).forEach((n) => n.classList.remove('selected'));
         syncTrack1SelectionClasses();
         Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
         fltEl.classList.add('selected');
@@ -9731,6 +9849,7 @@
         state.selectedClip = null;
         state.selectedTrack1ClipIds = [];
         state.selectedAudioClipIds = [];
+        state.selectedTextId = null;
         state.selectedFilterId = flt.id;
         syncTrack1SelectionClasses();
         renderFilterLaneClips();
@@ -9743,6 +9862,7 @@
         state.selectedClip = null;
         state.selectedTrack1ClipIds = [];
         state.selectedAudioClipIds = [];
+        state.selectedTextId = null;
         state.selectedFilterId = flt.id;
         syncTrack1SelectionClasses();
         renderFilterLaneClips();
@@ -9755,9 +9875,668 @@
   }
 
   // -------------------------------------------------------------------------
+  // Text & Titles Track, Inspector, Custom Fonts & Canvas2D Live Overlay (v1.8.0)
+  // -------------------------------------------------------------------------
+  function getTextRenderer() {
+    return typeof window !== 'undefined' && window.gCutTextRenderer ? window.gCutTextRenderer : null;
+  }
+
+  function getSelectedTextObj() {
+    if (!state.project || !state.selectedTextId) return null;
+    return (state.project.texts || []).find((t) => t.id === state.selectedTextId) || null;
+  }
+
+  function closeTextMenuPopover() {
+    state.textMenuOpen = false;
+    if (el.textMenuPopover) el.textMenuPopover.classList.add('hidden');
+  }
+
+  function closeTextClipContextMenu() {
+    state.activeTextContextId = null;
+    if (el.textClipContextMenu) el.textClipContextMenu.classList.add('hidden');
+  }
+
+  function openTextMenuPopover(targetFrame, anchorEl, clientXOverride) {
+    if (!el.textMenuPopover) return;
+    closeFxMenuPopover();
+    closeFxClipContextMenu();
+    closeA0MenuPopover();
+    closeVideoClipContextMenu();
+    closeAudioClipContextMenu();
+    closeTransitionPopover();
+    closeTextClipContextMenu();
+    state.textMenuTargetFrame = Math.max(0, Math.round(Number(targetFrame) || 0));
+    state.textMenuOpen = true;
+    el.textMenuPopover.classList.remove('hidden');
+    const rect = anchorEl && typeof anchorEl.getBoundingClientRect === 'function' ? anchorEl.getBoundingClientRect() : { left: 100, top: 100, bottom: 120 };
+    const menuW = el.textMenuPopover.offsetWidth || 250;
+    const menuH = el.textMenuPopover.offsetHeight || 240;
+    const x = clientXOverride !== undefined ? clientXOverride : rect.left;
+    const topPos = rect.top > menuH + 16 ? rect.top - menuH - 6 : rect.bottom + 6;
+    el.textMenuPopover.style.left = `${Math.max(8, Math.min(window.innerWidth - menuW - 8, x))}px`;
+    el.textMenuPopover.style.top = `${Math.max(8, Math.min(window.innerHeight - menuH - 8, topPos))}px`;
+  }
+
+  function openTextClipContextMenu(e, tc) {
+    if (!el.textClipContextMenu || !tc) return;
+    closeTextMenuPopover();
+    closeFxMenuPopover();
+    closeFxClipContextMenu();
+    closeA0MenuPopover();
+    closeVideoClipContextMenu();
+    closeAudioClipContextMenu();
+    closeTransitionPopover();
+    state.activeTextContextId = tc.id;
+    if (el.txtCtxToggleLayerLabel) {
+      el.txtCtxToggleLayerLabel.textContent = tc.layer === 'under_fx' ? 'Bring Above FX' : 'Send Under FX';
+    }
+    el.textClipContextMenu.classList.remove('hidden');
+    const menuW = el.textClipContextMenu.offsetWidth || 210;
+    const menuH = el.textClipContextMenu.offsetHeight || 110;
+    el.textClipContextMenu.style.left = `${Math.max(8, Math.min(window.innerWidth - menuW - 8, e.clientX))}px`;
+    el.textClipContextMenu.style.top = `${Math.max(8, Math.min(window.innerHeight - menuH - 8, e.clientY))}px`;
+  }
+
+  function populateTextFontAndAnimOptions() {
+    const tr = getTextRenderer();
+    if (el.txtFontSelect && tr) {
+      const prevVal = el.txtFontSelect.value;
+      el.txtFontSelect.innerHTML = '';
+      const builtGroup = document.createElement('optgroup');
+      builtGroup.label = 'Built-in Latin Fonts';
+      for (const f of tr.BUILTIN_TEXT_FONTS || []) {
+        const opt = document.createElement('option');
+        opt.value = f.family;
+        opt.textContent = `${f.label} — ${f.category}`;
+        builtGroup.appendChild(opt);
+      }
+      el.txtFontSelect.appendChild(builtGroup);
+      if (state.customFonts && state.customFonts.length > 0) {
+        const custGroup = document.createElement('optgroup');
+        custGroup.label = 'Custom Uploaded Fonts';
+        for (const f of state.customFonts) {
+          const opt = document.createElement('option');
+          opt.value = f.family;
+          opt.textContent = f.label;
+          custGroup.appendChild(opt);
+        }
+        el.txtFontSelect.appendChild(custGroup);
+      }
+      if (prevVal) el.txtFontSelect.value = prevVal;
+    }
+
+    if (tr && el.txtAnimInSelect && el.txtAnimOutSelect) {
+      const fillAnim = (selEl, isCredits) => {
+        const prev = selEl.value;
+        selEl.innerHTML = '';
+        for (const key of tr.ALLOWED_TEXT_ANIMS || []) {
+          if (isCredits && selEl === el.txtAnimInSelect && key !== 'credits_scroll') continue;
+          if (isCredits && selEl === el.txtAnimOutSelect && key !== 'none') continue;
+          if (!isCredits && key === 'credits_scroll') continue;
+          const opt = document.createElement('option');
+          opt.value = key;
+          opt.textContent = tr.ANIM_LABELS?.[key] || key;
+          selEl.appendChild(opt);
+        }
+        if (prev) selEl.value = prev;
+      };
+      const cur = getSelectedTextObj();
+      const isCredits = Boolean(cur && cur.template === 'credits_scroll');
+      fillAnim(el.txtAnimInSelect, isCredits);
+      fillAnim(el.txtAnimOutSelect, isCredits);
+    }
+  }
+
+  async function loadCustomFonts() {
+    try {
+      const res = await apiJson('/api/fonts');
+      const list = Array.isArray(res?.fonts) ? res.fonts : [];
+      state.customFonts = list;
+      if (typeof FontFace !== 'undefined' && typeof document !== 'undefined' && document.fonts) {
+        for (const f of list) {
+          try {
+            const exists = Array.from(document.fonts).some((ff) => ff.family.replace(/"/g, '') === f.family);
+            if (!exists) {
+              const face = new FontFace(f.family, `url("${f.url}")`);
+              const loaded = await face.load();
+              document.fonts.add(loaded);
+            }
+          } catch (_) {
+            // Non-fatal custom font load failure
+          }
+        }
+      }
+      populateTextFontAndAnimOptions();
+    } catch (_) {
+      // Non-fatal when server lacks fonts
+    }
+  }
+
+  function addTextClipAtPlayhead(template, frameOverride) {
+    if (!state.project) return null;
+    const tr = getTextRenderer();
+    if (!tr) return null;
+    closeTextMenuPopover();
+    closeTextClipContextMenu();
+    pushUndoState();
+    const startFrame = Math.max(0, Math.round(frameOverride !== undefined ? frameOverride : state.playheadFrame));
+    const tc = tr.makeDefaultTextClip(template || 'custom', startFrame);
+    if (!Array.isArray(state.project.texts)) state.project.texts = [];
+    state.project.texts.push(tc);
+    state.selectedClip = null;
+    state.selectedTrack1ClipIds = [];
+    state.selectedAudioClipIds = [];
+    state.selectedFilterId = null;
+    state.selectedTextId = tc.id;
+    syncTrack1SelectionClasses();
+    renderTextLaneClips();
+    renderInspector();
+    state.lastTextRenderKey = null;
+    renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
+    scheduleAutoSave();
+    return tc;
+  }
+
+  function duplicateTextById(textId) {
+    if (!state.project || !textId) return null;
+    const tr = getTextRenderer();
+    const orig = (state.project.texts || []).find((t) => t.id === textId);
+    if (!orig) return null;
+    pushUndoState();
+    const copy = JSON.parse(JSON.stringify(orig));
+    delete copy.id;
+    delete copy.assetHash;
+    delete copy.assetPath;
+    copy.startFrame = (orig.startFrame || 0) + Math.max(2, orig.durationFrames || 72);
+    const norm = tr ? tr.normalizeTextClip(copy, copy.startFrame) : copy;
+    state.project.texts.push(norm);
+    state.selectedTextId = norm.id;
+    state.selectedFilterId = null;
+    state.selectedClip = null;
+    renderTextLaneClips();
+    renderInspector();
+    state.lastTextRenderKey = null;
+    renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
+    scheduleAutoSave();
+    return norm;
+  }
+
+  function deleteTextById(textId) {
+    if (!state.project || !textId) return;
+    const list = state.project.texts || [];
+    const idx = list.findIndex((t) => t.id === textId);
+    if (idx === -1) return;
+    pushUndoState();
+    list.splice(idx, 1);
+    if (state.selectedTextId === textId) state.selectedTextId = null;
+    closeTextClipContextMenu();
+    renderTextLaneClips();
+    renderInspector();
+    state.lastTextRenderKey = null;
+    renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
+    scheduleAutoSave();
+  }
+
+  function deleteSelectedText() {
+    if (!state.selectedTextId) return;
+    deleteTextById(state.selectedTextId);
+  }
+
+  function toggleTextLayerById(textId) {
+    if (!state.project || !textId) return;
+    const tc = (state.project.texts || []).find((t) => t.id === textId);
+    if (!tc) return;
+    pushUndoState();
+    tc.layer = tc.layer === 'under_fx' ? 'above_fx' : 'under_fx';
+    renderTextLaneClips();
+    renderInspector();
+    state.lastTextRenderKey = null;
+    renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
+    scheduleAutoSave();
+  }
+
+  function toHex6Input(val, fallback) {
+    const s = typeof val === 'string' ? val.trim() : '';
+    if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toLowerCase();
+    if (/^#[0-9a-fA-F]{3}$/.test(s)) return '#' + s[1] + s[1] + s[2] + s[2] + s[3] + s[3];
+    return fallback || '#ffffff';
+  }
+
+  function renderTextInspectorPanel() {
+    const tc = getSelectedTextObj();
+    const tr = getTextRenderer();
+    if (!tc || !el.textInspectorPanel || !tr) {
+      if (el.textInspectorPanel) el.textInspectorPanel.classList.add('hidden');
+      if (el.colorGradingPanel) el.colorGradingPanel.classList.remove('hidden');
+      return;
+    }
+    if (el.colorGradingPanel) el.colorGradingPanel.classList.add('hidden');
+    el.textInspectorPanel.classList.remove('hidden');
+    populateTextFontAndAnimOptions();
+
+    const isCredits = tc.template === 'credits_scroll';
+    if (el.txtTemplateSelect) el.txtTemplateSelect.value = tc.template;
+    if (el.txtLayerAboveBtn) el.txtLayerAboveBtn.classList.toggle('active', tc.layer !== 'under_fx');
+    if (el.txtLayerUnderBtn) el.txtLayerUnderBtn.classList.toggle('active', tc.layer === 'under_fx');
+    if (el.txtMainLabel) el.txtMainLabel.textContent = isCredits ? 'Credits Lines (# Section, Role | Name)' : 'Main Text';
+    if (el.txtMainInput && document.activeElement !== el.txtMainInput) el.txtMainInput.value = tc.text || '';
+    if (el.txtSubWrap) el.txtSubWrap.classList.toggle('hidden', isCredits);
+    if (el.txtSubInput && document.activeElement !== el.txtSubInput) el.txtSubInput.value = tc.subtext || '';
+    if (el.txtFontSelect) el.txtFontSelect.value = tc.fontFamily;
+    const isCustomFont = (state.customFonts || []).some((f) => f.family === tc.fontFamily);
+    if (el.txtDeleteFontBtn) el.txtDeleteFontBtn.classList.toggle('hidden', !isCustomFont);
+    if (el.txtWeightSelect) el.txtWeightSelect.value = String(tc.fontWeight || 700);
+    if (el.txtItalicBtn) el.txtItalicBtn.classList.toggle('active', Boolean(tc.italic));
+    if (el.txtUppercaseBtn) el.txtUppercaseBtn.classList.toggle('active', Boolean(tc.uppercase));
+    [el.txtAlignLeftBtn, el.txtAlignCenterBtn, el.txtAlignRightBtn].forEach((b) => {
+      if (b) b.classList.toggle('active', b.dataset.align === tc.align);
+    });
+    if (el.txtFontSizeInput) el.txtFontSizeInput.value = String(tc.fontSize);
+    if (el.txtSubSizeInput) el.txtSubSizeInput.value = String(tc.subSize);
+    if (el.txtLetterSpacingInput) el.txtLetterSpacingInput.value = String(tc.letterSpacing);
+    if (el.txtLineHeightInput) el.txtLineHeightInput.value = String(tc.lineHeight);
+    if (el.txtColorInput) el.txtColorInput.value = toHex6Input(tc.color, '#ffffff');
+    if (el.txtGradientToggle) el.txtGradientToggle.checked = Boolean(tc.gradientEnabled);
+    if (el.txtGradientColor2Input) el.txtGradientColor2Input.value = toHex6Input(tc.gradientColor2, '#d9b56c');
+    if (el.txtOpacityInput) el.txtOpacityInput.value = String(Math.round((tc.opacity ?? 1) * 100));
+    if (el.txtStrokeWidthInput) el.txtStrokeWidthInput.value = String(tc.strokeWidth || 0);
+    if (el.txtStrokeColorInput) el.txtStrokeColorInput.value = toHex6Input(tc.strokeColor, '#000000');
+    if (el.txtShadowToggle) el.txtShadowToggle.checked = Boolean(tc.shadowEnabled);
+    if (el.txtShadowBlurInput) el.txtShadowBlurInput.value = String(tc.shadowBlur || 0);
+    if (el.txtBoxToggle) el.txtBoxToggle.checked = Boolean(tc.boxEnabled);
+    if (el.txtBoxColorInput) el.txtBoxColorInput.value = toHex6Input(tc.boxColor, '#0e1116');
+    if (el.txtBoxOpacityInput) el.txtBoxOpacityInput.value = String(Math.round((tc.boxOpacity ?? 0.7) * 100));
+    if (el.txtBoxRadiusInput) el.txtBoxRadiusInput.value = String(tc.boxRadius || 0);
+    if (el.txtAccentBarToggle) el.txtAccentBarToggle.checked = Boolean(tc.accentBar);
+    if (el.txtAccentColorInput) el.txtAccentColorInput.value = toHex6Input(tc.accentColor, '#f5b942');
+    if (el.txtDividerToggle) el.txtDividerToggle.checked = Boolean(tc.divider);
+    if (el.txtDimBackdropInput) el.txtDimBackdropInput.value = String(Math.round((tc.dimBackdrop || 0) * 100));
+    if (el.txtPosXInput) el.txtPosXInput.value = String(Math.round((tc.x ?? 0.5) * 100));
+    if (el.txtPosYInput) el.txtPosYInput.value = String(Math.round((tc.y ?? 0.5) * 100));
+    if (el.txtAnimInSelect) {
+      el.txtAnimInSelect.value = tc.animIn;
+      el.txtAnimInSelect.disabled = isCredits;
+    }
+    if (el.txtAnimOutSelect) {
+      el.txtAnimOutSelect.value = tc.animOut;
+      el.txtAnimOutSelect.disabled = isCredits;
+    }
+    if (el.txtAnimInFramesInput) {
+      el.txtAnimInFramesInput.value = String(tc.animInFrames || 0);
+      el.txtAnimInFramesInput.disabled = isCredits || tc.animIn === 'none';
+    }
+    if (el.txtAnimOutFramesInput) {
+      el.txtAnimOutFramesInput.value = String(tc.animOutFrames || 0);
+      el.txtAnimOutFramesInput.disabled = isCredits || tc.animOut === 'none';
+    }
+    if (el.txtKineticNote) {
+      el.txtKineticNote.classList.toggle('hidden', !tr.isKineticTextClip(tc));
+    }
+  }
+
+  function applyTextClipMutation(patch, opts = {}) {
+    const tc = getSelectedTextObj();
+    const tr = getTextRenderer();
+    if (!tc || !tr) return;
+    if (!opts.skipUndo) {
+      pushUndoState();
+    }
+    const merged = tr.normalizeTextClip(Object.assign({}, tc, patch), tc.startFrame);
+    delete merged.assetHash;
+    delete merged.assetPath;
+    Object.assign(tc, merged);
+    delete tc.assetHash;
+    delete tc.assetPath;
+    if (!opts.skipLane) renderTextLaneClips();
+    if (!opts.skipInspector) renderInspector();
+    state.lastTextRenderKey = null;
+    renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
+    if (!opts.skipSave) scheduleAutoSave();
+  }
+
+  function getFittedStageRect() {
+    if (!el.previewStage) return { left: 0, top: 0, width: 1, height: 1, stageW: 1, stageH: 1 };
+    const sw = el.previewStage.clientWidth || 1;
+    const sh = el.previewStage.clientHeight || 1;
+    const targetAspect = 16 / 9;
+    const stageAspect = sw / sh;
+    let w = sw, h = sh, left = 0, top = 0;
+    if (stageAspect > targetAspect) {
+      w = sh * targetAspect;
+      left = (sw - w) / 2;
+    } else {
+      h = sw / targetAspect;
+      top = (sh - h) / 2;
+    }
+    return { left, top, width: Math.max(1, w), height: Math.max(1, h), stageW: sw, stageH: sh };
+  }
+
+  function hideTextOverlayCanvases() {
+    if (el.previewTextUnderCanvas) el.previewTextUnderCanvas.classList.add('hidden');
+    if (el.previewTextOverCanvas) el.previewTextOverCanvas.classList.add('hidden');
+    if (el.previewTextGuides) el.previewTextGuides.classList.add('hidden');
+    if (el.previewTextSelectionBox) el.previewTextSelectionBox.classList.add('hidden');
+    state.lastTextRenderKey = null;
+    state.textHitBounds.clear();
+  }
+
+  function renderTextOverlaysAtTime(timelineSec, opts = {}) {
+    const tr = getTextRenderer();
+    const underCanvas = el.previewTextUnderCanvas;
+    const overCanvas = el.previewTextOverCanvas;
+    if (!tr || !state.project || state.previewSourceId || (!underCanvas && !overCanvas)) {
+      hideTextOverlayCanvases();
+      return;
+    }
+    const texts = state.project.texts || [];
+    const active = [];
+    for (const tc of texts) {
+      const sSec = (tc.startFrame || 0) / FPS;
+      const dSec = Math.max(2 / FPS, (tc.durationFrames || 2) / FPS);
+      if (timelineSec >= sSec && timelineSec < sSec + dSec) {
+        active.push({ tc, localSec: timelineSec - sSec, durSec: dSec });
+      }
+    }
+    if (active.length === 0) {
+      if (state.lastTextRenderKey !== 'EMPTY') {
+        if (underCanvas) {
+          const ctxU = underCanvas.getContext('2d');
+          if (ctxU) ctxU.clearRect(0, 0, underCanvas.width, underCanvas.height);
+          underCanvas.classList.add('hidden');
+        }
+        if (overCanvas) {
+          const ctxO = overCanvas.getContext('2d');
+          if (ctxO) ctxO.clearRect(0, 0, overCanvas.width, overCanvas.height);
+          overCanvas.classList.add('hidden');
+        }
+        if (el.previewTextGuides) el.previewTextGuides.classList.add('hidden');
+        if (el.previewTextSelectionBox) el.previewTextSelectionBox.classList.add('hidden');
+        state.textHitBounds.clear();
+        state.lastTextRenderKey = 'EMPTY';
+      }
+      return;
+    }
+
+    const rKey = `${timelineSec.toFixed(4)}|${state.selectedTextId || ''}|${state.isPlaying ? 1 : 0}|${active.map((a) => `${a.tc.id}:${a.tc.layer}:${a.tc.x}:${a.tc.y}:${a.tc.text.length}`).join(',')}`;
+    if (!opts.force && state.lastTextRenderKey === rKey) return;
+    state.lastTextRenderKey = rKey;
+    state.textHitBounds.clear();
+
+    const underItems = active.filter((a) => a.tc.layer === 'under_fx');
+    const overItems = active.filter((a) => a.tc.layer !== 'under_fx');
+
+    const drawLayer = (canvas, items) => {
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (items.length === 0) {
+        canvas.classList.add('hidden');
+        return;
+      }
+      canvas.classList.remove('hidden');
+      for (const item of items) {
+        const bounds = tr.drawTextClipFrame(ctx, item.tc, canvas.width, canvas.height, item.localSec, item.durSec, { fps: FPS });
+        if (bounds) state.textHitBounds.set(item.tc.id, bounds);
+      }
+    };
+
+    drawLayer(underCanvas, underItems);
+    drawLayer(overCanvas, overItems);
+
+    // Selection box & center guides when paused and editing selected text clip
+    const selBounds = !state.isPlaying && !state.fullscreenActive && state.selectedTextId
+      ? state.textHitBounds.get(state.selectedTextId)
+      : null;
+    if (el.previewTextSelectionBox && selBounds) {
+      const fit = getFittedStageRect();
+      const sx = fit.width / 1920;
+      const sy = fit.height / 1080;
+      el.previewTextSelectionBox.style.left = `${fit.left + selBounds.x * sx}px`;
+      el.previewTextSelectionBox.style.top = `${fit.top + selBounds.y * sy}px`;
+      el.previewTextSelectionBox.style.width = `${Math.max(12, selBounds.w * sx)}px`;
+      el.previewTextSelectionBox.style.height = `${Math.max(12, selBounds.h * sy)}px`;
+      el.previewTextSelectionBox.classList.remove('hidden');
+    } else if (el.previewTextSelectionBox) {
+      el.previewTextSelectionBox.classList.add('hidden');
+    }
+    if (el.previewTextGuides) {
+      const showGuides = Boolean(state.textStageDrag || selBounds);
+      el.previewTextGuides.classList.toggle('hidden', !showGuides);
+      const gv = el.previewTextGuides.querySelector('.text-guide-v');
+      const gh = el.previewTextGuides.querySelector('.text-guide-h');
+      if (gv) gv.style.opacity = state.textStageDrag?.snapX ? '1' : '0';
+      if (gh) gh.style.opacity = state.textStageDrag?.snapY ? '1' : '0';
+    }
+  }
+
+  function startTextDrag(downEvent, tc, txtEl) {
+    const startX = downEvent.clientX;
+    const origStart = tc.startFrame || 0;
+    let pushedUndo = false;
+    const onMove = (moveEvent) => {
+      const dx = moveEvent.clientX - startX;
+      if (Math.abs(dx) < 2 && !pushedUndo) return;
+      if (!pushedUndo) {
+        closeTextMenuPopover();
+        closeTextClipContextMenu();
+        pushUndoState();
+        pushedUndo = true;
+      }
+      const deltaFrames = Math.round(dx / state.pxPerFrame);
+      const rawStart = Math.max(0, origStart + deltaFrames);
+      const snap = snapFrameIfEnabled(rawStart, tc.id);
+      const durF = Math.max(2, tc.durationFrames || 2);
+      const endSnap = snapFrameIfEnabled(rawStart + durF, tc.id);
+      let finalStart = snap.frame;
+      let guide = snap.snappedTo;
+      if (snap.snappedTo === null && endSnap.snappedTo !== null) {
+        finalStart = Math.max(0, endSnap.frame - durF);
+        guide = endSnap.snappedTo;
+      }
+      tc.startFrame = Math.max(0, finalStart);
+      if (txtEl) txtEl.style.left = `${tc.startFrame * state.pxPerFrame}px`;
+      showSnapGuide(guide);
+      renderInspector();
+      state.lastTextRenderKey = null;
+      renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      showSnapGuide(null);
+      if (pushedUndo) {
+        renderTimelineAndInspector();
+        state.lastTextRenderKey = null;
+        renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
+        scheduleAutoSave();
+      }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  }
+
+  function startTextTrim(downEvent, tc, side) {
+    const startX = downEvent.clientX;
+    const origStart = tc.startFrame || 0;
+    const origDur = Math.max(2, tc.durationFrames || 2);
+    const origEnd = origStart + origDur;
+    let pushedUndo = false;
+    const onMove = (moveEvent) => {
+      const dx = moveEvent.clientX - startX;
+      if (Math.abs(dx) < 2 && !pushedUndo) return;
+      if (!pushedUndo) {
+        closeTextMenuPopover();
+        closeTextClipContextMenu();
+        pushUndoState();
+        pushedUndo = true;
+      }
+      const deltaFrames = Math.round(dx / state.pxPerFrame);
+      if (side === 'left') {
+        const raw = Math.max(0, Math.min(origEnd - 2, origStart + deltaFrames));
+        const snap = snapFrameIfEnabled(raw, tc.id);
+        tc.startFrame = Math.max(0, Math.min(origEnd - 2, snap.frame));
+        tc.durationFrames = Math.max(2, origEnd - tc.startFrame);
+        showSnapGuide(snap.snappedTo);
+      } else {
+        const raw = Math.max(origStart + 2, origEnd + deltaFrames);
+        const snap = snapFrameIfEnabled(raw, tc.id);
+        const finalEnd = Math.max(origStart + 2, snap.frame);
+        tc.durationFrames = Math.max(2, finalEnd - origStart);
+        showSnapGuide(snap.snappedTo);
+      }
+      const maxAnim = Math.max(0, Math.floor(tc.durationFrames / 2));
+      if (tc.animInFrames > maxAnim) tc.animInFrames = maxAnim;
+      if (tc.animOutFrames > maxAnim) tc.animOutFrames = maxAnim;
+      delete tc.assetHash;
+      delete tc.assetPath;
+      renderTextLaneClips();
+      renderInspector();
+      state.lastTextRenderKey = null;
+      renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      showSnapGuide(null);
+      if (pushedUndo) {
+        renderTimelineAndInspector();
+        state.lastTextRenderKey = null;
+        renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
+        scheduleAutoSave();
+      }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  }
+
+  function renderTextLaneClips() {
+    if (!el.textLane) return;
+    el.textLane.innerHTML = '<div class="lane-drop-hint lane-drop-hint-txt">Click Add Text or right-click here to add Titles &amp; Credits</div>';
+    if (!state.project) return;
+    const tr = getTextRenderer();
+    const texts = state.project.texts || [];
+    for (const tc of texts) {
+      const startF = tc.startFrame || 0;
+      const durF = Math.max(2, tc.durationFrames || 2);
+      const leftPx = startF * state.pxPerFrame;
+      const widthPx = Math.max(14, durF * state.pxPerFrame);
+
+      const txtEl = document.createElement('div');
+      txtEl.className = `tl-text-clip${tc.layer === 'under_fx' ? ' is-under-fx' : ''}${state.selectedTextId === tc.id ? ' selected' : ''}`;
+      txtEl.dataset.textId = tc.id;
+      txtEl.style.left = `${leftPx}px`;
+      txtEl.style.width = `${widthPx}px`;
+      const firstLine = String(tc.text || '').split(/\r?\n/)[0].trim() || (tr?.TEMPLATE_META?.[tc.template]?.shortLabel || 'Text');
+      txtEl.title = `${firstLine} (${tc.layer === 'under_fx' ? 'Under FX' : 'Above FX'}) • ${startF}f → ${startF + durF}f (${durF}f)`;
+
+      const labelSpan = document.createElement('span');
+      labelSpan.className = 'tl-text-clip-label';
+      labelSpan.textContent = firstLine;
+      txtEl.appendChild(labelSpan);
+
+      if (tc.layer === 'under_fx') {
+        const tag = document.createElement('span');
+        tag.className = 'tl-text-layer-tag';
+        tag.textContent = '↓FX';
+        txtEl.appendChild(tag);
+      }
+
+      const leftHandle = document.createElement('div');
+      leftHandle.className = 'tl-text-trim-handle left';
+      const rightHandle = document.createElement('div');
+      rightHandle.className = 'tl-text-trim-handle right';
+      if (widthPx < 24) {
+        const hw = `${Math.max(2, Math.min(6, Math.floor(widthPx / 4)))}px`;
+        leftHandle.style.width = hw;
+        rightHandle.style.width = hw;
+      }
+      txtEl.append(leftHandle, rightHandle);
+
+      const selectThis = () => {
+        state.selectedClip = null;
+        state.selectedTrack1ClipIds = [];
+        state.selectedAudioClipIds = [];
+        state.selectedFilterId = null;
+        state.selectedTextId = tc.id;
+        syncTrack1SelectionClasses();
+        Array.from(document.querySelectorAll('.tl-filter-clip.selected')).forEach((n) => n.classList.remove('selected'));
+        Array.from(document.querySelectorAll('.tl-text-clip.selected')).forEach((n) => n.classList.remove('selected'));
+        txtEl.classList.add('selected');
+        renderInspector();
+        state.lastTextRenderKey = null;
+        renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
+      };
+
+      txtEl.addEventListener('mousedown', (e) => {
+        if (e.target === leftHandle || e.target === rightHandle) return;
+        e.stopPropagation();
+        selectThis();
+        if (e.button === 0) startTextDrag(e, tc, txtEl);
+      });
+      txtEl.addEventListener('click', (e) => e.stopPropagation());
+      txtEl.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        selectThis();
+        openTextClipContextMenu(e, tc);
+      });
+      leftHandle.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        selectThis();
+        startTextTrim(e, tc, 'left');
+      });
+      rightHandle.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        selectThis();
+        startTextTrim(e, tc, 'right');
+      });
+
+      el.textLane.appendChild(txtEl);
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Inspector Bar
   // -------------------------------------------------------------------------
   function renderInspector() {
+    const selText = getSelectedTextObj();
+    if (selText) {
+      el.clipInspector?.classList.remove('hidden');
+      el.inspectorEmpty.classList.add('hidden');
+      el.inspectorIdent?.classList.remove('hidden');
+      el.inspectorControls.classList.remove('hidden');
+      el.inspectorActions?.classList.remove('hidden');
+      el.videoInspectorGroup.classList.add('hidden');
+      el.audioInspectorGroup.classList.add('hidden');
+      if (el.filterInspectorGroup) el.filterInspectorGroup.classList.add('hidden');
+      if (el.textBarInspectorGroup) el.textBarInspectorGroup.classList.remove('hidden');
+
+      el.inspectorTrackBadge.className = 'track-pill txt-pill';
+      el.inspectorTrackBadge.textContent = 'TXT';
+      const firstLine = String(selText.text || '').split(/\r?\n/)[0].trim() || 'Text';
+      el.inspectorClipName.textContent = firstLine.slice(0, 28);
+      const sf = selText.startFrame || 0;
+      const df = Math.max(2, selText.durationFrames || 2);
+      el.inspectorClipRange.textContent = `${sf}f → ${sf + df}f (${df}f, ${formatDurationShort(df / FPS)})`;
+
+      const tr = getTextRenderer();
+      if (el.textBarTemplatePill) el.textBarTemplatePill.textContent = tr?.TEMPLATE_META?.[selText.template]?.shortLabel || 'Text';
+      if (el.textBarLayerBtn) el.textBarLayerBtn.classList.toggle('active', selText.layer === 'under_fx');
+      if (el.textBarLayerLabel) el.textBarLayerLabel.textContent = selText.layer === 'under_fx' ? 'Under FX' : 'Above FX';
+      if (el.deleteClipBtn) {
+        el.deleteClipBtn.disabled = false;
+        el.deleteClipBtn.title = 'Delete Selected Text (Delete / Backspace)';
+      }
+      renderTextInspectorPanel();
+      return;
+    }
+    if (el.textBarInspectorGroup) el.textBarInspectorGroup.classList.add('hidden');
+    if (el.textInspectorPanel) el.textInspectorPanel.classList.add('hidden');
+    if (el.colorGradingPanel) el.colorGradingPanel.classList.remove('hidden');
+
     const selFilter = getSelectedFilterObj();
     if (selFilter) {
       el.clipInspector?.classList.remove('hidden');
@@ -10804,6 +11583,7 @@
     el.videoPlayerA.classList.remove('blending', 'sliding', 'preloading');
     el.videoPlayerB.classList.remove('blending', 'sliding', 'preloading');
     hideBridgePreviewCanvas();
+    hideTextOverlayCanvases();
     state.lastFadeOverlayKey = null;
     if (el.previewTransitionOverlay) {
       el.previewTransitionOverlay.style.opacity = '0';
@@ -11982,6 +12762,7 @@
       setVideoSlotSource('A', null);
       setVideoSlotSource('B', null);
       showBlackScreenPreview();
+      renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
       renderColorGradingPanel();
       return;
     }
@@ -11992,6 +12773,7 @@
       el.videoPlayerA.pause();
       el.videoPlayerB.pause();
       showBlackScreenPreview();
+      renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
       renderColorGradingPanel();
       return;
     }
@@ -12000,6 +12782,7 @@
     const fadeInfo = getActiveFadeOverlayAtFrame(clampedFrame);
     applyFadeOverlay(fadeInfo);
     applyVideoFiltersOverlay(getActiveVideoFiltersAtFrame(clampedFrame));
+    renderTextOverlaysAtTime(clampedFrame / FPS);
 
     const bridgeInfo = getActiveAiMorphAtFrame(clampedFrame);
     if (bridgeInfo) {
@@ -12378,6 +13161,7 @@
     const fadeInfo = getActiveFadeOverlayAtFrame(frame);
     applyFadeOverlay(fadeInfo);
     applyVideoFiltersOverlay(getActiveVideoFiltersAtFrame(frame, timelineSec));
+    renderTextOverlaysAtTime(timelineSec);
 
     const bridgeInfo = getActiveAiMorphAtFrame(frame, timelineSec);
     const slideInfo = bridgeInfo ? null : getActiveSlideAtFrame(frame, timelineSec);
@@ -12869,7 +13653,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.7.1').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.8.0').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -14909,6 +15693,57 @@
         return;
       }
 
+      // Pre-bake active text overlays (Canvas2D -> PNG / kinetic RGBA .mov) before starting FFmpeg export
+      const tr = getTextRenderer();
+      const totalT1ForText = getTotalTrack1Frames();
+      const activeTexts = tr
+        ? (state.project.texts || []).filter(
+            (tc) => (Number(tc.opacity ?? 1) > 0.001) && (tc.startFrame || 0) < totalT1ForText
+          )
+        : [];
+      if (activeTexts.length > 0 && tr) {
+        const resParts = String(exportPayload.resolution || '1920x1080').split('x');
+        const outW = parseInt(resParts[0], 10) || 1920;
+        const outH = parseInt(resParts[1], 10) || 1080;
+        const outFps = state.project.targetFps === 48 ? 48 : 24;
+        const hashByTextId = {};
+        const clipByHash = new Map();
+        for (const tc of activeTexts) {
+          const ah = tr.computeTextAssetKey(tc, outW, outH, outFps);
+          hashByTextId[tc.id] = ah;
+          if (!clipByHash.has(ah)) clipByHash.set(ah, tc);
+        }
+        const uniqueHashes = Array.from(clipByHash.keys());
+        let existingMap = {};
+        try {
+          const checkRes = await apiJson(`/api/projects/${activeProjectId}/text-assets/check`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hashes: uniqueHashes }),
+          });
+          existingMap = checkRes?.existing || {};
+        } catch (_) {
+          existingMap = {};
+        }
+        const missingHashes = uniqueHashes.filter((h) => !existingMap[h]);
+        for (let i = 0; i < missingHashes.length; i += 1) {
+          if (!state.activeExportJob || state.activeExportJob.cancelling) {
+            finishExportUIAsCancelled();
+            return;
+          }
+          const h = missingHashes[i];
+          const tc = clipByHash.get(h);
+          el.exportStatusText.textContent = `Rendering text overlays (${i + 1}/${missingHashes.length})...`;
+          const baked = await tr.bakeTextAssetForExport(tc, outW, outH, outFps);
+          await apiJson(`/api/projects/${activeProjectId}/text-assets`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(baked),
+          });
+        }
+        exportPayload.textAssetHashes = hashByTextId;
+      }
+
       const { job } = await apiJson(`/api/projects/${activeProjectId}/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -15655,6 +16490,7 @@
     el.timelineRuler.addEventListener('mousedown', startTimelineScrub);
 
     [
+      el.textLane,
       el.filterLane,
       el.track1Lane,
       el.track0Lane,
@@ -15665,7 +16501,7 @@
       if (!lane) return;
       lane.addEventListener('mousedown', (e) => {
         if (e.button !== 0) return;
-        if (e.target && e.target.closest && e.target.closest('.tl-clip, .tl-junction-btn, .tl-filter-clip, .tl-beat-dot')) return;
+        if (e.target && e.target.closest && e.target.closest('.tl-clip, .tl-junction-btn, .tl-filter-clip, .tl-text-clip, .tl-beat-dot')) return;
         startTimelineScrub(e);
       });
     });
@@ -16295,6 +17131,263 @@
       };
     }
 
+    // Text & Titles Track, Popover, Context Menu & Inspector Wiring (v1.8.0)
+    populateTextFontAndAnimOptions();
+    if (el.trackBtnText) {
+      el.trackBtnText.onclick = (e) => {
+        e.stopPropagation();
+        openTextMenuPopover(state.playheadFrame, el.trackBtnText);
+      };
+    }
+    if (el.trackHeaderTxtBtn) {
+      el.trackHeaderTxtBtn.onclick = (e) => {
+        e.stopPropagation();
+        openTextMenuPopover(state.playheadFrame, el.trackHeaderTxtBtn);
+      };
+    }
+    if (el.textLane) {
+      el.textLane.addEventListener('contextmenu', (e) => {
+        if (e.target && e.target.closest && e.target.closest('.tl-text-clip')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const rect = el.textLane.getBoundingClientRect();
+        const clickFrame = Math.max(0, Math.round((e.clientX - rect.left) / state.pxPerFrame));
+        openTextMenuPopover(clickFrame, el.textLane, e.clientX);
+      });
+    }
+    if (el.textMenuPopover) {
+      Array.from(el.textMenuPopover.querySelectorAll('[data-text-template]')).forEach((btn) => {
+        btn.onclick = () => addTextClipAtPlayhead(btn.dataset.textTemplate, state.textMenuTargetFrame);
+      });
+    }
+    if (el.txtCtxDuplicateBtn) {
+      el.txtCtxDuplicateBtn.onclick = () => {
+        const tid = state.activeTextContextId;
+        closeTextClipContextMenu();
+        if (tid) duplicateTextById(tid);
+      };
+    }
+    if (el.txtCtxToggleLayerBtn) {
+      el.txtCtxToggleLayerBtn.onclick = () => {
+        const tid = state.activeTextContextId;
+        closeTextClipContextMenu();
+        if (tid) toggleTextLayerById(tid);
+      };
+    }
+    if (el.txtCtxDeleteBtn) {
+      el.txtCtxDeleteBtn.onclick = () => {
+        const tid = state.activeTextContextId;
+        closeTextClipContextMenu();
+        if (tid) deleteTextById(tid);
+      };
+    }
+    if (el.textBarLayerBtn) {
+      el.textBarLayerBtn.onclick = () => {
+        const tc = getSelectedTextObj();
+        if (tc) toggleTextLayerById(tc.id);
+      };
+    }
+    if (el.textBarDuplicateBtn) {
+      el.textBarDuplicateBtn.onclick = () => {
+        const tc = getSelectedTextObj();
+        if (tc) duplicateTextById(tc.id);
+      };
+    }
+    if (el.txtDuplicateBtn) {
+      el.txtDuplicateBtn.onclick = () => {
+        const tc = getSelectedTextObj();
+        if (tc) duplicateTextById(tc.id);
+      };
+    }
+    if (el.txtCloseBtn) {
+      el.txtCloseBtn.onclick = () => {
+        state.selectedTextId = null;
+        renderTextLaneClips();
+        renderInspector();
+        state.lastTextRenderKey = null;
+        renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
+      };
+    }
+    if (el.txtTemplateSelect) {
+      el.txtTemplateSelect.onchange = () => {
+        const tr = getTextRenderer();
+        const tc = getSelectedTextObj();
+        if (!tr || !tc) return;
+        const tpl = el.txtTemplateSelect.value;
+        const meta = tr.TEMPLATE_META?.[tpl];
+        if (!meta) return;
+        const patch = Object.assign({}, meta.defaults);
+        if (tpl !== 'credits_scroll' && tc.template !== 'credits_scroll') {
+          patch.text = tc.text;
+          patch.subtext = tc.subtext;
+        }
+        applyTextClipMutation(patch);
+      };
+    }
+    if (el.txtLayerAboveBtn) el.txtLayerAboveBtn.onclick = () => applyTextClipMutation({ layer: 'above_fx' });
+    if (el.txtLayerUnderBtn) el.txtLayerUnderBtn.onclick = () => applyTextClipMutation({ layer: 'under_fx' });
+
+    const bindTextInputLive = (node, buildPatch, isInspectorSync = false) => {
+      if (!node) return;
+      node.addEventListener('focus', () => { state.textInspectorUndoPending = true; });
+      node.addEventListener('input', () => {
+        const doUndo = state.textInspectorUndoPending;
+        if (doUndo) state.textInspectorUndoPending = false;
+        applyTextClipMutation(buildPatch(node), { skipUndo: !doUndo, skipInspector: !isInspectorSync });
+      });
+      node.addEventListener('change', () => {
+        state.textInspectorUndoPending = false;
+        renderInspector();
+        scheduleAutoSave();
+      });
+    };
+    bindTextInputLive(el.txtMainInput, (n) => ({ text: n.value }));
+    bindTextInputLive(el.txtSubInput, (n) => ({ subtext: n.value }));
+    if (el.txtFontSelect) el.txtFontSelect.onchange = () => applyTextClipMutation({ fontFamily: el.txtFontSelect.value });
+    if (el.txtWeightSelect) el.txtWeightSelect.onchange = () => applyTextClipMutation({ fontWeight: Number(el.txtWeightSelect.value) || 700 });
+    if (el.txtItalicBtn) el.txtItalicBtn.onclick = () => { const tc = getSelectedTextObj(); if (tc) applyTextClipMutation({ italic: !tc.italic }); };
+    if (el.txtUppercaseBtn) el.txtUppercaseBtn.onclick = () => { const tc = getSelectedTextObj(); if (tc) applyTextClipMutation({ uppercase: !tc.uppercase }); };
+    [el.txtAlignLeftBtn, el.txtAlignCenterBtn, el.txtAlignRightBtn].forEach((b) => {
+      if (b) b.onclick = () => applyTextClipMutation({ align: b.dataset.align });
+    });
+    bindTextInputLive(el.txtFontSizeInput, (n) => ({ fontSize: Number(n.value) || 60 }));
+    bindTextInputLive(el.txtSubSizeInput, (n) => ({ subSize: Number(n.value) || 24 }));
+    bindTextInputLive(el.txtLetterSpacingInput, (n) => ({ letterSpacing: Number(n.value) || 0 }));
+    bindTextInputLive(el.txtLineHeightInput, (n) => ({ lineHeight: Number(n.value) || 1.25 }));
+    bindTextInputLive(el.txtColorInput, (n) => ({ color: n.value }));
+    if (el.txtGradientToggle) el.txtGradientToggle.onchange = () => applyTextClipMutation({ gradientEnabled: el.txtGradientToggle.checked });
+    bindTextInputLive(el.txtGradientColor2Input, (n) => ({ gradientColor2: n.value }));
+    bindTextInputLive(el.txtOpacityInput, (n) => ({ opacity: Math.max(0, Math.min(100, Number(n.value))) / 100 }));
+    bindTextInputLive(el.txtStrokeWidthInput, (n) => ({ strokeWidth: Math.max(0, Number(n.value) || 0) }));
+    bindTextInputLive(el.txtStrokeColorInput, (n) => ({ strokeColor: n.value }));
+    if (el.txtShadowToggle) el.txtShadowToggle.onchange = () => applyTextClipMutation({ shadowEnabled: el.txtShadowToggle.checked });
+    bindTextInputLive(el.txtShadowBlurInput, (n) => ({ shadowBlur: Math.max(0, Number(n.value) || 0) }));
+    if (el.txtBoxToggle) el.txtBoxToggle.onchange = () => applyTextClipMutation({ boxEnabled: el.txtBoxToggle.checked });
+    bindTextInputLive(el.txtBoxColorInput, (n) => ({ boxColor: n.value }));
+    bindTextInputLive(el.txtBoxOpacityInput, (n) => ({ boxOpacity: Math.max(0, Math.min(100, Number(n.value))) / 100 }));
+    bindTextInputLive(el.txtBoxRadiusInput, (n) => ({ boxRadius: Math.max(0, Number(n.value) || 0) }));
+    if (el.txtAccentBarToggle) el.txtAccentBarToggle.onchange = () => applyTextClipMutation({ accentBar: el.txtAccentBarToggle.checked });
+    bindTextInputLive(el.txtAccentColorInput, (n) => ({ accentColor: n.value }));
+    if (el.txtDividerToggle) el.txtDividerToggle.onchange = () => applyTextClipMutation({ divider: el.txtDividerToggle.checked });
+    bindTextInputLive(el.txtDimBackdropInput, (n) => ({ dimBackdrop: Math.max(0, Math.min(100, Number(n.value) || 0)) / 100 }));
+    bindTextInputLive(el.txtPosXInput, (n) => ({ x: Math.max(0, Math.min(100, Number(n.value) || 0)) / 100 }));
+    bindTextInputLive(el.txtPosYInput, (n) => ({ y: Math.max(0, Math.min(100, Number(n.value) || 0)) / 100 }));
+    Array.from(document.querySelectorAll('.txt-preset-btn')).forEach((btn) => {
+      btn.onclick = () => applyTextClipMutation({
+        x: Number(btn.dataset.posX),
+        y: Number(btn.dataset.posY),
+        align: btn.dataset.posAlign || 'center',
+      });
+    });
+    if (el.txtAnimInSelect) el.txtAnimInSelect.onchange = () => applyTextClipMutation({ animIn: el.txtAnimInSelect.value }, { skipInspector: false });
+    if (el.txtAnimOutSelect) el.txtAnimOutSelect.onchange = () => applyTextClipMutation({ animOut: el.txtAnimOutSelect.value }, { skipInspector: false });
+    bindTextInputLive(el.txtAnimInFramesInput, (n) => ({ animInFrames: Math.max(0, Number(n.value) || 0) }));
+    bindTextInputLive(el.txtAnimOutFramesInput, (n) => ({ animOutFrames: Math.max(0, Number(n.value) || 0) }));
+
+    if (el.txtUploadFontBtn && el.customFontUploadInput) {
+      el.txtUploadFontBtn.onclick = () => el.customFontUploadInput.click();
+      el.customFontUploadInput.onchange = async () => {
+        const file = el.customFontUploadInput.files?.[0];
+        el.customFontUploadInput.value = '';
+        if (!file) return;
+        try {
+          const dataUrl = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(new Error('Failed to read font file'));
+            reader.readAsDataURL(file);
+          });
+          const res = await apiJson('/api/fonts/upload', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ filename: file.name, dataBase64: dataUrl }),
+          });
+          await loadCustomFonts();
+          if (res?.font?.family) {
+            applyTextClipMutation({ fontFamily: res.font.family });
+            showToast(`Loaded custom font: ${res.font.label}`, 'success');
+          }
+        } catch (err) {
+          showToast(`Font upload failed: ${err.message}`, 'error');
+        }
+      };
+    }
+    if (el.txtDeleteFontBtn) {
+      el.txtDeleteFontBtn.onclick = async () => {
+        const tc = getSelectedTextObj();
+        if (!tc) return;
+        const match = (state.customFonts || []).find((f) => f.family === tc.fontFamily);
+        if (!match) return;
+        try {
+          await apiJson(`/api/fonts/${encodeURIComponent(match.filename)}`, { method: 'DELETE' });
+          await loadCustomFonts();
+          applyTextClipMutation({ fontFamily: 'gCut Montserrat' });
+          showToast(`Deleted custom font: ${match.label}`, 'info');
+        } catch (err) {
+          showToast(`Could not delete font: ${err.message}`, 'error');
+        }
+      };
+    }
+
+    // Direct drag-to-position text overlays on #previewStage
+    if (el.previewStage) {
+      el.previewStage.addEventListener('mousedown', (e) => {
+        if (e.button !== 0 || state.isPlaying || state.previewSourceId || !state.project) return;
+        if (state.textHitBounds.size === 0) return;
+        const stageRect = el.previewStage.getBoundingClientRect();
+        const fit = getFittedStageRect();
+        const px = ((e.clientX - stageRect.left) - fit.left) * (1920 / fit.width);
+        const py = ((e.clientY - stageRect.top) - fit.top) * (1080 / fit.height);
+        const entries = Array.from(state.textHitBounds.entries()).reverse();
+        const hit = entries.find(([, b]) => px >= b.x - 16 && px <= b.x + b.w + 16 && py >= b.y - 16 && py <= b.y + b.h + 16);
+        if (!hit) return;
+        const [textId] = hit;
+        const tc = (state.project.texts || []).find((t) => t.id === textId);
+        if (!tc || tc.template === 'credits_scroll') return;
+        e.preventDefault();
+        e.stopPropagation();
+        state.selectedClip = null;
+        state.selectedTrack1ClipIds = [];
+        state.selectedAudioClipIds = [];
+        state.selectedFilterId = null;
+        state.selectedTextId = tc.id;
+        syncTrack1SelectionClasses();
+        renderTextLaneClips();
+        renderInspector();
+        pushUndoState();
+        state.textStageDrag = { id: tc.id, startX: e.clientX, startY: e.clientY, origX: tc.x, origY: tc.y, snapX: false, snapY: false };
+        const onMove = (me) => {
+          if (!state.textStageDrag) return;
+          let nx = Math.max(0, Math.min(1, state.textStageDrag.origX + (me.clientX - state.textStageDrag.startX) / fit.width));
+          let ny = Math.max(0, Math.min(1, state.textStageDrag.origY + (me.clientY - state.textStageDrag.startY) / fit.height));
+          const sx = Math.abs(nx - 0.5) < 0.012;
+          const sy = Math.abs(ny - 0.5) < 0.012;
+          if (sx) nx = 0.5;
+          if (sy) ny = 0.5;
+          state.textStageDrag.snapX = sx;
+          state.textStageDrag.snapY = sy;
+          tc.x = Math.round(nx * 10000) / 10000;
+          tc.y = Math.round(ny * 10000) / 10000;
+          delete tc.assetHash;
+          delete tc.assetPath;
+          if (el.txtPosXInput) el.txtPosXInput.value = String(Math.round(tc.x * 100));
+          if (el.txtPosYInput) el.txtPosYInput.value = String(Math.round(tc.y * 100));
+          state.lastTextRenderKey = null;
+          renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
+        };
+        const onUp = () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+          state.textStageDrag = null;
+          state.lastTextRenderKey = null;
+          renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
+          scheduleAutoSave();
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+      });
+    }
+
     if (el.clipMuteToggleBtn) {
       el.clipMuteToggleBtn.onclick = () => {
         const sel = getSelectedClipObj();
@@ -16583,6 +17676,19 @@
       }
       if (state.fxContextFilterId && el.fxClipContextMenu && !el.fxClipContextMenu.contains(e.target)) {
         closeFxClipContextMenu();
+      }
+      if (
+        state.textMenuOpen &&
+        el.textMenuPopover &&
+        !el.textMenuPopover.contains(e.target) &&
+        !(el.trackBtnText && el.trackBtnText.contains(e.target)) &&
+        !(el.trackHeaderTxtBtn && el.trackHeaderTxtBtn.contains(e.target)) &&
+        !(e.button === 2 && el.textLane && el.textLane.contains(e.target))
+      ) {
+        closeTextMenuPopover();
+      }
+      if (state.activeTextContextId && el.textClipContextMenu && !el.textClipContextMenu.contains(e.target)) {
+        closeTextClipContextMenu();
       }
     });
 
@@ -17301,12 +18407,14 @@
         return; // Ignore timeline editing hotkeys while in full screen
       }
 
-      if (e.key === 'Escape' && (state.a0MenuOpen || state.fxMenuOpen || state.videoContextClipId || state.audioContextClipId || state.fxContextFilterId)) {
+      if (e.key === 'Escape' && (state.a0MenuOpen || state.fxMenuOpen || state.textMenuOpen || state.videoContextClipId || state.audioContextClipId || state.fxContextFilterId || state.activeTextContextId)) {
         closeA0MenuPopover();
         closeFxMenuPopover();
+        closeTextMenuPopover();
         closeVideoClipContextMenu();
         closeAudioClipContextMenu();
         closeFxClipContextMenu();
+        closeTextClipContextMenu();
         return;
       }
       if (e.key === 'Escape' && el.cancelExportConfirmModal && !el.cancelExportConfirmModal.classList.contains('hidden')) {
@@ -17397,7 +18505,7 @@
         e.preventDefault();
         trimRightAtPlayhead();
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (state.selectedClip || state.selectedFilterId || getSelectedTrack1ClipIds().length > 0 || getSelectedAudioClipIds().length > 0) {
+        if (state.selectedClip || state.selectedFilterId || state.selectedTextId || getSelectedTrack1ClipIds().length > 0 || getSelectedAudioClipIds().length > 0) {
           e.preventDefault();
           deleteSelectedClip();
         }
@@ -17414,6 +18522,7 @@
     prepareMagSnapIcon();
     drawVuMeter(true);
     wireEvents();
+    loadCustomFonts();
 
     try {
       state.systemStatus = await apiJson('/api/system/status');
