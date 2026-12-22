@@ -1,11 +1,23 @@
 {
-  "version": "1.9.1",
+  "version": "1.9.2",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.9.2",
+      "type": "tiny",
+      "date": "2026-12-22",
+      "title": "Fix RIFE Detection After Update & Auto-Restore Stashed Local Tools",
+      "changes": [
+        "Fixed auto-update so it no longer runs git stash push -u (which previously swept untracked bin/ RIFE and Real-ESRGAN binaries/models into git stash)",
+        "Added bin/, models/, rife*, and realesrgan* patterns to .gitignore so local AI binaries and models are never touched by git updates",
+        "Added safe startup auto-recovery that restores any previously stashed local tool files (bin/, models/, rife*, realesrgan*) from gcut-auto-backup-* stashes without overwriting existing files",
+        "Hardened RIFE and Real-ESRGAN discovery to resolve symlinks (realpath), validate .param/.bin model files, search 1-level nested container folders, and refresh tool binaries dynamically before reporting RIFE missing"
+      ]
+    },
     {
       "version": "1.9.1",
       "type": "tiny",

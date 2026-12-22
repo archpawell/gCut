@@ -1375,28 +1375,212 @@ def process_tool_registration_source(tool_id, source_path, orig_filename=''):
             shutil.rmtree(tmp_extract, ignore_errors=True)
 
 
+def _is_valid_rife_model_dir(d):
+    if not d or not os.path.isdir(d):
+        return False
+    has_param = False
+    has_bin = False
+    try:
+        for entry in os.scandir(d):
+            if not entry.is_file():
+                continue
+            low = entry.name.lower()
+            if low.endswith('.param'):
+                has_param = True
+            elif low.endswith('.bin'):
+                has_bin = True
+            if has_param and has_bin:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _format_rife_missing_error(for_morph=False):
+    if not rife_path and not rife_model_dir:
+        base = 'RIFE AI engine selected, but rife-ncnn-vulkan and model files were not found.'
+    elif not rife_path:
+        base = 'RIFE AI engine selected, but the rife-ncnn-vulkan binary was not found.'
+    else:
+        base = 'RIFE AI engine selected, but valid RIFE model files (.param/.bin) were not found near {}.'.format(rife_path)
+    return (base + ' Switch AI Morph engine to Auto or FFmpeg.') if for_morph else base
+
+
+def _is_stashed_local_tool_relpath(rel_path):
+    norm = str(rel_path or '').replace('\\', '/').lstrip('./')
+    if not norm or norm.startswith('/') or '..' in norm.split('/') or ':' in norm:
+        return False
+    low = norm.lower()
+    return (
+        low.startswith('bin/')
+        or low.startswith('models/')
+        or low.startswith('rife')
+        or low.startswith('realesrgan')
+    )
+
+
+def _restore_stashed_local_tools_if_missing(repo_dir=None):
+    target_dir = os.path.abspath(repo_dir or APP_DIR)
+    if not os.path.isdir(os.path.join(target_dir, '.git')):
+        return 0
+    git_bin = shutil.which('git')
+    if not git_bin:
+        return 0
+    restored = 0
+    target_real = os.path.realpath(target_dir)
+    target_prefix = target_real + os.sep
+    try:
+        res_list = subprocess.run(
+            [git_bin, '-C', target_dir, 'stash', 'list', '--format=%gd%x09%s'],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            check=False,
+        )
+        if res_list.returncode != 0:
+            return 0
+        lines = (res_list.stdout.decode('utf-8', errors='replace') or '').splitlines()
+        candidates = []
+        for line in lines:
+            if '\t' not in line:
+                continue
+            ref, subj = line.split('\t', 1)
+            ref = ref.strip()
+            subj = subj.strip()
+            if ref and 'gcut-auto-backup-' in subj:
+                candidates.append(ref)
+            if len(candidates) >= 10:
+                break
+        for stash_ref in candidates:
+            u_ref = '{}^3'.format(stash_ref)
+            chk = subprocess.run(
+                [git_bin, '-C', target_dir, 'rev-parse', '--verify', '--quiet', u_ref],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+                check=False,
+            )
+            if chk.returncode != 0:
+                continue
+            ls_res = subprocess.run(
+                [git_bin, '-C', target_dir, 'ls-tree', '-r', '-z', u_ref],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15,
+                check=False,
+            )
+            if ls_res.returncode != 0:
+                continue
+            raw_entries = ls_res.stdout.split(b'\x00')
+            for raw in raw_entries:
+                if not raw or b'\t' not in raw:
+                    continue
+                meta_bytes, rel_bytes = raw.split(b'\t', 1)
+                meta_parts = meta_bytes.decode('utf-8', errors='replace').split()
+                if len(meta_parts) < 3 or meta_parts[1] != 'blob':
+                    continue
+                mode_str, _, sha_str = meta_parts[0], meta_parts[1], meta_parts[2]
+                rel_path = rel_bytes.decode('utf-8', errors='replace')
+                if not _is_stashed_local_tool_relpath(rel_path):
+                    continue
+                rel_parts = [p for p in rel_path.replace('\\', '/').split('/') if p and p != '.']
+                if not rel_parts or any(p == '..' for p in rel_parts):
+                    continue
+                dest_path = os.path.join(target_dir, *rel_parts)
+                dest_parent_real = os.path.realpath(os.path.dirname(dest_path))
+                if dest_parent_real != target_real and not dest_parent_real.startswith(target_prefix):
+                    continue
+                if os.path.exists(dest_path):
+                    continue
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                dest_real = os.path.realpath(dest_path)
+                if not dest_real.startswith(target_prefix):
+                    continue
+                blob_res = subprocess.run(
+                    [git_bin, '-C', target_dir, 'cat-file', 'blob', sha_str],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=60,
+                    check=False,
+                )
+                if blob_res.returncode != 0:
+                    continue
+                tmp_file = '{}.tmp.{}.{}'.format(dest_path, os.getpid(), secrets.token_hex(4))
+                try:
+                    with open(tmp_file, 'wb') as f:
+                        f.write(blob_res.stdout)
+                    if mode_str == '100755':
+                        try:
+                            os.chmod(tmp_file, 0o755)
+                        except Exception:
+                            pass
+                    os.replace(tmp_file, dest_path)
+                    restored += 1
+                finally:
+                    if os.path.exists(tmp_file):
+                        try:
+                            os.unlink(tmp_file)
+                        except Exception:
+                            pass
+    except Exception:
+        pass
+    if restored > 0:
+        print('Restored {} stashed local tool file(s) from git stash backup.'.format(restored), flush=True)
+        if repo_dir is None:
+            refresh_tool_binaries(reprobe_hw=False)
+    return restored
+
+
 def find_rife_binary():
     env_path = str(os.environ.get('GCUT_RIFE_PATH') or '').strip()
     if env_path and os.path.isfile(env_path):
         return env_path
-    app_candidates = [
-        os.path.join(APP_DIR, 'bin', 'rife-ncnn-vulkan'),
-        os.path.join(APP_DIR, 'rife-ncnn-vulkan'),
-    ]
-    for candidate in app_candidates:
-        if os.path.isfile(candidate):
-            return candidate
+    exe_names = ('rife-ncnn-vulkan.exe', 'rife-ncnn-vulkan') if sys.platform == 'win32' else ('rife-ncnn-vulkan',)
+    app_bases = [os.path.join(APP_DIR, 'bin'), APP_DIR]
+    for base in app_bases:
+        for ename in exe_names:
+            candidate = os.path.join(base, ename)
+            if os.path.isfile(candidate):
+                return candidate
+        if os.path.isdir(base):
+            try:
+                for entry in sorted(os.scandir(base), key=lambda e: e.name):
+                    if entry.is_dir() and entry.name.lower().startswith('rife'):
+                        for ename in exe_names:
+                            nested = os.path.join(entry.path, ename)
+                            if os.path.isfile(nested):
+                                return nested
+            except Exception:
+                pass
     return find_binary('rife-ncnn-vulkan')
 
 
 def find_rife_model_dir(rife_bin=None):
-    preferred = ('rife-v4.6', 'rife-v4.26', 'rife-v4.25', 'rife-v4', 'rife-anime')
+    preferred = (
+        'rife-v4.6', 'rife-v4.26', 'rife-v4.25', 'rife-v4.22',
+        'rife-v4.15', 'rife-v4', 'rife-anime', 'rife-HD', 'rife-UHD',
+    )
     env_dir = str(os.environ.get('GCUT_RIFE_MODEL_DIR') or '').strip()
     if env_dir and os.path.isdir(env_dir):
-        return env_dir
+        if _is_valid_rife_model_dir(env_dir):
+            return env_dir
+        try:
+            for name in preferred:
+                cand = os.path.join(env_dir, name)
+                if _is_valid_rife_model_dir(cand):
+                    return cand
+        except Exception:
+            pass
+    local_root = get_local_tools_paths()['root']
     search_roots = [
         os.path.join(APP_DIR, 'bin'),
         APP_DIR,
+        os.path.join(local_root, 'bin'),
+        local_root,
         '/opt/homebrew/share/rife-ncnn-vulkan',
         '/opt/homebrew/opt/rife-ncnn-vulkan/share',
         '/usr/local/share/rife-ncnn-vulkan',
@@ -1404,22 +1588,51 @@ def find_rife_model_dir(rife_bin=None):
         os.path.join(get_home_dir(), 'Applications', 'rife-ncnn-vulkan'),
     ]
     if rife_bin:
-        bin_dir = os.path.dirname(os.path.abspath(rife_bin))
-        search_roots.insert(0, bin_dir)
-        search_roots.insert(1, os.path.dirname(bin_dir))
+        abs_dir = os.path.dirname(os.path.abspath(rife_bin))
+        real_dir = os.path.dirname(os.path.realpath(rife_bin))
+        bin_roots = [
+            real_dir,
+            os.path.dirname(real_dir),
+            os.path.join(os.path.dirname(real_dir), 'share', 'rife-ncnn-vulkan'),
+            abs_dir,
+            os.path.dirname(abs_dir),
+        ]
+        for br in reversed(bin_roots):
+            if br and br not in search_roots:
+                search_roots.insert(0, br)
+    seen_roots = set()
     for root in search_roots:
-        if not root or not os.path.isdir(root):
+        if not root:
             continue
+        root_key = os.path.realpath(root)
+        if root_key in seen_roots or not os.path.isdir(root):
+            continue
+        seen_roots.add(root_key)
         for name in preferred:
             cand = os.path.join(root, name)
-            if os.path.isdir(cand):
+            if _is_valid_rife_model_dir(cand):
                 return cand
         try:
             for entry in sorted(os.scandir(root), key=lambda e: e.name):
-                if entry.is_dir() and entry.name.lower().startswith('rife'):
+                if not entry.is_dir() or not entry.name.lower().startswith('rife'):
+                    continue
+                if _is_valid_rife_model_dir(entry.path):
                     return entry.path
+                # Container folder (e.g. rife-ncnn-vulkan-20221029-macos/): check 1 level deeper
+                for name in preferred:
+                    nested = os.path.join(entry.path, name)
+                    if _is_valid_rife_model_dir(nested):
+                        return nested
+                try:
+                    for sub in sorted(os.scandir(entry.path), key=lambda e: e.name):
+                        if sub.is_dir() and sub.name.lower().startswith('rife') and _is_valid_rife_model_dir(sub.path):
+                            return sub.path
+                except Exception:
+                    pass
         except Exception:
             pass
+        if _is_valid_rife_model_dir(root):
+            return root
     return None
 
 
@@ -1448,8 +1661,14 @@ def find_realesrgan_model(bin_path=None):
     if env_dir:
         search_dirs.append(env_dir)
     if bin_path:
+        real_bdir = os.path.dirname(os.path.realpath(bin_path))
         bdir = os.path.dirname(os.path.abspath(bin_path))
-        search_dirs.extend([os.path.join(bdir, 'models'), bdir])
+        search_dirs.extend([
+            os.path.join(real_bdir, 'models'),
+            real_bdir,
+            os.path.join(bdir, 'models'),
+            bdir,
+        ])
     search_dirs.extend([
         '/opt/homebrew/share/realesrgan-ncnn-vulkan/models',
         '/usr/local/share/realesrgan-ncnn-vulkan/models',
@@ -6256,10 +6475,9 @@ def _resolve_effective_morph_engine(requested):
         return 'rife' if (rife_path and rife_model_dir) else 'ffmpeg'
     if req == 'rife':
         if not (rife_path and rife_model_dir):
-            raise ValueError(
-                'RIFE AI engine selected, but rife-ncnn-vulkan or model files were not found. '
-                'Switch AI Morph engine to Auto or FFmpeg.'
-            )
+            refresh_tool_binaries(reprobe_hw=False)
+        if not (rife_path and rife_model_dir):
+            raise ValueError(_format_rife_missing_error(for_morph=True))
         return 'rife'
     return 'ffmpeg'
 
@@ -9554,8 +9772,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     'else\n'
                     '  git remote add origin "$2"\n'
                     'fi\n'
-                    'if [ -n "$(git status --porcelain)" ]; then\n'
-                    '  git stash push -u -m "gcut-auto-backup-$(date +%s)" >/dev/null 2>&1 || true\n'
+                    'if ! git diff --quiet || ! git diff --cached --quiet; then\n'
+                    '  git stash push -m "gcut-auto-backup-$(date +%s)" >/dev/null 2>&1 || true\n'
                     'fi\n'
                     'git fetch origin\n'
                     'git reset --hard origin/main\n'
@@ -11922,8 +12140,10 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             has_cache = os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0
             if eng == 'rife' and not is_source_natively_48fps(source) and not has_cache:
                 if not (rife_path and rife_model_dir):
+                    refresh_tool_binaries(reprobe_hw=False)
+                if not (rife_path and rife_model_dir):
                     return self.send_json(400, {
-                        'error': 'RIFE AI engine selected, but rife-ncnn-vulkan or model files were not found.'
+                        'error': _format_rife_missing_error(for_morph=False)
                     })
 
             job, queued = _enqueue_source_interpolation(paths_obj, source, eng)
@@ -12000,8 +12220,10 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     for s, pair_eng in in_use_pairs
                 )
                 if needs_rife and not (rife_path and rife_model_dir):
+                    refresh_tool_binaries(reprobe_hw=False)
+                if needs_rife and not (rife_path and rife_model_dir):
                     return self.send_json(400, {
-                        'error': 'RIFE AI engine selected, but rife-ncnn-vulkan or model files were not found.'
+                        'error': _format_rife_missing_error(for_morph=False)
                     })
 
                 if set_target:
@@ -12717,6 +12939,7 @@ class GCutHTTPServer(ThreadingHTTPServer):
 def init_runtime():
     os.makedirs(PROJECTS_ROOT, exist_ok=True)
     sync_asset_to_public('magnet.png')
+    _restore_stashed_local_tools_if_missing()
     threading.Thread(target=probe_hardware_encoders, daemon=True).start()
 
 

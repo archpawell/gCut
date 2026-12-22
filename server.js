@@ -690,27 +690,181 @@ function findBinary(name) {
 let ffmpegPath = findBinary('ffmpeg');
 let ffprobePath = findBinary('ffprobe');
 
+function isValidRifeModelDir(d) {
+  if (!d || !fs.existsSync(d)) return false;
+  try {
+    if (!fs.statSync(d).isDirectory()) return false;
+    let hasParam = false;
+    let hasBin = false;
+    for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const low = entry.name.toLowerCase();
+      if (low.endsWith('.param')) hasParam = true;
+      else if (low.endsWith('.bin')) hasBin = true;
+      if (hasParam && hasBin) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function formatRifeMissingError(forMorph = false) {
+  let base;
+  if (!rifePath && !rifeModelDir) {
+    base = 'RIFE AI engine selected, but rife-ncnn-vulkan and model files were not found.';
+  } else if (!rifePath) {
+    base = 'RIFE AI engine selected, but the rife-ncnn-vulkan binary was not found.';
+  } else {
+    base = `RIFE AI engine selected, but valid RIFE model files (.param/.bin) were not found near ${rifePath}.`;
+  }
+  return forMorph ? `${base} Switch AI Morph engine to Auto or FFmpeg.` : base;
+}
+
+function isStashedLocalToolRelpath(relPath) {
+  const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!norm || norm.startsWith('/') || norm.split('/').includes('..') || norm.includes(':')) {
+    return false;
+  }
+  const low = norm.toLowerCase();
+  return (
+    low.startsWith('bin/') ||
+    low.startsWith('models/') ||
+    low.startsWith('rife') ||
+    low.startsWith('realesrgan')
+  );
+}
+
+function restoreStashedLocalToolsIfMissing(repoDir = __dirname) {
+  const targetDir = path.resolve(repoDir);
+  if (!fs.existsSync(path.join(targetDir, '.git'))) return 0;
+  let restored = 0;
+  const targetReal = fs.realpathSync(targetDir);
+  const targetPrefix = targetReal + path.sep;
+  try {
+    const rawList = execFileSync('git', ['-C', targetDir, 'stash', 'list', '--format=%gd%x09%s'], {
+      encoding: 'utf8',
+      timeout: 10000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const candidates = [];
+    for (const line of rawList.split(/\r?\n/)) {
+      const tabIdx = line.indexOf('\t');
+      if (tabIdx === -1) continue;
+      const ref = line.slice(0, tabIdx).trim();
+      const subj = line.slice(tabIdx + 1).trim();
+      if (ref && subj.includes('gcut-auto-backup-')) candidates.push(ref);
+      if (candidates.length >= 10) break;
+    }
+    for (const stashRef of candidates) {
+      const uRef = `${stashRef}^3`;
+      try {
+        execFileSync('git', ['-C', targetDir, 'rev-parse', '--verify', '--quiet', uRef], {
+          stdio: 'ignore',
+          timeout: 10000,
+        });
+      } catch {
+        continue;
+      }
+      const treeBuf = execFileSync('git', ['-C', targetDir, 'ls-tree', '-r', '-z', uRef], {
+        timeout: 15000,
+        maxBuffer: 32 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      for (const raw of treeBuf.toString('utf8').split('\0')) {
+        if (!raw) continue;
+        const tabIdx = raw.indexOf('\t');
+        if (tabIdx === -1) continue;
+        const metaParts = raw.slice(0, tabIdx).split(/\s+/);
+        if (metaParts.length < 3 || metaParts[1] !== 'blob') continue;
+        const [modeStr, , shaStr] = metaParts;
+        const relPath = raw.slice(tabIdx + 1);
+        if (!isStashedLocalToolRelpath(relPath)) continue;
+        const relParts = relPath.replace(/\\/g, '/').split('/').filter((p) => p && p !== '.');
+        if (relParts.length === 0 || relParts.some((p) => p === '..')) continue;
+        const destPath = path.join(targetDir, ...relParts);
+        if (fs.existsSync(destPath)) continue;
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        const parentReal = fs.realpathSync(path.dirname(destPath));
+        if (parentReal !== targetReal && !parentReal.startsWith(targetPrefix)) continue;
+        const blobBuf = execFileSync('git', ['-C', targetDir, 'cat-file', 'blob', shaStr], {
+          timeout: 60000,
+          maxBuffer: 512 * 1024 * 1024,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        const tmpFile = `${destPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+        try {
+          fs.writeFileSync(tmpFile, blobBuf);
+          if (modeStr === '100755') {
+            try { fs.chmodSync(tmpFile, 0o755); } catch {}
+          }
+          fs.renameSync(tmpFile, destPath);
+          restored += 1;
+        } finally {
+          if (fs.existsSync(tmpFile)) {
+            try { fs.unlinkSync(tmpFile); } catch {}
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore git recovery errors on startup
+  }
+  if (restored > 0) {
+    console.log(`Restored ${restored} stashed local tool file(s) from git stash backup.`);
+  }
+  return restored;
+}
+
 function findRifeBinary() {
   const envPath = String(process.env.GCUT_RIFE_PATH || '').trim();
   if (envPath && fs.existsSync(envPath) && fs.statSync(envPath).isFile()) return envPath;
-  const appCandidates = [
-    path.join(__dirname, 'bin', 'rife-ncnn-vulkan'),
-    path.join(__dirname, 'rife-ncnn-vulkan'),
-  ];
-  for (const cand of appCandidates) {
-    if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+  const exeNames = process.platform === 'win32'
+    ? ['rife-ncnn-vulkan.exe', 'rife-ncnn-vulkan']
+    : ['rife-ncnn-vulkan'];
+  const appBases = [path.join(__dirname, 'bin'), __dirname];
+  for (const base of appBases) {
+    for (const ename of exeNames) {
+      const cand = path.join(base, ename);
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+    }
+    if (fs.existsSync(base) && fs.statSync(base).isDirectory()) {
+      try {
+        const dirs = fs.readdirSync(base, { withFileTypes: true })
+          .filter((e) => e.isDirectory() && e.name.toLowerCase().startsWith('rife'))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        for (const d of dirs) {
+          for (const ename of exeNames) {
+            const nested = path.join(base, d.name, ename);
+            if (fs.existsSync(nested) && fs.statSync(nested).isFile()) return nested;
+          }
+        }
+      } catch {}
+    }
   }
   return findBinary('rife-ncnn-vulkan');
 }
 
 function findRifeModelDir(rifeBin = null) {
-  const preferred = ['rife-v4.6', 'rife-v4.26', 'rife-v4.25', 'rife-v4', 'rife-anime'];
+  const preferred = [
+    'rife-v4.6', 'rife-v4.26', 'rife-v4.25', 'rife-v4.22',
+    'rife-v4.15', 'rife-v4', 'rife-anime', 'rife-HD', 'rife-UHD',
+  ];
   const envDir = String(process.env.GCUT_RIFE_MODEL_DIR || '').trim();
-  if (envDir && fs.existsSync(envDir) && fs.statSync(envDir).isDirectory()) return envDir;
+  if (envDir && fs.existsSync(envDir) && fs.statSync(envDir).isDirectory()) {
+    if (isValidRifeModelDir(envDir)) return envDir;
+    for (const name of preferred) {
+      const cand = path.join(envDir, name);
+      if (isValidRifeModelDir(cand)) return cand;
+    }
+  }
   const home = os.homedir();
+  const localRoot = getLocalToolsPaths().root;
   const searchRoots = [
     path.join(__dirname, 'bin'),
     __dirname,
+    path.join(localRoot, 'bin'),
+    localRoot,
     '/opt/homebrew/share/rife-ncnn-vulkan',
     '/opt/homebrew/opt/rife-ncnn-vulkan/share',
     '/usr/local/share/rife-ncnn-vulkan',
@@ -718,23 +872,59 @@ function findRifeModelDir(rifeBin = null) {
     path.join(home, 'Applications', 'rife-ncnn-vulkan'),
   ];
   if (rifeBin) {
-    const binDir = path.dirname(path.resolve(rifeBin));
-    searchRoots.unshift(binDir, path.dirname(binDir));
+    const absDir = path.dirname(path.resolve(rifeBin));
+    let realDir = absDir;
+    try { realDir = path.dirname(fs.realpathSync(rifeBin)); } catch {}
+    const binRoots = [
+      realDir,
+      path.dirname(realDir),
+      path.join(path.dirname(realDir), 'share', 'rife-ncnn-vulkan'),
+      absDir,
+      path.dirname(absDir),
+    ];
+    for (const br of binRoots.reverse()) {
+      if (br && !searchRoots.includes(br)) searchRoots.unshift(br);
+    }
   }
+  const seen = new Set();
   for (const root of searchRoots) {
-    if (!root || !fs.existsSync(root) || !fs.statSync(root).isDirectory()) continue;
+    if (!root || !fs.existsSync(root)) continue;
+    let key = root;
+    try { key = fs.realpathSync(root); } catch {}
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      if (!fs.statSync(root).isDirectory()) continue;
+    } catch {
+      continue;
+    }
     for (const name of preferred) {
       const cand = path.join(root, name);
-      if (fs.existsSync(cand) && fs.statSync(cand).isDirectory()) return cand;
+      if (isValidRifeModelDir(cand)) return cand;
     }
     try {
       const entries = fs.readdirSync(root, { withFileTypes: true })
         .filter((e) => e.isDirectory() && e.name.toLowerCase().startsWith('rife'))
         .sort((a, b) => a.name.localeCompare(b.name));
-      if (entries.length > 0) return path.join(root, entries[0].name);
-    } catch {
-      // Ignore permission/read errors
-    }
+      for (const e of entries) {
+        const ep = path.join(root, e.name);
+        if (isValidRifeModelDir(ep)) return ep;
+        for (const name of preferred) {
+          const nested = path.join(ep, name);
+          if (isValidRifeModelDir(nested)) return nested;
+        }
+        try {
+          const subs = fs.readdirSync(ep, { withFileTypes: true })
+            .filter((s) => s.isDirectory() && s.name.toLowerCase().startsWith('rife'))
+            .sort((a, b) => a.name.localeCompare(b.name));
+          for (const s of subs) {
+            const sp = path.join(ep, s.name);
+            if (isValidRifeModelDir(sp)) return sp;
+          }
+        } catch {}
+      }
+    } catch {}
+    if (isValidRifeModelDir(root)) return root;
   }
   return null;
 }
@@ -763,7 +953,9 @@ function findRealesrganModel(binPath = null) {
   if (envDir) dirs.push(envDir);
   if (binPath) {
     const bdir = path.dirname(path.resolve(binPath));
-    dirs.push(path.join(bdir, 'models'), bdir);
+    let realBdir = bdir;
+    try { realBdir = path.dirname(fs.realpathSync(binPath)); } catch {}
+    dirs.push(path.join(realBdir, 'models'), realBdir, path.join(bdir, 'models'), bdir);
   }
   dirs.push(
     '/opt/homebrew/share/realesrgan-ncnn-vulkan/models',
@@ -3812,8 +4004,8 @@ app.post('/api/system/update', async (req, res) => {
         else
           git remote add origin "$2"
         fi
-        if [ -n "$(git status --porcelain)" ]; then
-          git stash push -u -m "gcut-auto-backup-$(date +%s)" >/dev/null 2>&1 || true
+        if ! git diff --quiet || ! git diff --cached --quiet; then
+          git stash push -m "gcut-auto-backup-$(date +%s)" >/dev/null 2>&1 || true
         fi
         git fetch origin
         git reset --hard origin/main
@@ -5939,10 +6131,11 @@ app.post('/api/projects/:id/sources/:sourceId/interpolate', async (req, res) => 
 
     const cachePath = getSource48CachePath(pathsObj, source.id, eng);
     const hasCache = fs.existsSync(cachePath) && fs.statSync(cachePath).size > 0;
-    if (eng === 'rife' && !isSourceNatively48fps(source) && !hasCache && (!rifePath || !rifeModelDir)) {
-      return res.status(400).json({
-        error: 'RIFE AI engine selected, but rife-ncnn-vulkan or model files were not found.',
-      });
+    if (eng === 'rife' && !isSourceNatively48fps(source) && !hasCache) {
+      if (!rifePath || !rifeModelDir) refreshToolBinaries(false);
+      if (!rifePath || !rifeModelDir) {
+        return res.status(400).json({ error: formatRifeMissingError(false) });
+      }
     }
 
     const { job, queued } = await enqueueSourceInterpolation(pathsObj, source, eng);
@@ -6001,10 +6194,9 @@ app.post('/api/projects/:id/interpolate-in-use', async (req, res) => {
       const cp = getSource48CachePath(pathsObj, s.id, 'rife');
       return !(fs.existsSync(cp) && fs.statSync(cp).size > 0);
     });
+    if (needsRife && (!rifePath || !rifeModelDir)) refreshToolBinaries(false);
     if (needsRife && (!rifePath || !rifeModelDir)) {
-      return res.status(400).json({
-        error: 'RIFE AI engine selected, but rife-ncnn-vulkan or model files were not found.',
-      });
+      return res.status(400).json({ error: formatRifeMissingError(false) });
     }
 
     if (setTarget) project.targetFps = 48;
@@ -6049,10 +6241,9 @@ function resolveEffectiveMorphEngine(requested) {
   const req = normalizeMorphEngine(requested);
   if (req === 'auto') return rifePath && rifeModelDir ? 'rife' : 'ffmpeg';
   if (req === 'rife') {
+    if (!rifePath || !rifeModelDir) refreshToolBinaries(false);
     if (!rifePath || !rifeModelDir) {
-      const err = new Error(
-        'RIFE AI engine selected, but rife-ncnn-vulkan or model files were not found. Switch AI Morph engine to Auto or FFmpeg.'
-      );
+      const err = new Error(formatRifeMissingError(true));
       err.statusCode = 400;
       throw err;
     }
@@ -10769,6 +10960,9 @@ app.use((err, _req, res, _next) => {
   res.status(err.status || 500).json({ error: err.message || 'Internal server error' });
 });
 
+if (restoreStashedLocalToolsIfMissing() > 0) {
+  refreshToolBinaries(false);
+}
 const HOST = process.env.GCUT_HOST || '127.0.0.1';
 app.listen(PORT, HOST, () => {
   console.log(`gCut running at http://${HOST === '127.0.0.1' ? 'localhost' : HOST}:${PORT}`);

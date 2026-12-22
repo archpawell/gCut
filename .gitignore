@@ -2,3 +2,11 @@ node_modules/
 .DS_Store
 *.log
 local_tools/
+bin/
+rife-ncnn-vulkan
+rife-ncnn-vulkan*
+rife-v*/
+rife-anime/
+realesrgan-ncnn-vulkan
+realesrgan-ncnn-vulkan*
+models/
