@@ -152,7 +152,7 @@
 
   const state = {
     systemStatus: {
-      version: '1.8.1',
+      version: '1.8.2',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -165,7 +165,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.8.1',
+    appVersion: '1.8.2',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -394,6 +394,7 @@
     fsPlayPauseIcon: document.getElementById('fsPlayPauseIcon'),
     fsPlayPauseLabel: document.getElementById('fsPlayPauseLabel'),
     fsExitBtn: document.getElementById('fsExitBtn'),
+    monitorRow: document.querySelector('.monitor-row'),
     colorGradingPanel: document.getElementById('colorGradingPanel'),
     textInspectorPanel: document.getElementById('textInspectorPanel'),
     txtDuplicateBtn: document.getElementById('txtDuplicateBtn'),
@@ -10532,16 +10533,31 @@
     return fallback || '#ffffff';
   }
 
+  function setMonitorTextEditingMode(active) {
+    if (!el.monitorRow) return;
+    const isActive = Boolean(active);
+    const wasActive = el.monitorRow.classList.contains('is-text-editing');
+    el.monitorRow.classList.toggle('is-text-editing', isActive);
+    if (wasActive !== isActive && typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        state.lastTextRenderKey = null;
+        renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
+      });
+    }
+  }
+
   function renderTextInspectorPanel() {
     const tc = getSelectedTextObj();
     const tr = getTextRenderer();
     if (!tc || !el.textInspectorPanel || !tr) {
       if (el.textInspectorPanel) el.textInspectorPanel.classList.add('hidden');
       if (el.colorGradingPanel) el.colorGradingPanel.classList.remove('hidden');
+      setMonitorTextEditingMode(false);
       return;
     }
     if (el.colorGradingPanel) el.colorGradingPanel.classList.add('hidden');
     el.textInspectorPanel.classList.remove('hidden');
+    setMonitorTextEditingMode(true);
     populateTextFontAndAnimOptions();
 
     const isCredits = tc.template === 'credits_scroll';
@@ -10966,6 +10982,7 @@
     if (el.textBarInspectorGroup) el.textBarInspectorGroup.classList.add('hidden');
     if (el.textInspectorPanel) el.textInspectorPanel.classList.add('hidden');
     if (el.colorGradingPanel) el.colorGradingPanel.classList.remove('hidden');
+    setMonitorTextEditingMode(false);
 
     const selFilter = getSelectedFilterObj();
     if (selFilter) {
@@ -14110,7 +14127,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.8.1').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.8.2').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;

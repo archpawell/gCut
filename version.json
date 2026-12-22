@@ -1,11 +1,22 @@
 {
-  "version": "1.8.1",
+  "version": "1.8.2",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.8.2",
+      "type": "tiny",
+      "date": "2026-12-22",
+      "title": "Compact 75% Audio Lanes, Gray TXT Icon & Full-Space Text Settings Panel",
+      "changes": [
+        "Reduced all Audio timeline lane heights (A0–A3) to 75% of their previous height (A0: 35px → 26px, A1–A3: 38px → 29px) and scaled audio clips, headers, beat offsets, lock spans, and timeline section height to reclaim vertical space for the preview monitor",
+        "Changed the TXT track badge, Add Text button, and TXT inspector pill from yellow to neutral gray to match the FX toolbar controls",
+        "Expanded the Text settings panel to fill all available width and height to the right of the video preview and automatically hid the L/R VU meter while editing text"
+      ]
+    },
     {
       "version": "1.8.1",
       "type": "tiny",
