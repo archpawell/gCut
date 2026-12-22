@@ -150,9 +150,11 @@
 
   const initialSourcesFilters = loadSavedSourcesFilters();
 
+  const LOGO_ASSET_VERSION = '20261222f';
   const state = {
+    csrfToken: document.querySelector('meta[name="gcut-csrf-token"]')?.getAttribute('content') || '',
     systemStatus: {
-      version: '1.8.2',
+      version: '1.8.3',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -165,7 +167,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.8.2',
+    appVersion: '1.8.3',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -914,8 +916,22 @@
     }, 4200);
   }
 
+  function gcutFetch(url, options = {}) {
+    const method = String(options.method || 'GET').toUpperCase();
+    const urlStr = String(url || '');
+    const needsToken =
+      ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) ||
+      urlStr === '/api/fs/browse' ||
+      urlStr.startsWith('/api/fs/browse?');
+    const headers = new Headers(options.headers || {});
+    if (needsToken && state.csrfToken && !headers.has('X-gCut-Token')) {
+      headers.set('X-gCut-Token', state.csrfToken);
+    }
+    return fetch(url, { ...options, headers });
+  }
+
   async function apiJson(url, options = {}) {
-    const res = await fetch(url, options);
+    const res = await gcutFetch(url, options);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.error || `Request failed (${res.status})`);
@@ -2120,7 +2136,7 @@
       return;
     }
 
-    const srcUrl = resolvedTheme === 'light' ? '/LOGO_W.jpg' : '/LOGO_B.jpg';
+    const srcUrl = `${resolvedTheme === 'light' ? '/LOGO_W.jpg' : '/LOGO_B.jpg'}?v=${LOGO_ASSET_VERSION}`;
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
@@ -2210,7 +2226,7 @@
       return;
     }
 
-    const srcUrl = resolvedTheme === 'light' ? '/LOGO_W.jpg' : '/LOGO_B.jpg';
+    const srcUrl = `${resolvedTheme === 'light' ? '/LOGO_W.jpg' : '/LOGO_B.jpg'}?v=${LOGO_ASSET_VERSION}`;
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
@@ -14140,40 +14156,55 @@
   // -------------------------------------------------------------------------
   // Mastering Tools Setup (Zero-Console Registration & Terminal Fallback)
   // -------------------------------------------------------------------------
+  function shellSingleQuote(val) {
+    return `'${String(val ?? '').replace(/'/g, "'\\''")}'`;
+  }
+
   function buildToolFallbackCommand(toolId, fileName, hostHw, localToolsDir = './local_tools') {
+    const safeToolId = String(toolId || 'ffmpeg').replace(/[^a-zA-Z0-9_-]/g, '') || 'ffmpeg';
     const cleanFile = String(fileName || '').trim() || '<downloaded-file>';
     const baseDir = String(localToolsDir || './local_tools').trim() || './local_tools';
-    const binDir = `${baseDir}/bin`;
-    const appsDir = `${baseDir}/apps`;
-    const isPlugin = toolId === 'vst3_dir' || toolId === 'au_dir';
-    const pluginSub = toolId === 'vst3_dir' ? 'vst3' : 'au';
-    const pluginDest = `${baseDir}/plugins/${pluginSub}`;
-    const srcExpr = cleanFile.startsWith('/') || cleanFile.startsWith('~') ? `"${cleanFile}"` : `"$HOME/Downloads/${cleanFile}"`;
+    const binDirQ = shellSingleQuote(`${baseDir}/bin`);
+    const appsDirQ = shellSingleQuote(`${baseDir}/apps`);
+    const isPlugin = safeToolId === 'vst3_dir' || safeToolId === 'au_dir';
+    const pluginSub = safeToolId === 'vst3_dir' ? 'vst3' : 'au';
+    const pluginDestQ = shellSingleQuote(`${baseDir}/plugins/${pluginSub}`);
+    const srcExpr = cleanFile.startsWith('/')
+      ? shellSingleQuote(cleanFile)
+      : cleanFile.startsWith('~/')
+        ? `"$HOME/"${shellSingleQuote(cleanFile.slice(2))}`
+        : `"$HOME/Downloads/"${shellSingleQuote(cleanFile)}`;
     const leaf = cleanFile.split(/[/\\]/).pop() || cleanFile;
     const low = leaf.toLowerCase();
-    const archTag = (hostHw && hostHw.arch) ? String(hostHw.arch) : 'arm64';
-    const targetBinName = toolId === 'ffmpeg' || toolId === 'ffprobe' ? toolId : leaf.replace(/\.(zip|7z|tar\.gz|tgz|tar\.xz|tar\.bz2|tar|dmg)$/i, '') || toolId;
-    const header = `# macOS (${archTag}) manual install for ${toolId} — click "Re-verify Tool" in gCut afterward`;
+    const archTag = (hostHw && hostHw.arch) ? String(hostHw.arch).replace(/[^a-zA-Z0-9_-]/g, '') : 'arm64';
+    const targetBinName = safeToolId === 'ffmpeg' || safeToolId === 'ffprobe'
+      ? safeToolId
+      : leaf.replace(/\.(zip|7z|tar\.gz|tgz|tar\.xz|tar\.bz2|tar|dmg)$/i, '') || safeToolId;
+    const header = `# macOS (${archTag}) manual install for ${safeToolId} — click "Re-verify Tool" in gCut afterward`;
+    const binFileQ = shellSingleQuote(`${baseDir}/bin/${targetBinName}`);
+    const appDestQ = shellSingleQuote(`${baseDir}/apps/${leaf}`);
+    const pluginFileDestQ = shellSingleQuote(`${baseDir}/plugins/${pluginSub}/${leaf}`);
+    const bundleDestQ = isPlugin ? pluginDestQ : appsDirQ;
 
     if (low.endsWith('.zip')) {
-      return `${header}\nmkdir -p "${binDir}" "${appsDir}" "${pluginDest}"\nTMP_EXT=$(mktemp -d) && ditto -xk ${srcExpr} "$TMP_EXT"\nxattr -cr "$TMP_EXT"\nfind "$TMP_EXT" -type f -perm +111 ! -name ".*" -exec cp {} "${binDir}/" \\;\nchmod +x "${binDir}"/* 2>/dev/null || true\nrm -rf "$TMP_EXT"`;
+      return `${header}\nmkdir -p ${binDirQ} ${appsDirQ} ${pluginDestQ}\nTMP_EXT=$(mktemp -d) && ditto -xk ${srcExpr} "$TMP_EXT"\nxattr -cr "$TMP_EXT"\nfind "$TMP_EXT" -type f -perm +111 ! -name ".*" -exec cp {} ${binDirQ}/ \\;\nchmod +x ${binDirQ}/* 2>/dev/null || true\nrm -rf "$TMP_EXT"`;
     }
     if (low.endsWith('.7z')) {
-      return `${header}\nmkdir -p "${binDir}" "${appsDir}"\nTMP_EXT=$(mktemp -d)\nif command -v 7zz >/dev/null 2>&1; then 7zz x -y -o"$TMP_EXT" ${srcExpr}; elif command -v 7z >/dev/null 2>&1; then 7z x -y -o"$TMP_EXT" ${srcExpr}; else unar -o "$TMP_EXT" ${srcExpr}; fi\nxattr -cr "$TMP_EXT"\nfind "$TMP_EXT" -type f -perm +111 ! -name ".*" -exec cp {} "${binDir}/" \\;\nchmod +x "${binDir}"/* 2>/dev/null || true\nrm -rf "$TMP_EXT"`;
+      return `${header}\nmkdir -p ${binDirQ} ${appsDirQ}\nTMP_EXT=$(mktemp -d)\nif command -v 7zz >/dev/null 2>&1; then 7zz x -y -o"$TMP_EXT" ${srcExpr}; elif command -v 7z >/dev/null 2>&1; then 7z x -y -o"$TMP_EXT" ${srcExpr}; else unar -o "$TMP_EXT" ${srcExpr}; fi\nxattr -cr "$TMP_EXT"\nfind "$TMP_EXT" -type f -perm +111 ! -name ".*" -exec cp {} ${binDirQ}/ \\;\nchmod +x ${binDirQ}/* 2>/dev/null || true\nrm -rf "$TMP_EXT"`;
     }
     if (/\.(tar\.gz|tgz|tar\.xz|tar\.bz2|tar)$/i.test(low)) {
-      return `${header}\nmkdir -p "${binDir}"\nTMP_EXT=$(mktemp -d) && tar -xf ${srcExpr} -C "$TMP_EXT"\nxattr -cr "$TMP_EXT"\nfind "$TMP_EXT" -type f -perm +111 ! -name ".*" -exec cp {} "${binDir}/" \\;\nchmod +x "${binDir}"/* 2>/dev/null || true\nrm -rf "$TMP_EXT"`;
+      return `${header}\nmkdir -p ${binDirQ}\nTMP_EXT=$(mktemp -d) && tar -xf ${srcExpr} -C "$TMP_EXT"\nxattr -cr "$TMP_EXT"\nfind "$TMP_EXT" -type f -perm +111 ! -name ".*" -exec cp {} ${binDirQ}/ \\;\nchmod +x ${binDirQ}/* 2>/dev/null || true\nrm -rf "$TMP_EXT"`;
     }
     if (low.endsWith('.dmg')) {
-      return `${header}\nmkdir -p "${binDir}" "${appsDir}" "${pluginDest}"\nMNT=$(hdiutil attach -nobrowse -readonly ${srcExpr} | grep -o '/Volumes/.*' | head -n 1)\nditto "$MNT" "${isPlugin ? pluginDest : appsDir}"\nhdiutil detach "$MNT" -force\nxattr -cr "${isPlugin ? pluginDest : appsDir}"`;
+      return `${header}\nmkdir -p ${binDirQ} ${appsDirQ} ${pluginDestQ}\nMNT=$(hdiutil attach -nobrowse -readonly ${srcExpr} | grep -o '/Volumes/.*' | head -n 1)\nditto "$MNT" ${bundleDestQ}\nhdiutil detach "$MNT" -force\nxattr -cr ${bundleDestQ}`;
     }
     if (low.endsWith('.app')) {
-      return `${header}\nmkdir -p "${appsDir}"\nditto ${srcExpr} "${appsDir}/${leaf}"\nxattr -cr "${appsDir}/${leaf}"`;
+      return `${header}\nmkdir -p ${appsDirQ}\nditto ${srcExpr} ${appDestQ}\nxattr -cr ${appDestQ}`;
     }
     if (low.endsWith('.vst3') || low.endsWith('.component')) {
-      return `${header}\nmkdir -p "${pluginDest}"\nditto ${srcExpr} "${pluginDest}/${leaf}"\nxattr -cr "${pluginDest}/${leaf}"`;
+      return `${header}\nmkdir -p ${pluginDestQ}\nditto ${srcExpr} ${pluginFileDestQ}\nxattr -cr ${pluginFileDestQ}`;
     }
-    return `${header}\nmkdir -p "${binDir}"\ncp ${srcExpr} "${binDir}/${targetBinName}"\nxattr -cr "${binDir}/${targetBinName}"\nchmod +x "${binDir}/${targetBinName}"`;
+    return `${header}\nmkdir -p ${binDirQ}\ncp ${srcExpr} ${binFileQ}\nxattr -cr ${binFileQ}\nchmod +x ${binFileQ}`;
   }
 
   function buildToolsInstallBashScript(options, hostHw, localToolsDir = './local_tools') {
@@ -14184,8 +14215,9 @@
     const wantMatchering = Boolean(opts.matchering);
     const wantRife = Boolean(opts.rife);
     const wantPlugins = Boolean(opts.plugins);
-    const safeDir = String(localToolsDir || './local_tools').trim().replace(/"/g, '\\"') || './local_tools';
-    const detectedArch = (hostHw && hostHw.arch) ? String(hostHw.arch) : 'auto';
+    const rawLocalDir = String(localToolsDir || './local_tools').trim() || './local_tools';
+    const safeDirQ = shellSingleQuote(rawLocalDir);
+    const detectedArch = (hostHw && hostHw.arch) ? String(hostHw.arch).replace(/[^a-zA-Z0-9_-]/g, '') : 'auto';
 
     if (!wantFfmpeg && !wantDemucs && !wantMatchering && !wantRife && !wantPlugins) {
       return [
@@ -14206,7 +14238,7 @@
       'fi',
       '',
       'ARCH="$(uname -m)"',
-      `LOCAL_TOOLS_DIR="${safeDir}"`,
+      `LOCAL_TOOLS_DIR=${safeDirQ}`,
       'mkdir -p "$LOCAL_TOOLS_DIR/bin"',
       'echo "Host macOS architecture: $ARCH | Installing into: $LOCAL_TOOLS_DIR"',
       '',
@@ -14478,6 +14510,9 @@
   async function refreshSystemStatusSnapshot() {
     try {
       state.systemStatus = await apiJson('/api/system/status');
+      if (state.systemStatus && state.systemStatus.csrfToken) {
+        state.csrfToken = state.systemStatus.csrfToken;
+      }
       syncToolStatusIndicators();
     } catch {
       // Keep current status on transient error
@@ -14556,7 +14591,7 @@
     formData.append('files', file);
     showToast(`Inspecting ${file.name} for ${slotId}...`, 'info');
     try {
-      const res = await fetch(`/api/tools/registry/upload?tool=${encodeURIComponent(slotId)}`, {
+      const res = await gcutFetch(`/api/tools/registry/upload?tool=${encodeURIComponent(slotId)}`, {
         method: 'POST',
         body: formData,
       });
@@ -14582,7 +14617,7 @@
 
   async function registerToolByPath(slotId, targetPath) {
     try {
-      const res = await fetch('/api/tools/registry/register-path', {
+      const res = await gcutFetch('/api/tools/registry/register-path', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ tool: slotId, path: targetPath }),
@@ -19054,6 +19089,9 @@
 
     try {
       state.systemStatus = await apiJson('/api/system/status');
+      if (state.systemStatus && state.systemStatus.csrfToken) {
+        state.csrfToken = state.systemStatus.csrfToken;
+      }
       if (state.systemStatus && state.systemStatus.version) {
         state.appVersion = String(state.systemStatus.version);
       }

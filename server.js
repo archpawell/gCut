@@ -94,6 +94,127 @@ const RE_SAFE_TEXT_ASSET_HASH = /^txta_[0-9a-f]{8,32}$/;
 const DOWNLOADS_DIR = path.join(os.homedir(), 'Downloads');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const SESSION_CSRF_TOKEN = crypto.randomBytes(32).toString('base64url');
+const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
+
+function extractHostOnly(rawHost) {
+  const h = String(rawHost || '').trim();
+  if (!h) return '';
+  if (h.startsWith('[')) {
+    const end = h.indexOf(']');
+    return end === -1 ? '' : h.slice(1, end).toLowerCase();
+  }
+  const parts = h.split(':');
+  return parts.length === 2 ? parts[0].trim().toLowerCase() : h.toLowerCase();
+}
+
+function isAllowedHost(rawHost) {
+  const hostOnly = extractHostOnly(rawHost);
+  if (!hostOnly) return false;
+  if (ALLOWED_LOOPBACK_HOSTS.has(hostOnly)) return true;
+  const configured = String(process.env.GCUT_HOST || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return Boolean(configured && configured !== '0.0.0.0' && configured !== '::' && hostOnly === configured);
+}
+
+function isAllowedOrigin(rawOrigin, activePort) {
+  try {
+    const u = new URL(String(rawOrigin || '').trim());
+    if (u.protocol !== 'http:') return false;
+    const hostname = (u.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    if (!isAllowedHost(hostname)) return false;
+    const port = u.port ? Number(u.port) : 80;
+    return port === activePort;
+  } catch {
+    return false;
+  }
+}
+
+function safeTokenEqual(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  if (ba.length === 0 || ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function hasAllowedMediaExtension(filePath) {
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  return ALLOWED_EXTENSIONS.has(ext);
+}
+
+function assertSafeZipArchive(zipPath) {
+  const fd = fs.openSync(zipPath, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    const fileSize = stat.size;
+    if (fileSize < 22) throw new Error('Invalid ZIP archive (file too small)');
+    const tailLen = Math.min(fileSize, 65557);
+    const tailBuf = Buffer.alloc(tailLen);
+    fs.readSync(fd, tailBuf, 0, tailLen, fileSize - tailLen);
+    let eocdOff = -1;
+    for (let i = tailLen - 22; i >= 0; i -= 1) {
+      if (tailBuf.readUInt32LE(i) === 0x06054b50) {
+        eocdOff = i;
+        break;
+      }
+    }
+    if (eocdOff === -1) throw new Error('Invalid ZIP archive (missing End of Central Directory)');
+    const cdSize = tailBuf.readUInt32LE(eocdOff + 12);
+    const cdOffset = tailBuf.readUInt32LE(eocdOff + 16);
+    if (cdOffset === 0xffffffff || cdSize === 0xffffffff) {
+      // ZIP64 fallback check: disallow blind extraction if header cannot be validated
+      throw new Error('ZIP64 archives are not supported for automated extraction');
+    }
+    if (cdOffset + cdSize > fileSize) throw new Error('Corrupt ZIP Central Directory bounds');
+    const cdBuf = Buffer.alloc(cdSize);
+    fs.readSync(fd, cdBuf, 0, cdSize, cdOffset);
+    let pos = 0;
+    while (pos + 46 <= cdBuf.length) {
+      const sig = cdBuf.readUInt32LE(pos);
+      if (sig !== 0x02014b50) throw new Error('Invalid ZIP Central Directory signature');
+      const nameLen = cdBuf.readUInt16LE(pos + 28);
+      const extraLen = cdBuf.readUInt16LE(pos + 30);
+      const commentLen = cdBuf.readUInt16LE(pos + 32);
+      const extAttr = cdBuf.readUInt32LE(pos + 38);
+      const nameStart = pos + 46;
+      if (nameStart + nameLen > cdBuf.length) throw new Error('Truncated ZIP entry filename');
+      const entryName = cdBuf.slice(nameStart, nameStart + nameLen).toString('utf8');
+      const norm = entryName.replace(/\\/g, '/');
+      if (
+        norm.includes('\0') ||
+        norm.startsWith('/') ||
+        /^[a-zA-Z]:/.test(norm) ||
+        norm.split('/').includes('..')
+      ) {
+        throw new Error(`Unsafe path inside ZIP archive: ${entryName}`);
+      }
+      const fileType = (extAttr >>> 16) & 0o170000;
+      if (fileType === 0o120000) {
+        throw new Error(`Unsafe symlink inside ZIP archive: ${entryName}`);
+      }
+      pos = nameStart + nameLen + extraLen + commentLen;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function assertSafeTarArchive(tarPath) {
+  const out = execFileSync('tar', ['-tvf', tarPath], { encoding: 'utf8', timeout: 60000, maxBuffer: 16 * 1024 * 1024 });
+  for (const rawLine of out.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const typeChar = line[0];
+    if (typeChar === 'l' || typeChar === 'h') {
+      throw new Error('Unsafe symlink or hardlink inside TAR archive');
+    }
+    const toks = line.split(/\s+/);
+    const entryName = toks[toks.length - 1] || '';
+    const norm = entryName.replace(/\\/g, '/');
+    if (norm.startsWith('/') || /^[a-zA-Z]:/.test(norm) || norm.split('/').includes('..')) {
+      throw new Error(`Unsafe path inside TAR archive: ${entryName}`);
+    }
+  }
+}
 
 function syncAssetToPublic(filename) {
   try {
@@ -111,6 +232,49 @@ function syncAssetToPublic(filename) {
 
 fs.mkdirSync(PROJECTS_ROOT, { recursive: true });
 syncAssetToPublic('magnet.png');
+
+// Baseline HTTP security headers + Host/Origin/Sec-Fetch-Site/CSRF enforcement
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+
+  if (!isAllowedHost(req.headers.host)) {
+    return res.status(403).json({ error: 'Forbidden: disallowed Host header' });
+  }
+  const activePort = Number(process.env.PORT) || (req.socket && req.socket.localPort) || PORT;
+  const rawOrigin = req.headers.origin;
+  if (rawOrigin && !isAllowedOrigin(rawOrigin, activePort)) {
+    return res.status(403).json({ error: 'Forbidden: cross-origin request rejected' });
+  }
+  const secFetch = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (secFetch && req.path.startsWith('/api/') && secFetch !== 'same-origin' && secFetch !== 'none') {
+    return res.status(403).json({ error: 'Forbidden: cross-site API request rejected' });
+  }
+  const method = String(req.method || 'GET').toUpperCase();
+  const normPath = req.path === '/' ? '/' : req.path.replace(/\/+$/, '');
+  const needsCsrf = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) || normPath === '/api/fs/browse';
+  if (needsCsrf && !safeTokenEqual(req.headers['x-gcut-token'], SESSION_CSRF_TOKEN)) {
+    return res.status(403).json({ error: 'Forbidden: missing or invalid session CSRF token' });
+  }
+  return next();
+});
+
+app.get(['/', '/index.html'], (_req, res) => {
+  try {
+    const indexPath = path.join(PUBLIC_DIR, 'index.html');
+    let html = fs.readFileSync(indexPath, 'utf8');
+    const metaTag = `  <meta name="gcut-csrf-token" content="${SESSION_CSRF_TOKEN}" />\n</head>`;
+    if (html.includes('</head>')) html = html.replace('</head>', metaTag);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    return res.send(html);
+  } catch (err) {
+    return res.status(500).send(err.message);
+  }
+});
 
 app.use(express.json({ limit: '64mb' }));
 app.use(
@@ -861,14 +1025,8 @@ function extractArchiveToDir(srcArchive, extractDir) {
   fs.mkdirSync(extractDir, { recursive: true });
   const low = srcArchive.toLowerCase();
   if (low.endsWith('.zip')) {
-    if (process.platform === 'darwin') {
-      try {
-        execFileSync('ditto', ['-xk', srcArchive, extractDir], { timeout: 120000 });
-        return;
-      } catch {
-        // Fallback
-      }
-    }
+    // Validate ZIP Central Directory for Zip-Slip and symlink entries before extraction
+    assertSafeZipArchive(srcArchive);
     try {
       execFileSync('unzip', ['-o', '-q', srcArchive, '-d', extractDir], { timeout: 120000 });
       return;
@@ -884,6 +1042,7 @@ function extractArchiveToDir(srcArchive, extractDir) {
     }
   }
   if (low.endsWith('.tar.gz') || low.endsWith('.tgz') || low.endsWith('.tar.xz') || low.endsWith('.tar.bz2') || low.endsWith('.tar')) {
+    assertSafeTarArchive(srcArchive);
     execFileSync('tar', ['-xf', srcArchive, '-C', extractDir], { timeout: 120000 });
     return;
   }
@@ -920,13 +1079,21 @@ function extractArchiveToDir(srcArchive, extractDir) {
 function scanTreeForTools(rootDir) {
   const files = [];
   const bundles = [];
+  let rootReal = rootDir;
+  try { rootReal = fs.realpathSync(rootDir); } catch { return { files, bundles }; }
   function walk(cur, depth) {
     if (depth > 5 || !fs.existsSync(cur)) return;
     let entries = [];
     try { entries = fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch { return; }
     for (const ent of entries) {
-      if (ent.name.startsWith('.') || ent.name === '__MACOSX') continue;
+      if (ent.name.startsWith('.') || ent.name === '__MACOSX' || ent.isSymbolicLink()) continue;
       const full = path.join(cur, ent.name);
+      try {
+        const entReal = fs.realpathSync(full);
+        if (entReal !== rootReal && !entReal.startsWith(rootReal + path.sep)) continue;
+      } catch {
+        continue;
+      }
       const low = ent.name.toLowerCase();
       if (ent.isDirectory()) {
         if (low.endsWith('.app') || low.endsWith('.vst3') || low.endsWith('.component')) {
@@ -2240,9 +2407,6 @@ function normalizeTextOverlays(raw) {
     if (typeof item.assetHash === 'string' && RE_SAFE_TEXT_ASSET_HASH.test(item.assetHash.trim())) {
       entry.assetHash = item.assetHash.trim();
     }
-    if (typeof item.assetPath === 'string' && item.assetPath.trim()) {
-      entry.assetPath = item.assetPath.trim();
-    }
     out.push(entry);
   }
   return out;
@@ -2345,14 +2509,26 @@ function listCustomFonts() {
 }
 
 function resolveTextAssetPath(tc, textAssetsDir) {
-  if (tc && typeof tc.assetPath === 'string' && fs.existsSync(tc.assetPath)) return tc.assetPath;
+  if (!textAssetsDir) return null;
+  let tdirReal = '';
+  try { tdirReal = fs.realpathSync(textAssetsDir); } catch { return null; }
+  if (tc && typeof tc.assetPath === 'string' && tc.assetPath.trim()) {
+    try {
+      const candReal = fs.realpathSync(tc.assetPath.trim());
+      if (candReal.startsWith(tdirReal + path.sep) && fs.statSync(candReal).isFile() && fs.statSync(candReal).size > 0) {
+        return candReal;
+      }
+    } catch {}
+  }
   const ah = tc && tc.assetHash ? String(tc.assetHash) : '';
-  if (!textAssetsDir || !ah || !RE_SAFE_TEXT_ASSET_HASH.test(ah)) return null;
+  if (!ah || !RE_SAFE_TEXT_ASSET_HASH.test(ah)) return null;
   const ext = isKineticTextOverlay(tc) ? '.mov' : '.png';
-  const candidate = path.join(textAssetsDir, `${ah}${ext}`);
+  const candidate = path.join(tdirReal, `${ah}${ext}`);
   try {
-    const st = fs.statSync(candidate);
-    if (st.isFile() && st.size > 0) return candidate;
+    const candReal = fs.realpathSync(candidate);
+    if (!candReal.startsWith(tdirReal + path.sep)) return null;
+    const st = fs.statSync(candReal);
+    if (st.isFile() && st.size > 0) return candReal;
   } catch (_) {}
   return null;
 }
@@ -3325,6 +3501,7 @@ app.get('/api/system/status', (_req, res) => {
     ),
     downloadsDir: fs.existsSync(DOWNLOADS_DIR) ? DOWNLOADS_DIR : os.homedir(),
     projectsRoot: PROJECTS_ROOT,
+    csrfToken: SESSION_CSRF_TOKEN,
     installHint: 'brew install ffmpeg',
   });
 });
@@ -3506,12 +3683,14 @@ function runExecFile(cmd, args, options = {}) {
 app.post('/api/system/update', async (req, res) => {
   const appDir = __dirname;
   const repoUrl = 'https://github.com/archpawell/gCut.git';
-  const backupDir = '/tmp/gcut_assets_backup';
+  const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gcut_assets_bak_'));
+  try { fs.chmodSync(backupDir, 0o700); } catch {}
+  const updateLogPath = path.join(MONTAGE_ROOT, 'update.log');
   const essentialAssets = ['LOGO_W.jpg', 'LOGO_B.jpg', 'magnet.png'];
 
   try {
-    // 1. Back up essential UI image assets outside the repo before resetting/updating
-    fs.mkdirSync(backupDir, { recursive: true });
+    fs.mkdirSync(MONTAGE_ROOT, { recursive: true });
+    // 1. Back up essential UI image assets into private 0700 temp directory before resetting/updating
     for (const assetName of essentialAssets) {
       const candidates = [
         path.join(appDir, 'public', assetName),
@@ -3534,6 +3713,9 @@ app.post('/api/system/update', async (req, res) => {
         else
           git remote add origin "$2"
         fi
+        if [ -n "$(git status --porcelain)" ]; then
+          git stash push -u -m "gcut-auto-backup-$(date +%s)" >/dev/null 2>&1 || true
+        fi
         git fetch origin
         git reset --hard origin/main
       `;
@@ -3543,11 +3725,11 @@ app.post('/api/system/update', async (req, res) => {
     } else {
       const cloneScript = `
         set -e
-        TMP_CLONE="/tmp/gcut_repo_clone_$$"
-        rm -rf "$TMP_CLONE"
+        TMP_CLONE="$(mktemp -d)"
+        trap 'rm -rf "$TMP_CLONE"' EXIT
+        chmod 700 "$TMP_CLONE"
         git clone --branch main "$2" "$TMP_CLONE"
         cp -a "$TMP_CLONE"/. "$1"/
-        rm -rf "$TMP_CLONE"
       `;
       await runExecFile('/bin/bash', ['-c', cloneScript, 'gcut-git-clone', appDir, repoUrl], {
         timeout: 120000,
@@ -3581,13 +3763,12 @@ app.post('/api/system/update', async (req, res) => {
     const activePort = Number(process.env.PORT) || (req.socket && req.socket.localPort) || 3456;
     res.json({ ok: true, status: 'restarting', port: activePort });
 
-    // 5. Detached restart script: terminate active server on port and relaunch cleanly
-    const { spawn } = require('child_process');
+    // 5. Detached restart script: terminate only LISTEN server PID on port and relaunch cleanly
     const restartScript = `
       sleep 0.35
-      PIDS=$(lsof -ti:"$1" 2>/dev/null || true)
+      PIDS=$(lsof -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null || true)
       if [ -n "$PIDS" ]; then
-        echo "$PIDS" | xargs kill -9 2>/dev/null || true
+        echo "$PIDS" | xargs kill -TERM 2>/dev/null || true
       fi
       for _ in $(seq 1 25); do
         if ! lsof -iTCP:"$1" -sTCP:LISTEN -t >/dev/null 2>&1; then
@@ -3595,12 +3776,17 @@ app.post('/api/system/update', async (req, res) => {
         fi
         sleep 0.15
       done
+      STILL=$(lsof -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null || true)
+      if [ -n "$STILL" ]; then
+        echo "$STILL" | xargs kill -9 2>/dev/null || true
+        sleep 0.15
+      fi
       cd "$2"
       chmod +x ./start.command
-      nohup env GCUT_NO_OPEN=1 PORT="$1" ./start.command >/tmp/gcut_update.log 2>&1 &
+      nohup env GCUT_NO_OPEN=1 PORT="$1" ./start.command >"$3" 2>&1 &
     `;
     setTimeout(() => {
-      const child = spawn('/bin/bash', ['-c', restartScript, 'gcut-restart', String(activePort), appDir], {
+      const child = spawn('/bin/bash', ['-c', restartScript, 'gcut-restart', String(activePort), appDir, updateLogPath], {
         detached: true,
         stdio: 'ignore',
       });
@@ -3608,6 +3794,8 @@ app.post('/api/system/update', async (req, res) => {
     }, 100);
   } catch (err) {
     res.status(500).json({ error: err.message || 'Failed to update from GitHub' });
+  } finally {
+    try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
   }
 });
 
@@ -4023,6 +4211,8 @@ app.post('/api/projects/import-zip', zipImportUpload.any(), async (req, res) => 
   }
 
   try {
+    // Reject symlink entries and traversal paths before running unzip
+    assertSafeZipArchive(tmpZipPath);
     const listRes = await runExecFile('/usr/bin/unzip', ['-Z', '-1', tmpZipPath], { timeout: 60000 });
     const entries = listRes.stdout.split(/\r?\n/).filter(Boolean);
     for (const rawName of entries) {
@@ -4192,31 +4382,57 @@ app.put('/api/projects/:id', (req, res) => {
     if (!existing) return res.status(404).json({ error: 'Project not found' });
 
     const payload = req.body || {};
-    const existingInterpById = new Map(
+    const existingSourcesById = new Map(
       (existing.sources || [])
-        .filter((s) => s && s.id && s.interpolated48 && typeof s.interpolated48 === 'object')
-        .map((s) => [s.id, s.interpolated48])
+        .filter((s) => s && typeof s === 'object' && s.id)
+        .map((s) => [s.id, s])
     );
-    const existingInterpEnginesById = new Map(
-      (existing.sources || [])
-        .filter((s) => s && s.id && s.interpolated48Engines && typeof s.interpolated48Engines === 'object')
-        .map((s) => [s.id, s.interpolated48Engines])
-    );
+    const existingInterpById = new Map();
+    const existingInterpEnginesById = new Map();
+    for (const [sid, srcObj] of existingSourcesById.entries()) {
+      if (srcObj.interpolated48 && typeof srcObj.interpolated48 === 'object') {
+        existingInterpById.set(sid, srcObj.interpolated48);
+      }
+      if (srcObj.interpolated48Engines && typeof srcObj.interpolated48Engines === 'object') {
+        existingInterpEnginesById.set(sid, srcObj.interpolated48Engines);
+      }
+    }
     const mergedSources = Array.isArray(payload.sources)
-      ? payload.sources.map((s) => {
-          if (!s || typeof s !== 'object') return s;
-          let next = s;
-          if (!next.interpolated48 && existingInterpById.has(next.id)) {
-            next = { ...next, interpolated48: existingInterpById.get(next.id) };
-          }
-          if (existingInterpEnginesById.has(next.id)) {
-            const curMap = next.interpolated48Engines && typeof next.interpolated48Engines === 'object'
-              ? next.interpolated48Engines
-              : {};
-            next = { ...next, interpolated48Engines: { ...existingInterpEnginesById.get(next.id), ...curMap } };
-          }
-          return next;
-        })
+      ? payload.sources
+          .filter((s) => s && typeof s === 'object' && s.id && existingSourcesById.has(s.id))
+          .map((s) => {
+            const baseSrc = existingSourcesById.get(s.id);
+            const next = {
+              ...s,
+              // Always preserve server-authoritative disk path & storageType
+              path: baseSrc.path,
+              storageType: baseSrc.storageType,
+            };
+            if (!next.interpolated48 && existingInterpById.has(next.id)) {
+              next.interpolated48 = { ...existingInterpById.get(next.id) };
+            }
+            if (next.interpolated48 && typeof next.interpolated48 === 'object' && next.interpolated48.cacheFile) {
+              next.interpolated48 = {
+                ...next.interpolated48,
+                cacheFile: path.basename(String(next.interpolated48.cacheFile)),
+              };
+            }
+            if (existingInterpEnginesById.has(next.id)) {
+              const nextMap = { ...existingInterpEnginesById.get(next.id) };
+              if (next.interpolated48Engines && typeof next.interpolated48Engines === 'object') {
+                for (const [engK, engV] of Object.entries(next.interpolated48Engines)) {
+                  if (ALLOWED_INTERP_ENGINES.has(engK) && engV && typeof engV === 'object') {
+                    nextMap[engK] = {
+                      ...engV,
+                      ...(engV.cacheFile ? { cacheFile: path.basename(String(engV.cacheFile)) } : {}),
+                    };
+                  }
+                }
+              }
+              next.interpolated48Engines = nextMap;
+            }
+            return next;
+          })
       : existing.sources;
     const updated = normalizeProjectData({
       ...existing,
@@ -6770,8 +6986,13 @@ app.get('/api/projects/:id/stream/:sourceId', (req, res) => {
     }
 
     let filePath = source.path;
+    if (!hasAllowedMediaExtension(filePath)) {
+      return res.status(403).send('Forbidden: unsupported media extension');
+    }
     if (String(req.query.variant || '') === '48') {
       const reqEng = String(req.query.engine || '').trim().toLowerCase();
+      let cacheReal = '';
+      try { cacheReal = fs.realpathSync(pathsObj.cacheDir); } catch {}
       const candidates = [];
       if (ALLOWED_INTERP_ENGINES.has(reqEng)) {
         candidates.push(getSource48CachePath(pathsObj, source.id, reqEng));
@@ -6781,10 +7002,18 @@ app.get('/api/projects/:id/stream/:sourceId', (req, res) => {
       }
       candidates.push(getSource48CachePath(pathsObj, source.id, project.interpolationEngine));
       for (const cand of candidates) {
-        if (cand && fs.existsSync(cand) && fs.statSync(cand).size > 0) {
-          filePath = cand;
-          break;
-        }
+        if (!cand || !cacheReal) continue;
+        try {
+          const candReal = fs.realpathSync(cand);
+          if (
+            candReal.startsWith(cacheReal + path.sep) &&
+            hasAllowedMediaExtension(candReal) &&
+            fs.statSync(candReal).size > 0
+          ) {
+            filePath = candReal;
+            break;
+          }
+        } catch {}
       }
     }
 
@@ -10125,8 +10354,9 @@ app.use((err, _req, res, _next) => {
   res.status(err.status || 500).json({ error: err.message || 'Internal server error' });
 });
 
-app.listen(PORT, () => {
-  console.log(`gCut running at http://localhost:${PORT}`);
+const HOST = process.env.GCUT_HOST || '127.0.0.1';
+app.listen(PORT, HOST, () => {
+  console.log(`gCut running at http://${HOST === '127.0.0.1' ? 'localhost' : HOST}:${PORT}`);
   console.log(`Projects workspace: ${PROJECTS_ROOT}`);
   console.log(`FFmpeg: ${ffmpegPath || 'MISSING'} | FFprobe: ${ffprobePath || 'MISSING'}`);
 });

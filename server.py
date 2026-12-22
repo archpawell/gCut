@@ -12,6 +12,7 @@ import copy
 import ctypes
 from datetime import datetime, timezone
 import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -125,11 +126,13 @@ ai_morph_inflight_locks = {}
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PUBLIC_DIR = os.path.join(APP_DIR, 'public')
 VERSION_FILE = os.path.join(APP_DIR, 'version.json')
+SESSION_CSRF_TOKEN = secrets.token_urlsafe(32)
+ALLOWED_LOOPBACK_HOSTS = {'localhost', '127.0.0.1', '::1'}
 
 
 def load_local_version_info():
     default_info = {
-        'version': '1.8.2',
+        'version': '1.8.3',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -138,7 +141,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.8.2').lstrip('vV').strip() or '1.8.2'
+                ver = str(data.get('version') or '1.8.3').lstrip('vV').strip() or '1.8.3'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -972,25 +975,18 @@ def _extract_archive_to_dir(src_archive, extract_dir):
     os.makedirs(extract_dir, exist_ok=True)
     lower = src_archive.lower()
     if lower.endswith('.zip'):
-        if sys.platform == 'darwin' and shutil.which('ditto'):
-            res = subprocess.run(
-                ['ditto', '-xk', src_archive, extract_dir],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=120,
-                check=False,
-            )
-            if res.returncode == 0:
-                return
         with zipfile.ZipFile(src_archive, 'r') as zf:
             root_real = os.path.realpath(extract_dir)
             for info in zf.infolist():
+                # Reject symlinks inside ZIP archives to prevent link-escape attacks
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode == 0o120000:
+                    continue
                 norm = info.filename.replace('\\', '/').lstrip('./')
                 if not norm or norm.startswith('__MACOSX/') or os.path.basename(norm).startswith('._'):
                     continue
                 parts = [p for p in norm.split('/') if p]
-                if any(p in ('.', '..') for p in parts):
+                if any(p in ('.', '..') or '\x00' in p for p in parts) or os.path.isabs(info.filename):
                     continue
                 dest = os.path.realpath(os.path.join(root_real, *parts))
                 if dest != root_real and not dest.startswith(root_real + os.sep):
@@ -1013,11 +1009,14 @@ def _extract_archive_to_dir(src_archive, extract_dir):
         root_real = os.path.realpath(extract_dir)
         with tarfile.open(src_archive, 'r:*') as tf:
             for member in tf.getmembers():
+                # Reject symlinks and hardlinks inside TAR archives
+                if member.issym() or member.islnk():
+                    continue
                 norm = (member.name or '').replace('\\', '/').lstrip('./')
                 if not norm or norm.startswith('__MACOSX/') or os.path.basename(norm).startswith('._'):
                     continue
                 parts = [p for p in norm.split('/') if p]
-                if any(p in ('.', '..') for p in parts) or os.path.isabs(member.name):
+                if any(p in ('.', '..') or '\x00' in p for p in parts) or os.path.isabs(member.name):
                     continue
                 dest = os.path.realpath(os.path.join(root_real, *parts))
                 if dest != root_real and not dest.startswith(root_real + os.sep):
@@ -1090,6 +1089,7 @@ def _extract_archive_to_dir(src_archive, extract_dir):
 def _scan_tree_for_tools(root_dir):
     found_files = []
     found_bundles = []
+    root_real = os.path.realpath(root_dir)
 
     def walk(cur, depth):
         if depth > 5 or not os.path.isdir(cur):
@@ -1101,13 +1101,21 @@ def _scan_tree_for_tools(root_dir):
         for entry in entries:
             if entry.name.startswith('.') or entry.name == '__MACOSX':
                 continue
+            try:
+                if entry.is_symlink():
+                    continue
+                ent_real = os.path.realpath(entry.path)
+                if ent_real != root_real and not ent_real.startswith(root_real + os.sep):
+                    continue
+            except Exception:
+                continue
             low = entry.name.lower()
-            if entry.is_dir(follow_symlinks=True):
+            if entry.is_dir(follow_symlinks=False):
                 if low.endswith(('.app', '.vst3', '.component')):
                     found_bundles.append(entry.path)
                 elif not low.endswith('.framework'):
                     walk(entry.path, depth + 1)
-            elif entry.is_file(follow_symlinks=True):
+            elif entry.is_file(follow_symlinks=False):
                 found_files.append(entry.path)
 
     walk(root_dir, 0)
@@ -2662,8 +2670,6 @@ def normalize_text_overlays(raw):
         }
         if isinstance(item.get('assetHash'), str) and RE_SAFE_TEXT_ASSET_HASH.match(item['assetHash'].strip()):
             entry['assetHash'] = item['assetHash'].strip()
-        if isinstance(item.get('assetPath'), str) and item['assetPath'].strip():
-            entry['assetPath'] = item['assetPath'].strip()
         out.append(entry)
     return out
 
@@ -2773,13 +2779,20 @@ def _list_custom_fonts():
 
 
 def _resolve_text_asset_path(tc, text_assets_dir):
-    if isinstance(tc.get('assetPath'), str) and os.path.isfile(tc['assetPath']):
-        return tc['assetPath']
+    if not text_assets_dir:
+        return None
+    tdir_real = os.path.realpath(text_assets_dir)
+    if isinstance(tc.get('assetPath'), str) and tc['assetPath'].strip():
+        cand_real = os.path.realpath(tc['assetPath'].strip())
+        if cand_real.startswith(tdir_real + os.sep) and os.path.isfile(cand_real) and os.path.getsize(cand_real) > 0:
+            return cand_real
     ah = tc.get('assetHash') or ''
-    if not text_assets_dir or not ah or not RE_SAFE_TEXT_ASSET_HASH.match(str(ah)):
+    if not ah or not RE_SAFE_TEXT_ASSET_HASH.match(str(ah)):
         return None
     ext = '.mov' if is_kinetic_text_overlay(tc) else '.png'
-    candidate = os.path.join(text_assets_dir, '{}{}'.format(ah, ext))
+    candidate = os.path.realpath(os.path.join(tdir_real, '{}{}'.format(ah, ext)))
+    if not candidate.startswith(tdir_real + os.sep):
+        return None
     return candidate if (os.path.isfile(candidate) and os.path.getsize(candidate) > 0) else None
 
 
@@ -8297,12 +8310,83 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         self.send_header('Pragma', 'no-cache')
         self.send_header('Expires', '0')
 
-    def send_json(self, status_code, payload, head_only=False):
+    def _add_security_headers(self):
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'SAMEORIGIN')
+        self.send_header('Referrer-Policy', 'no-referrer')
+
+    def _extract_host_only(self, raw_host):
+        h = str(raw_host or '').strip()
+        if not h:
+            return ''
+        if h.startswith('['):
+            end = h.find(']')
+            if end == -1:
+                return ''
+            return h[1:end].lower()
+        if h.count(':') == 1:
+            return h.split(':', 1)[0].strip().lower()
+        return h.lower()
+
+    def _is_allowed_host(self, raw_host):
+        host_only = self._extract_host_only(raw_host)
+        if not host_only:
+            return False
+        if host_only in ALLOWED_LOOPBACK_HOSTS:
+            return True
+        configured = str(os.environ.get('GCUT_HOST') or '').strip().lower().strip('[]')
+        return bool(configured and configured not in ('0.0.0.0', '::') and host_only == configured)
+
+    def _is_allowed_origin(self, raw_origin):
+        try:
+            parsed = urllib.parse.urlsplit(str(raw_origin or '').strip())
+            if parsed.scheme != 'http':
+                return False
+            hostname = (parsed.hostname or '').lower()
+            if not self._is_allowed_host(hostname):
+                return False
+            origin_port = parsed.port if parsed.port is not None else 80
+            return origin_port == self._active_port()
+        except Exception:
+            return False
+
+    def _reject_security(self, method, message, head_only=False):
+        if method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+            if (self.headers.get('Transfer-Encoding') or '').lower() != 'chunked':
+                self._drain_request_body()
+        self.close_connection = True
+        self.send_json(403, {'error': message}, head_only=head_only, close_conn=True)
+        return False
+
+    def _enforce_request_security(self, method, req_path, head_only=False):
+        raw_host = self.headers.get('Host')
+        if not self._is_allowed_host(raw_host):
+            return self._reject_security(method, 'Forbidden: disallowed Host header', head_only=head_only)
+
+        raw_origin = self.headers.get('Origin')
+        if raw_origin and not self._is_allowed_origin(raw_origin):
+            return self._reject_security(method, 'Forbidden: cross-origin request rejected', head_only=head_only)
+
+        sec_fetch = str(self.headers.get('Sec-Fetch-Site') or '').strip().lower()
+        if sec_fetch and req_path.startswith('/api/') and sec_fetch not in ('same-origin', 'none'):
+            return self._reject_security(method, 'Forbidden: cross-site API request rejected', head_only=head_only)
+
+        requires_csrf = method in ('POST', 'PUT', 'PATCH', 'DELETE') or req_path == '/api/fs/browse'
+        if requires_csrf:
+            sent_token = str(self.headers.get('X-gCut-Token') or '').strip()
+            if not sent_token or not hmac.compare_digest(sent_token, SESSION_CSRF_TOKEN):
+                return self._reject_security(method, 'Forbidden: missing or invalid session CSRF token', head_only=head_only)
+        return True
+
+    def send_json(self, status_code, payload, head_only=False, close_conn=False):
         body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
         try:
             self.send_response(status_code)
             self.send_header('Content-Type', 'application/json; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
+            if close_conn:
+                self.send_header('Connection', 'close')
+            self._add_security_headers()
             self.end_headers()
             if not head_only:
                 self.wfile.write(body)
@@ -8316,6 +8400,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             self.send_response(status_code)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(body)))
+            self._add_security_headers()
             self.end_headers()
             if not head_only:
                 self.wfile.write(body)
@@ -8340,6 +8425,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(size))
+            self._add_security_headers()
             if no_store:
                 self._add_no_store_headers()
             elif cache_control:
@@ -8412,6 +8498,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_get_or_head(self, head_only=False):
         req_path, query = self._parse_url()
+        if not self._enforce_request_security('HEAD' if head_only else 'GET', req_path, head_only=head_only):
+            return
 
         if req_path == '/api/fonts':
             return self._handle_list_custom_fonts(head_only=head_only)
@@ -8445,6 +8533,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 },
                 'downloadsDir': DOWNLOADS_DIR if os.path.exists(DOWNLOADS_DIR) else get_home_dir(),
                 'projectsRoot': PROJECTS_ROOT,
+                'csrfToken': SESSION_CSRF_TOKEN,
                 'installHint': 'brew install ffmpeg',
             }, head_only=head_only)
 
@@ -8819,6 +8908,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         req_path, _ = self._parse_url()
+        if not self._enforce_request_security('POST', req_path):
+            return
 
         if req_path == '/api/fonts/upload':
             return self._handle_upload_custom_font()
@@ -8946,6 +9037,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         req_path, _ = self._parse_url()
+        if not self._enforce_request_security('PUT', req_path):
+            return
         m = RE_PROJECT_ROOT.match(req_path)
         if m:
             return self._handle_put_project(urllib.parse.unquote(m.group(1)))
@@ -8954,6 +9047,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         req_path, _ = self._parse_url()
+        if not self._enforce_request_security('PATCH', req_path):
+            return
         m = RE_PROJECT_ROOT.match(req_path)
         if m:
             return self._handle_patch_project(urllib.parse.unquote(m.group(1)))
@@ -8962,6 +9057,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         req_path, query = self._parse_url()
+        if not self._enforce_request_security('DELETE', req_path):
+            return
         m = RE_CUSTOM_FONT_ITEM.match(req_path)
         if m:
             return self._handle_delete_custom_font(urllib.parse.unquote(m.group(1)))
@@ -9000,6 +9097,27 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             candidate = os.path.join(candidate, 'index.html')
         if not os.path.isfile(candidate):
             return self.send_text(404, 'Not found', head_only=head_only)
+        if os.path.abspath(candidate) == os.path.abspath(os.path.join(pub_real, 'index.html')):
+            try:
+                with open(candidate, 'r', encoding='utf-8') as f:
+                    html = f.read()
+                meta_tag = '  <meta name="gcut-csrf-token" content="{}" />\n</head>'.format(SESSION_CSRF_TOKEN)
+                if '</head>' in html:
+                    html = html.replace('</head>', meta_tag, 1)
+                body = html.encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.send_header('Content-Length', str(len(body)))
+                self._add_security_headers()
+                self._add_no_store_headers()
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(body)
+                return
+            except OSError as exc:
+                if not _is_disconnect_error(exc):
+                    return self.send_text(500, str(exc), head_only=head_only)
+                return
         is_font = candidate.lower().endswith(('.woff2', '.woff'))
         return self.send_file_response(
             candidate,
@@ -9278,10 +9396,15 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             return self.send_json(500, {'error': str(exc)})
 
     def _handle_system_update(self):
-        backup_dir = '/tmp/gcut_assets_backup'
-        essential_assets = ['LOGO_W.jpg', 'LOGO_B.jpg', 'magnet.png']
+        backup_dir = tempfile.mkdtemp(prefix='gcut_assets_bak_')
         try:
-            os.makedirs(backup_dir, exist_ok=True)
+            os.chmod(backup_dir, 0o700)
+        except Exception:
+            pass
+        essential_assets = ['LOGO_W.jpg', 'LOGO_B.jpg', 'magnet.png']
+        update_log_path = os.path.join(MONTAGE_ROOT, 'update.log')
+        try:
+            os.makedirs(MONTAGE_ROOT, exist_ok=True)
             for asset_name in essential_assets:
                 for cand in (
                     os.path.join(APP_DIR, 'public', asset_name),
@@ -9301,6 +9424,9 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     'else\n'
                     '  git remote add origin "$2"\n'
                     'fi\n'
+                    'if [ -n "$(git status --porcelain)" ]; then\n'
+                    '  git stash push -u -m "gcut-auto-backup-$(date +%s)" >/dev/null 2>&1 || true\n'
+                    'fi\n'
                     'git fetch origin\n'
                     'git reset --hard origin/main\n'
                 )
@@ -9314,11 +9440,11 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             else:
                 clone_script = (
                     'set -e\n'
-                    'TMP_CLONE="/tmp/gcut_repo_clone_$$"\n'
-                    'rm -rf "$TMP_CLONE"\n'
+                    'TMP_CLONE="$(mktemp -d)"\n'
+                    'trap \'rm -rf "$TMP_CLONE"\' EXIT\n'
+                    'chmod 700 "$TMP_CLONE"\n'
                     'git clone --branch main "$2" "$TMP_CLONE"\n'
                     'cp -a "$TMP_CLONE"/. "$1"/\n'
-                    'rm -rf "$TMP_CLONE"\n'
                 )
                 res = subprocess.run(
                     ['/bin/bash', '-c', clone_script, 'gcut-git-clone', APP_DIR, GITHUB_REPO_URL],
@@ -9359,9 +9485,9 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
             restart_script = (
                 'sleep 0.35\n'
-                'PIDS=$(lsof -ti:"$1" 2>/dev/null || true)\n'
+                'PIDS=$(lsof -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null || true)\n'
                 'if [ -n "$PIDS" ]; then\n'
-                '  echo "$PIDS" | xargs kill -9 2>/dev/null || true\n'
+                '  echo "$PIDS" | xargs kill -TERM 2>/dev/null || true\n'
                 'fi\n'
                 'for _ in $(seq 1 25); do\n'
                 '  if ! lsof -iTCP:"$1" -sTCP:LISTEN -t >/dev/null 2>&1; then\n'
@@ -9369,15 +9495,20 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 '  fi\n'
                 '  sleep 0.15\n'
                 'done\n'
+                'STILL=$(lsof -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null || true)\n'
+                'if [ -n "$STILL" ]; then\n'
+                '  echo "$STILL" | xargs kill -9 2>/dev/null || true\n'
+                '  sleep 0.15\n'
+                'fi\n'
                 'cd "$2"\n'
                 'chmod +x ./start.command\n'
-                'nohup env GCUT_NO_OPEN=1 PORT="$1" ./start.command >/tmp/gcut_update.log 2>&1 &\n'
+                'nohup env GCUT_NO_OPEN=1 PORT="$1" ./start.command >"$3" 2>&1 &\n'
             )
 
             def launch_restart():
                 time.sleep(0.1)
                 subprocess.Popen(
-                    ['/bin/bash', '-c', restart_script, 'gcut-restart', str(active_port), APP_DIR],
+                    ['/bin/bash', '-c', restart_script, 'gcut-restart', str(active_port), APP_DIR, update_log_path],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -9387,6 +9518,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             threading.Thread(target=launch_restart, daemon=True).start()
         except Exception as exc:
             return self.send_json(500, {'error': str(exc) or 'Failed to update from GitHub'})
+        finally:
+            shutil.rmtree(backup_dir, ignore_errors=True)
 
     def _handle_png1080_upload(self):
         uploaded_files = []
@@ -9602,32 +9735,51 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     merged['targetFps'] = normalize_target_fps(payload.get('targetFps'))
                 if 'interpolationEngine' in payload:
                     merged['interpolationEngine'] = normalize_interpolation_engine(payload.get('interpolationEngine'))
-                existing_interp_by_id = {
-                    s.get('id'): s.get('interpolated48')
+                existing_sources_by_id = {
+                    s.get('id'): s
                     for s in (existing.get('sources') or [])
-                    if isinstance(s, dict) and s.get('id') and isinstance(s.get('interpolated48'), dict)
+                    if isinstance(s, dict) and s.get('id')
+                }
+                existing_interp_by_id = {
+                    sid: s.get('interpolated48')
+                    for sid, s in existing_sources_by_id.items()
+                    if isinstance(s.get('interpolated48'), dict)
                 }
                 existing_interp_engines_by_id = {
-                    s.get('id'): s.get('interpolated48Engines')
-                    for s in (existing.get('sources') or [])
-                    if isinstance(s, dict) and s.get('id') and isinstance(s.get('interpolated48Engines'), dict)
+                    sid: s.get('interpolated48Engines')
+                    for sid, s in existing_sources_by_id.items()
+                    if isinstance(s.get('interpolated48Engines'), dict)
                 }
                 if isinstance(payload.get('sources'), list):
                     merged_sources = []
                     for s in payload['sources']:
-                        if isinstance(s, dict):
-                            s_copy = dict(s)
-                            sid = s_copy.get('id')
-                            if not s_copy.get('interpolated48') and sid in existing_interp_by_id:
-                                s_copy['interpolated48'] = existing_interp_by_id[sid]
-                            if sid in existing_interp_engines_by_id:
-                                cur_map = s_copy.get('interpolated48Engines') if isinstance(s_copy.get('interpolated48Engines'), dict) else {}
-                                next_map = dict(existing_interp_engines_by_id[sid])
-                                next_map.update(cur_map)
-                                s_copy['interpolated48Engines'] = next_map
-                            merged_sources.append(s_copy)
-                        else:
-                            merged_sources.append(s)
+                        if not isinstance(s, dict):
+                            continue
+                        sid = s.get('id')
+                        if not sid or sid not in existing_sources_by_id:
+                            # Reject client-fabricated sources on PUT to prevent arbitrary path injection
+                            continue
+                        base_src = existing_sources_by_id[sid]
+                        s_copy = dict(s)
+                        # Always preserve server-authoritative filesystem path & storageType
+                        s_copy['path'] = base_src.get('path')
+                        s_copy['storageType'] = base_src.get('storageType')
+                        if not s_copy.get('interpolated48') and sid in existing_interp_by_id:
+                            s_copy['interpolated48'] = dict(existing_interp_by_id[sid])
+                        if isinstance(s_copy.get('interpolated48'), dict) and s_copy['interpolated48'].get('cacheFile'):
+                            s_copy['interpolated48'] = dict(s_copy['interpolated48'])
+                            s_copy['interpolated48']['cacheFile'] = os.path.basename(str(s_copy['interpolated48']['cacheFile']))
+                        if sid in existing_interp_engines_by_id:
+                            next_map = dict(existing_interp_engines_by_id[sid])
+                            if isinstance(s_copy.get('interpolated48Engines'), dict):
+                                for eng_k, eng_v in s_copy['interpolated48Engines'].items():
+                                    if eng_k in ALLOWED_INTERP_ENGINES and isinstance(eng_v, dict):
+                                        vc = dict(eng_v)
+                                        if vc.get('cacheFile'):
+                                            vc['cacheFile'] = os.path.basename(str(vc['cacheFile']))
+                                        next_map[eng_k] = vc
+                            s_copy['interpolated48Engines'] = next_map
+                        merged_sources.append(s_copy)
                     merged['sources'] = merged_sources
                 else:
                     merged['sources'] = existing.get('sources')
@@ -10496,8 +10648,11 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 return self.send_text(404, 'Media source missing on disk', head_only=head_only)
 
             file_path = source['path']
+            if not has_allowed_extension(file_path):
+                return self.send_text(403, 'Forbidden: unsupported media extension', head_only=head_only)
             if isinstance(query, dict) and (query.get('variant') or [''])[0] == '48':
                 req_eng = (query.get('engine') or [''])[0].strip().lower()
+                cache_real = os.path.realpath(paths_obj['cacheDir'])
                 candidates = []
                 if req_eng in ALLOWED_INTERP_ENGINES:
                     candidates.append(get_source_48_cache_path(paths_obj, source_id, req_eng))
@@ -10506,8 +10661,16 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     candidates.append(os.path.join(paths_obj['cacheDir'], os.path.basename(str(meta48['cacheFile']))))
                 candidates.append(get_source_48_cache_path(paths_obj, source_id, project.get('interpolationEngine')))
                 for cand in candidates:
-                    if cand and os.path.isfile(cand) and os.path.getsize(cand) > 0:
-                        file_path = cand
+                    if not cand:
+                        continue
+                    cand_real = os.path.realpath(cand)
+                    if (
+                        cand_real.startswith(cache_real + os.sep)
+                        and has_allowed_extension(cand_real)
+                        and os.path.isfile(cand_real)
+                        and os.path.getsize(cand_real) > 0
+                    ):
+                        file_path = cand_real
                         break
             return self._send_range_media_file(file_path, head_only=head_only, cacheable=True)
         except OSError as exc:
@@ -10580,6 +10743,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 self.send_header('Content-Type', mime_type)
                 self.send_header('Cache-Control', cache_hdr)
                 self.send_header('ETag', etag)
+                self._add_security_headers()
                 self.send_header('Content-Range', 'bytes {}-{}/{}'.format(start, end, total_size))
                 self.send_header('Content-Length', str(chunk_size))
                 self.end_headers()
@@ -10614,6 +10778,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 self.send_header('Content-Type', mime_type)
                 self.send_header('Cache-Control', cache_hdr)
                 self.send_header('ETag', etag)
+                self._add_security_headers()
                 self.send_header('Content-Length', str(total_size))
                 self.end_headers()
                 headers_sent = True

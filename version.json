@@ -1,11 +1,26 @@
 {
-  "version": "1.8.2",
+  "version": "1.8.3",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.8.3",
+      "type": "tiny",
+      "date": "2026-12-22",
+      "title": "Security Hardening (Critical & High Fixes) & New Dark/Light Emblems",
+      "changes": [
+        "Added Host allowlist (anti-DNS-rebinding), Origin and Sec-Fetch-Site validation, baseline HTTP security headers (nosniff, SAMEORIGIN, no-referrer), and per-session CSRF token (X-gCut-Token) enforcement across all mutating endpoints and /api/fs/browse in both server.py and server.js",
+        "Bound server.js explicitly to 127.0.0.1 loopback by default (matching server.py) to prevent LAN exposure",
+        "Blocked arbitrary local file reads via PUT /api/projects/:id source.path tampering, enforced allowed media extensions and cache realpath containment on streaming, and removed client-supplied texts[].assetPath handling",
+        "Hardened generated bash installer and manual fallback Terminal commands with POSIX single-quoting to prevent shell injection from special characters in filenames or directory paths",
+        "Hardened ZIP/TAR archive extraction against symlink and Zip-Slip escapes in both backends (removing ditto shortcut on untrusted ZIPs and setting follow_symlinks=False) and added Central Directory symlink validation in server.js",
+        "Hardened auto-update to use private 0700 temp directories, stash uncommitted local changes before reset, store update logs in ~/Documents/MontageStudio/update.log, and target only LISTEN PIDs on restart",
+        "Updated Dark and Light theme application logos and Chrome tab favicons to the new circular 3D diamond emblems with cache-busting"
+      ]
+    },
     {
       "version": "1.8.2",
       "type": "tiny",
