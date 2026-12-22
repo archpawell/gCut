@@ -63,6 +63,8 @@ MANUAL_AUDIO_TRACK_KEYS = ('track2', 'track3', 'track4')
 AUDIO_TRACK_KEYS = ('track0', 'track2', 'track3', 'track4')
 ALL_TRACK_KEYS = ('track1', 'track0', 'track2', 'track3', 'track4')
 FADE_TRANSITIONS = ('fade_black', 'fade_white')
+TIMELINE_START_ID = '__TIMELINE_START__'
+TIMELINE_END_ID = '__TIMELINE_END__'
 SLIDE_TRANSITIONS = ('slide_left', 'slide_right', 'slide_up', 'slide_down')
 WHIP_TRANSITIONS = ('whip_left', 'whip_right', 'whip_up', 'whip_down')
 ZOOM_TRANSITIONS = ('zoom_in', 'zoom_out')
@@ -127,7 +129,7 @@ VERSION_FILE = os.path.join(APP_DIR, 'version.json')
 
 def load_local_version_info():
     default_info = {
-        'version': '1.8.0',
+        'version': '1.8.1',
         'scheme': {'tiny': '+0.0.1', 'minor': '+0.1.0', 'major': '+1.0.0'},
         'changelog': [],
     }
@@ -136,7 +138,7 @@ def load_local_version_info():
             with open(VERSION_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                ver = str(data.get('version') or '1.8.0').lstrip('vV').strip() or '1.8.0'
+                ver = str(data.get('version') or '1.8.1').lstrip('vV').strip() or '1.8.1'
                 scheme = data.get('scheme') if isinstance(data.get('scheme'), dict) else default_info['scheme']
                 changelog = data.get('changelog') if isinstance(data.get('changelog'), list) else []
                 return {'version': ver, 'scheme': scheme, 'changelog': changelog}
@@ -1979,6 +1981,8 @@ def resolve_track1_layout_and_transitions(track1, raw_transitions):
             'durationFrames': duration_frames,
             'leftTransitionFrames': 0,
             'rightTransitionFrames': 0,
+            'startEdgeFade': None,
+            'endEdgeFade': None,
             'timelineStartFrame': 0,
         })
         clips.append(clip)
@@ -2127,6 +2131,41 @@ def resolve_track1_layout_and_transitions(track1, raw_transitions):
         resolved_t = dict(t)
         resolved_t['rampFrames'] = ramp
         resolved_transitions.append(resolved_t)
+
+    # Third pass: resolve outer-edge Fade Black / Fade White on very first/last clip (0f duration delta)
+    if len(clips) >= 1:
+        first_c = clips[0]
+        last_c = clips[-1]
+        first_id = str(first_c.get('id') or '')
+        last_id = str(last_c.get('id') or '')
+        start_cand = trans_map.get(TIMELINE_START_ID + '::' + first_id) if first_id else None
+        end_cand = trans_map.get(last_id + '::' + TIMELINE_END_ID) if last_id else None
+        if not (start_cand and start_cand.get('type') in FADE_TRANSITIONS):
+            start_cand = None
+        if not (end_cand and end_cand.get('type') in FADE_TRANSITIONS):
+            end_cand = None
+        if len(clips) == 1 and start_cand and end_cand:
+            dur0 = first_c['durationFrames']
+            req_s = max(1, js_round(to_number(start_cand.get('rampFrames'), 12)))
+            req_e = max(1, js_round(to_number(end_cand.get('rampFrames'), 12)))
+            if dur0 >= 3:
+                sr = max(1, min(req_s, dur0 - 2))
+                er = max(1, min(req_e, dur0 - 1 - sr))
+                first_c['startEdgeFade'] = {'type': start_cand['type'], 'rampFrames': sr}
+                first_c['endEdgeFade'] = {'type': end_cand['type'], 'rampFrames': er}
+            elif dur0 == 2:
+                first_c['startEdgeFade'] = {'type': start_cand['type'], 'rampFrames': 1}
+        else:
+            if start_cand:
+                avail_s = first_c['durationFrames'] - 1 - first_c['rightTransitionFrames']
+                if avail_s >= 1:
+                    req_s = max(1, js_round(to_number(start_cand.get('rampFrames'), 12)))
+                    first_c['startEdgeFade'] = {'type': start_cand['type'], 'rampFrames': max(1, min(req_s, avail_s))}
+            if end_cand:
+                avail_e = last_c['durationFrames'] - 1 - last_c['leftTransitionFrames']
+                if avail_e >= 1:
+                    req_e = max(1, js_round(to_number(end_cand.get('rampFrames'), 12)))
+                    last_c['endEdgeFade'] = {'type': end_cand['type'], 'rampFrames': max(1, min(req_e, avail_e))}
 
     cursor_frames = 0
     for i, clip in enumerate(clips):
@@ -2461,14 +2500,35 @@ def normalize_project_data(project):
 
     raw_trans = project.get('transitions')
     norm_trans = []
+    t1_ids = tracks.get('track1') or []
+    first_t1_id = t1_ids[0].get('id') if (t1_ids and isinstance(t1_ids[0], dict)) else None
+    last_t1_id = t1_ids[-1].get('id') if (t1_ids and isinstance(t1_ids[-1], dict)) else None
     if isinstance(raw_trans, list):
         for t in raw_trans:
-            if (
-                isinstance(t, dict)
-                and isinstance(t.get('fromClipId'), str)
-                and isinstance(t.get('toClipId'), str)
-                and t.get('type') in ALLOWED_TRACK_TRANSITIONS
-            ):
+            if not (isinstance(t, dict) and isinstance(t.get('fromClipId'), str) and isinstance(t.get('toClipId'), str)):
+                continue
+            f_id = t.get('fromClipId')
+            to_id = t.get('toClipId')
+            t_type = t.get('type')
+            if f_id == TIMELINE_START_ID:
+                if t_type in FADE_TRANSITIONS and first_t1_id and to_id == first_t1_id:
+                    norm_trans.append({
+                        'fromClipId': TIMELINE_START_ID,
+                        'toClipId': to_id,
+                        'type': t_type,
+                        'rampFrames': max(1, js_round(to_number(t.get('rampFrames'), 12))),
+                    })
+                continue
+            if to_id == TIMELINE_END_ID:
+                if t_type in FADE_TRANSITIONS and last_t1_id and f_id == last_t1_id:
+                    norm_trans.append({
+                        'fromClipId': f_id,
+                        'toClipId': TIMELINE_END_ID,
+                        'type': t_type,
+                        'rampFrames': max(1, js_round(to_number(t.get('rampFrames'), 12))),
+                    })
+                continue
+            if t_type in ALLOWED_TRACK_TRANSITIONS:
                 tc = dict(t)
                 if tc.get('type') == 'ai_morph':
                     rf = js_round(to_number(t.get('rampFrames'), 8))
@@ -4010,10 +4070,14 @@ def _split_resolved_clip_at_body_frame(clip, split_local_frame):
     dur = clip['durationFrames']
     left_tf = clip.get('leftTransitionFrames', 0)
     right_tf = clip.get('rightTransitionFrames', 0)
-    if not (left_tf < split_local_frame < dur - right_tf):
+    se_r = int(clip['startEdgeFade']['rampFrames']) if isinstance(clip.get('startEdgeFade'), dict) else 0
+    ee_r = int(clip['endEdgeFade']['rampFrames']) if isinstance(clip.get('endEdgeFade'), dict) else 0
+    left_guard = max(left_tf, se_r)
+    right_guard = max(right_tf, ee_r)
+    if not (left_guard < split_local_frame < dur - right_guard):
         raise ValueError(
             'Cannot split clip inside transition or out of bounds ({} vs [{}..{}])'.format(
-                split_local_frame, left_tf, dur - right_tf
+                split_local_frame, left_guard, dur - right_guard
             )
         )
     left_clip = dict(clip)
@@ -4047,10 +4111,12 @@ def _split_resolved_clip_at_body_frame(clip, split_local_frame):
 
     left_clip['durationFrames'] = split_local_frame
     left_clip['rightTransitionFrames'] = 0
+    left_clip['endEdgeFade'] = None
 
     right_clip['timelineStartFrame'] = clip['timelineStartFrame'] + split_local_frame
     right_clip['durationFrames'] = dur - split_local_frame
     right_clip['leftTransitionFrames'] = 0
+    right_clip['startEdgeFade'] = None
 
     return left_clip, right_clip
 
@@ -4103,15 +4169,19 @@ def _partition_track1_into_chunks(t1_resolved, junction_transitions, target_fram
                 # If clip count exceeded max_clips or a transition chain exceeded max_span, split inside a safe clip body
                 split_candidate_idx = overflow_idx
                 c_cand = work_clips[split_candidate_idx]
-                left_min = c_cand['timelineStartFrame'] + c_cand.get('leftTransitionFrames', 0) + 1
-                right_max = c_cand['timelineStartFrame'] + c_cand['durationFrames'] - c_cand.get('rightTransitionFrames', 0) - 1
+                c_se = int(c_cand['startEdgeFade']['rampFrames']) if isinstance(c_cand.get('startEdgeFade'), dict) else 0
+                c_ee = int(c_cand['endEdgeFade']['rampFrames']) if isinstance(c_cand.get('endEdgeFade'), dict) else 0
+                left_min = c_cand['timelineStartFrame'] + max(c_cand.get('leftTransitionFrames', 0), c_se) + 1
+                right_max = c_cand['timelineStartFrame'] + c_cand['durationFrames'] - max(c_cand.get('rightTransitionFrames', 0), c_ee) - 1
 
                 if split_candidate_idx > start_idx and (overflow_idx - start_idx) > 0 and right_max < left_min:
                     # Try previous clip if overflow clip itself cannot split internally
                     for back_idx in range(overflow_idx - 1, start_idx - 1, -1):
                         cb = work_clips[back_idx]
-                        lm = cb['timelineStartFrame'] + cb.get('leftTransitionFrames', 0) + 1
-                        rm = cb['timelineStartFrame'] + cb['durationFrames'] - cb.get('rightTransitionFrames', 0) - 1
+                        cb_se = int(cb['startEdgeFade']['rampFrames']) if isinstance(cb.get('startEdgeFade'), dict) else 0
+                        cb_ee = int(cb['endEdgeFade']['rampFrames']) if isinstance(cb.get('endEdgeFade'), dict) else 0
+                        lm = cb['timelineStartFrame'] + max(cb.get('leftTransitionFrames', 0), cb_se) + 1
+                        rm = cb['timelineStartFrame'] + cb['durationFrames'] - max(cb.get('rightTransitionFrames', 0), cb_ee) - 1
                         if lm <= rm:
                             split_candidate_idx = back_idx
                             c_cand = cb
@@ -4269,6 +4339,8 @@ def _compute_export_chunk_hash(encoding_sig, chunk_duration_frames, chunk_clips,
             'postTrimEnd': c.get('postTrimEnd'),
             'leftTransitionFrames': c.get('leftTransitionFrames', 0),
             'rightTransitionFrames': c.get('rightTransitionFrames', 0),
+            'startEdgeFade': c.get('startEdgeFade'),
+            'endEdgeFade': c.get('endEdgeFade'),
             'videoInputIs48': bool(c.get('videoInputIs48')),
             'needsInlineMinterpolate': bool(c.get('needsInlineMinterpolate')),
             'effectiveInterpEngine': c.get('effectiveInterpEngine'),
@@ -4533,6 +4605,18 @@ def _build_segment_ffmpeg_spec(
                 'trim=start_frame=0:end_frame={}'.format(dur_out),
                 'setpts=PTS-STARTPTS',
             ])
+
+        sf_edge = clip.get('startEdgeFade')
+        if isinstance(sf_edge, dict) and sf_edge.get('type') in FADE_TRANSITIONS:
+            ff_s = max(1, min(max(1, dur_out - 1), int(sf_edge.get('rampFrames', 1)) * fps_mult))
+            fc_s = 'white' if sf_edge['type'] == 'fade_white' else 'black'
+            parts.append('fade=t=in:start_frame=0:nb_frames={}:color={}'.format(ff_s, fc_s))
+        ef_edge = clip.get('endEdgeFade')
+        if isinstance(ef_edge, dict) and ef_edge.get('type') in FADE_TRANSITIONS and dur_out > 1:
+            ff_e = max(1, min(dur_out - 1, int(ef_edge.get('rampFrames', 1)) * fps_mult))
+            fc_e = 'white' if ef_edge['type'] == 'fade_white' else 'black'
+            f_start_e = max(0, dur_out - ff_e - 1)
+            parts.append('fade=t=out:start_frame={}:nb_frames={}:color={}'.format(f_start_e, ff_e, fc_e))
 
         left_out = clip['leftTransitionFrames'] * fps_mult
         right_out = clip['rightTransitionFrames'] * fps_mult

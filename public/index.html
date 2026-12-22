@@ -11,8 +11,8 @@
     href="https://fonts.googleapis.com/css2?family=Google+Sans+Mono:wght@400;500;600&family=Google+Sans:wght@400;500;600;700&display=swap"
     rel="stylesheet"
   />
-  <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261222c" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=20261222c" />
+  <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261222d" crossorigin />
+  <link rel="stylesheet" href="/styles.css?v=20261222d" />
 </head>
 <body>
   <!-- Missing FFmpeg Warning Banner -->
@@ -30,7 +30,7 @@
           <img id="brandLogoImg" src="/LOGO_B.jpg" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.8.0</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.8.1</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -46,23 +46,15 @@
       <div id="saveStatusBadge" class="save-badge saved" data-tooltip="Saved — Auto-saves 2s after edits" aria-label="Saved — Auto-saves 2s after edits" tabindex="0">
         <span id="saveStatusIcon" class="material-symbols-rounded save-icon">cloud_done</span>
       </div>
-      <div id="interpStatusBadge" class="interp-badge hidden" title="48 fps background interpolation progress">
+      <button id="interpStatusBadge" type="button" class="interp-badge hidden" title="Click to view 48 fps conversion queue" aria-label="48 fps conversion queue">
         <span class="material-symbols-rounded interp-spin">autorenew</span>
-        <span id="interpStatusText">Interpolating 48 fps...</span>
-      </div>
+        <span id="interpStatusText">48 fp 0%</span>
+      </button>
     </div>
 
     <div class="toolbar-center">
-      <button id="undoBtn" class="icon-btn" title="Undo (Cmd+Z)" disabled>
-        <span class="material-symbols-rounded">undo</span>
-      </button>
-      <button id="redoBtn" class="icon-btn" title="Redo (Cmd+Shift+Z)" disabled>
-        <span class="material-symbols-rounded">redo</span>
-      </button>
-      <div class="toolbar-divider"></div>
-      <button id="snapToggleBtn" class="btn btn-toggle btn-sm btn-magsnap active" title="Magnetic Snapping (~8px)">
-        <img id="magSnapIcon" class="magsnap-icon" src="/magnet.png" alt="" width="13" height="13" />
-        <span>MagSnap</span>
+      <button id="snapToggleBtn" class="btn btn-toggle btn-sm btn-magsnap active" title="MagSnap — Magnetic Snapping (~8px)" aria-label="Toggle MagSnap">
+        <img id="magSnapIcon" class="magsnap-icon" src="/magnet.png" alt="MagSnap" width="14" height="14" />
       </button>
     </div>
 
@@ -78,7 +70,7 @@
       </button>
       <button id="pngConvertBtn" class="btn btn-outlined btn-sm png-convert-btn" title="Convert 4K PNGs to 1920×1080 PNG">
         <span class="material-symbols-rounded">photo_size_select_large</span>
-        <span>PNG 1080p</span>
+        <span>PNG</span>
       </button>
       <button id="gCropBtn" class="btn btn-outlined btn-sm gcrop-btn" title="Open gCrop — 4K Aspect Ratio Image Cropper">
         <span class="material-symbols-rounded">crop</span>
@@ -94,7 +86,7 @@
       <div class="export-btn-group">
         <button id="exportModalBtn" class="btn btn-primary btn-sm" title="One-click Export (1080p • H.264 • High Quality • 192k AAC)">
           <span class="material-symbols-rounded">ios_share</span>
-          <span>Export MP4</span>
+          <span>Export</span>
         </button>
         <button id="customExportBtn" class="btn btn-tonal btn-sm custom-export-trigger-btn" title="Custom Export Settings (Resolution, Codec, CRF/Bitrate, Audio)">
           <span class="material-symbols-rounded">tune</span>
@@ -221,6 +213,35 @@
                   </div>
                 </div>
                 <div id="previewClipBadge" class="preview-clip-badge hidden"></div>
+                <div id="expandedPreviewHud" class="expanded-preview-hud hidden" role="toolbar" aria-label="Expanded Video Preview Controls">
+                  <button id="expPlayBtn" type="button" class="exp-hud-btn" title="Play (Space)">
+                    <span class="material-symbols-rounded">play_arrow</span>
+                    <span>Play</span>
+                  </button>
+                  <button id="expPauseBtn" type="button" class="exp-hud-btn" title="Pause (Space)">
+                    <span class="material-symbols-rounded">pause</span>
+                    <span>Pause</span>
+                  </button>
+                  <span class="exp-hud-sep"></span>
+                  <button id="expTrimLeftBtn" type="button" class="exp-hud-btn" title="Trim Left at Playhead ([)">
+                    <span class="material-symbols-rounded">first_page</span>
+                    <span>Trim Left</span>
+                  </button>
+                  <button id="expSplitBtn" type="button" class="exp-hud-btn" title="Split at Playhead (S)">
+                    <span class="material-symbols-rounded">content_cut</span>
+                    <span>Split</span>
+                  </button>
+                  <button id="expTrimRightBtn" type="button" class="exp-hud-btn" title="Trim Right at Playhead (])">
+                    <span class="material-symbols-rounded">last_page</span>
+                    <span>Trim Right</span>
+                  </button>
+                  <span class="exp-hud-sep"></span>
+                  <span id="expTimecode" class="exp-hud-time">00:00:00:00</span>
+                  <button id="expExitBtn" type="button" class="exp-hud-btn exp-hud-exit" title="Exit Expanded Preview (Esc or Double-Click)">
+                    <span class="material-symbols-rounded">fullscreen_exit</span>
+                    <span>Exit</span>
+                  </button>
+                </div>
               </div>
               <div id="fullscreenHud" class="fullscreen-hud hidden">
                 <button id="fsPlayPauseBtn" class="fs-hud-btn" type="button" title="Play / Pause (Space)">
@@ -490,6 +511,15 @@
             <span class="timecode-sep">/</span>
             <span id="totalTimecode" class="timecode-total">00:00:00:00</span>
             <span id="frameCounterBadge" class="frame-badge">Frame 0</span>
+          </div>
+
+          <div class="transport-history-group" role="group" aria-label="History">
+            <button id="undoBtn" class="icon-btn" title="Undo (Cmd+Z)" disabled>
+              <span class="material-symbols-rounded">undo</span>
+            </button>
+            <button id="redoBtn" class="icon-btn" title="Redo (Cmd+Shift+Z)" disabled>
+              <span class="material-symbols-rounded">redo</span>
+            </button>
           </div>
 
           <div class="transport-controls">
@@ -1262,7 +1292,7 @@
     <div class="transition-popover-header">
       <div class="transition-popover-title">
         <span class="material-symbols-rounded">transition_dissolve</span>
-        <strong>Junction Transition</strong>
+        <strong id="transitionPopoverTitleText">Junction Transition</strong>
       </div>
       <button id="closeTransitionPopoverBtn" class="icon-btn icon-btn-sm" title="Close">
         <span class="material-symbols-rounded">close</span>
@@ -2270,7 +2300,21 @@
     </button>
   </div>
 
-  <script src="/text-renderer.js?v=20261222c"></script>
-  <script src="/app.js?v=20261222c"></script>
+  <!-- 48 fps Conversion Queue Pop-Up -->
+  <div id="interpQueuePopover" class="interp-queue-popover hidden" role="dialog" aria-label="48 fps Conversion Queue">
+    <div class="interp-queue-header">
+      <div class="interp-queue-title">
+        <span class="material-symbols-rounded">autorenew</span>
+        <strong>48 fps Conversion Queue</strong>
+      </div>
+      <button id="closeInterpQueueBtn" type="button" class="icon-btn icon-btn-sm" title="Close">
+        <span class="material-symbols-rounded">close</span>
+      </button>
+    </div>
+    <div id="interpQueueList" class="interp-queue-list"></div>
+  </div>
+
+  <script src="/text-renderer.js?v=20261222d"></script>
+  <script src="/app.js?v=20261222d"></script>
 </body>
 </html>

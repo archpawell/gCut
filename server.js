@@ -21,6 +21,8 @@ const MANUAL_AUDIO_TRACK_KEYS = ['track2', 'track3', 'track4'];
 const AUDIO_TRACK_KEYS = ['track0', 'track2', 'track3', 'track4'];
 const ALL_TRACK_KEYS = ['track1', 'track0', 'track2', 'track3', 'track4'];
 const FADE_TRANSITIONS = new Set(['fade_black', 'fade_white']);
+const TIMELINE_START_ID = '__TIMELINE_START__';
+const TIMELINE_END_ID = '__TIMELINE_END__';
 const SLIDE_TRANSITIONS = new Set(['slide_left', 'slide_right', 'slide_up', 'slide_down']);
 const WHIP_TRANSITIONS = new Set(['whip_left', 'whip_right', 'whip_up', 'whip_down']);
 const ZOOM_TRANSITIONS = new Set(['zoom_in', 'zoom_out']);
@@ -1550,6 +1552,8 @@ function resolveTrack1LayoutAndTransitions(track1, rawTransitions) {
       durationFrames,
       leftTransitionFrames: 0,
       rightTransitionFrames: 0,
+      startEdgeFade: null,
+      endEdgeFade: null,
       timelineStartFrame: 0,
     };
   });
@@ -1688,6 +1692,46 @@ function resolveTrack1LayoutAndTransitions(track1, rawTransitions) {
       continue;
     }
     resolvedTransitions.push({ ...t, rampFrames: ramp });
+  }
+
+  // Third pass: resolve outer-edge Fade Black / Fade White on very first/last clip (0f duration delta)
+  if (clips.length >= 1) {
+    const firstC = clips[0];
+    const lastC = clips[clips.length - 1];
+    const firstId = typeof firstC.id === 'string' ? firstC.id : '';
+    const lastId = typeof lastC.id === 'string' ? lastC.id : '';
+    let startCand = firstId ? transMap.get(`${TIMELINE_START_ID}::${firstId}`) : null;
+    let endCand = lastId ? transMap.get(`${lastId}::${TIMELINE_END_ID}`) : null;
+    if (!startCand || !FADE_TRANSITIONS.has(startCand.type)) startCand = null;
+    if (!endCand || !FADE_TRANSITIONS.has(endCand.type)) endCand = null;
+    if (clips.length === 1 && startCand && endCand) {
+      const dur0 = firstC.durationFrames;
+      const reqS = Math.max(1, Math.round(Number(startCand.rampFrames) || 12));
+      const reqE = Math.max(1, Math.round(Number(endCand.rampFrames) || 12));
+      if (dur0 >= 3) {
+        const sr = Math.max(1, Math.min(reqS, dur0 - 2));
+        const er = Math.max(1, Math.min(reqE, dur0 - 1 - sr));
+        firstC.startEdgeFade = { type: startCand.type, rampFrames: sr };
+        firstC.endEdgeFade = { type: endCand.type, rampFrames: er };
+      } else if (dur0 === 2) {
+        firstC.startEdgeFade = { type: startCand.type, rampFrames: 1 };
+      }
+    } else {
+      if (startCand) {
+        const availS = firstC.durationFrames - 1 - firstC.rightTransitionFrames;
+        if (availS >= 1) {
+          const reqS = Math.max(1, Math.round(Number(startCand.rampFrames) || 12));
+          firstC.startEdgeFade = { type: startCand.type, rampFrames: Math.max(1, Math.min(reqS, availS)) };
+        }
+      }
+      if (endCand) {
+        const availE = lastC.durationFrames - 1 - lastC.leftTransitionFrames;
+        if (availE >= 1) {
+          const reqE = Math.max(1, Math.round(Number(endCand.rampFrames) || 12));
+          lastC.endEdgeFade = { type: endCand.type, rampFrames: Math.max(1, Math.min(reqE, availE)) };
+        }
+      }
+    }
   }
 
   let cursorFrames = 0;
@@ -2046,16 +2090,30 @@ function normalizeProjectData(project) {
   project.isMergeTarget = project.mergedInto ? false : Boolean(project.isMergeTarget);
   project.targetFps = normalizeTargetFps(project.targetFps);
   project.interpolationEngine = normalizeInterpolationEngine(project.interpolationEngine);
+  const t1Ids = Array.isArray(project.tracks?.track1) ? project.tracks.track1 : [];
+  const firstT1Id = t1Ids.length > 0 && t1Ids[0] && typeof t1Ids[0].id === 'string' ? t1Ids[0].id : null;
+  const lastT1Id = t1Ids.length > 0 && t1Ids[t1Ids.length - 1] && typeof t1Ids[t1Ids.length - 1].id === 'string' ? t1Ids[t1Ids.length - 1].id : null;
   project.transitions = Array.isArray(project.transitions)
     ? project.transitions
-        .filter(
-          (t) =>
-            t &&
-            typeof t.fromClipId === 'string' &&
-            typeof t.toClipId === 'string' &&
-            ALLOWED_TRACK_TRANSITIONS.has(t.type)
-        )
+        .filter((t) => {
+          if (!t || typeof t.fromClipId !== 'string' || typeof t.toClipId !== 'string') return false;
+          if (t.fromClipId === TIMELINE_START_ID) {
+            return FADE_TRANSITIONS.has(t.type) && Boolean(firstT1Id) && t.toClipId === firstT1Id;
+          }
+          if (t.toClipId === TIMELINE_END_ID) {
+            return FADE_TRANSITIONS.has(t.type) && Boolean(lastT1Id) && t.fromClipId === lastT1Id;
+          }
+          return ALLOWED_TRACK_TRANSITIONS.has(t.type);
+        })
         .map((t) => {
+          if (t.fromClipId === TIMELINE_START_ID || t.toClipId === TIMELINE_END_ID) {
+            return {
+              fromClipId: t.fromClipId,
+              toClipId: t.toClipId,
+              type: t.type,
+              rampFrames: Math.max(1, Math.round(Number(t.rampFrames) || 12)),
+            };
+          }
           if (t.type === 'ai_morph') {
             const rf = Math.round(Number(t.rampFrames) || 0);
             const tc = {
@@ -3110,7 +3168,7 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
 
 function loadLocalVersionInfo() {
   const fallback = {
-    version: '1.8.0',
+    version: '1.8.1',
     scheme: { tiny: '+0.0.1', minor: '+0.1.0', major: '+1.0.0' },
     changelog: [],
   };
@@ -3118,7 +3176,7 @@ function loadLocalVersionInfo() {
     if (fs.existsSync(VERSION_FILE)) {
       const data = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
       if (data && typeof data === 'object') {
-        const version = String(data.version || '1.8.0').replace(/^v/i, '').trim() || '1.8.0';
+        const version = String(data.version || '1.8.1').replace(/^v/i, '').trim() || '1.8.1';
         const scheme = data.scheme && typeof data.scheme === 'object' ? data.scheme : fallback.scheme;
         const changelog = Array.isArray(data.changelog) ? data.changelog : [];
         return { version, scheme, changelog };
@@ -6851,8 +6909,12 @@ function splitResolvedClipAtBodyFrame(clip, splitLocalFrame) {
   const dur = clip.durationFrames;
   const leftTf = clip.leftTransitionFrames || 0;
   const rightTf = clip.rightTransitionFrames || 0;
-  if (!(leftTf < splitLocalFrame && splitLocalFrame < dur - rightTf)) {
-    throw new Error(`Cannot split clip inside transition or out of bounds (${splitLocalFrame} vs [${leftTf}..${dur - rightTf}])`);
+  const seR = clip.startEdgeFade ? Number(clip.startEdgeFade.rampFrames || 0) : 0;
+  const eeR = clip.endEdgeFade ? Number(clip.endEdgeFade.rampFrames || 0) : 0;
+  const leftGuard = Math.max(leftTf, seR);
+  const rightGuard = Math.max(rightTf, eeR);
+  if (!(leftGuard < splitLocalFrame && splitLocalFrame < dur - rightGuard)) {
+    throw new Error(`Cannot split clip inside transition or out of bounds (${splitLocalFrame} vs [${leftGuard}..${dur - rightGuard}])`);
   }
   const leftClip = { ...clip };
   const rightClip = { ...clip };
@@ -6887,10 +6949,12 @@ function splitResolvedClipAtBodyFrame(clip, splitLocalFrame) {
 
   leftClip.durationFrames = splitLocalFrame;
   leftClip.rightTransitionFrames = 0;
+  leftClip.endEdgeFade = null;
 
   rightClip.timelineStartFrame = clip.timelineStartFrame + splitLocalFrame;
   rightClip.durationFrames = dur - splitLocalFrame;
   rightClip.leftTransitionFrames = 0;
+  rightClip.startEdgeFade = null;
 
   return [leftClip, rightClip];
 }
@@ -6941,14 +7005,18 @@ function partitionTrack1IntoChunks(t1Resolved, junctionTransitions, targetFrames
       if (overflowIdx !== null) {
         let splitCandidateIdx = overflowIdx;
         let cCand = workClips[splitCandidateIdx];
-        let leftMin = cCand.timelineStartFrame + (cCand.leftTransitionFrames || 0) + 1;
-        let rightMax = cCand.timelineStartFrame + cCand.durationFrames - (cCand.rightTransitionFrames || 0) - 1;
+        const cSe = cCand.startEdgeFade ? Number(cCand.startEdgeFade.rampFrames || 0) : 0;
+        const cEe = cCand.endEdgeFade ? Number(cCand.endEdgeFade.rampFrames || 0) : 0;
+        let leftMin = cCand.timelineStartFrame + Math.max(cCand.leftTransitionFrames || 0, cSe) + 1;
+        let rightMax = cCand.timelineStartFrame + cCand.durationFrames - Math.max(cCand.rightTransitionFrames || 0, cEe) - 1;
 
         if (splitCandidateIdx > startIdx && rightMax < leftMin) {
           for (let backIdx = overflowIdx - 1; backIdx >= startIdx; backIdx -= 1) {
             const cb = workClips[backIdx];
-            const lm = cb.timelineStartFrame + (cb.leftTransitionFrames || 0) + 1;
-            const rm = cb.timelineStartFrame + cb.durationFrames - (cb.rightTransitionFrames || 0) - 1;
+            const cbSe = cb.startEdgeFade ? Number(cb.startEdgeFade.rampFrames || 0) : 0;
+            const cbEe = cb.endEdgeFade ? Number(cb.endEdgeFade.rampFrames || 0) : 0;
+            const lm = cb.timelineStartFrame + Math.max(cb.leftTransitionFrames || 0, cbSe) + 1;
+            const rm = cb.timelineStartFrame + cb.durationFrames - Math.max(cb.rightTransitionFrames || 0, cbEe) - 1;
             if (lm <= rm) {
               splitCandidateIdx = backIdx;
               cCand = cb;
@@ -7106,6 +7174,8 @@ function computeExportChunkHash(encodingSig, chunkDurationFrames, chunkClips, ch
       postTrimEnd: c.postTrimEnd ?? null,
       leftTransitionFrames: c.leftTransitionFrames || 0,
       rightTransitionFrames: c.rightTransitionFrames || 0,
+      startEdgeFade: c.startEdgeFade || null,
+      endEdgeFade: c.endEdgeFade || null,
       videoInputIs48: Boolean(c.videoInputIs48),
       needsInlineMinterpolate: Boolean(c.needsInlineMinterpolate),
       effectiveInterpEngine: c.effectiveInterpEngine || null,
@@ -7372,6 +7442,20 @@ function buildSegmentFfmpegSpec({
         `trim=start_frame=0:end_frame=${durOut}`,
         'setpts=PTS-STARTPTS'
       );
+    }
+
+    const sfEdge = clip.startEdgeFade;
+    if (sfEdge && FADE_TRANSITIONS.has(sfEdge.type)) {
+      const ffS = Math.max(1, Math.min(Math.max(1, durOut - 1), Number(sfEdge.rampFrames || 1) * fpsMult));
+      const fcS = sfEdge.type === 'fade_white' ? 'white' : 'black';
+      parts.push(`fade=t=in:start_frame=0:nb_frames=${ffS}:color=${fcS}`);
+    }
+    const efEdge = clip.endEdgeFade;
+    if (efEdge && FADE_TRANSITIONS.has(efEdge.type) && durOut > 1) {
+      const ffE = Math.max(1, Math.min(durOut - 1, Number(efEdge.rampFrames || 1) * fpsMult));
+      const fcE = efEdge.type === 'fade_white' ? 'white' : 'black';
+      const fStartE = Math.max(0, durOut - ffE - 1);
+      parts.push(`fade=t=out:start_frame=${fStartE}:nb_frames=${ffE}:color=${fcE}`);
     }
 
     const leftOut = clip.leftTransitionFrames * fpsMult;

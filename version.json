@@ -1,11 +1,23 @@
 {
-  "version": "1.8.0",
+  "version": "1.8.1",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.8.1",
+      "type": "tiny",
+      "date": "2026-12-22",
+      "title": "Compact Toolbar, 48p Queue Pop-Up, Expanded Video Preview & Timeline Start/End Fades",
+      "changes": [
+        "Simplified top toolbar labels to stay cleanly on one line: FPS badge shows icon + RIFE or FFmpeg, 48p conversion pill shows '48 fp XX%' with active engine color and opens a per-file progress queue pop-up on click, PNG 1080p shortened to PNG, Export MP4 shortened to Export, and MagSnap shows icon only",
+        "Moved Undo and Redo buttons into the transport bar under the video preview monitor",
+        "Added double-click Expanded Video Preview Mode on timeline playback showing the video across the top workspace with a video-only bottom timeline (no audio lanes) and overlay Play, Pause, Trim Left, Split, Trim Right, and Exit controls",
+        "Enabled Fade Black and Fade White connection effects on the start of the first video clip (first X frames) and end of the last video clip (last X frames) with live preview and matching 24p/48p and chunked FFmpeg export without altering timeline duration"
+      ]
+    },
     {
       "version": "1.8.0",
       "type": "minor",

@@ -10,6 +10,8 @@
   const AUDIO_TRACK_KEYS = ['track0', 'track2', 'track3', 'track4'];
   const ALL_TRACK_KEYS = ['track1', 'track0', 'track2', 'track3', 'track4'];
   const FADE_TRANSITIONS = ['fade_black', 'fade_white'];
+  const TIMELINE_START_ID = '__TIMELINE_START__';
+  const TIMELINE_END_ID = '__TIMELINE_END__';
   const SLIDE_TRANSITIONS = ['slide_left', 'slide_right', 'slide_up', 'slide_down'];
   const WHIP_TRANSITIONS = ['whip_left', 'whip_right', 'whip_up', 'whip_down'];
   const ZOOM_TRANSITIONS = ['zoom_in', 'zoom_out'];
@@ -150,7 +152,7 @@
 
   const state = {
     systemStatus: {
-      version: '1.8.0',
+      version: '1.8.1',
       changelog: [],
       ffmpegFound: true,
       ffprobeFound: true,
@@ -163,7 +165,7 @@
       toolRegistrySummary: null,
       downloadsDir: '',
     },
-    appVersion: '1.8.0',
+    appVersion: '1.8.1',
     changelog: [],
     toolRegistry: null,
     toolsScriptModeTouched: false,
@@ -205,6 +207,9 @@
     selectedAudioClipIds: [],
     selectedFilterId: null,
     selectedTextId: null,
+    expandedPreviewActive: false,
+    interpQueueOpen: false,
+    recentInterpHistory: new Map(),
     customFonts: [],
     textHitBounds: new Map(),
     lastTextRenderKey: null,
@@ -329,6 +334,9 @@
     saveStatusText: document.getElementById('saveStatusText'),
     interpStatusBadge: document.getElementById('interpStatusBadge'),
     interpStatusText: document.getElementById('interpStatusText'),
+    interpQueuePopover: document.getElementById('interpQueuePopover'),
+    closeInterpQueueBtn: document.getElementById('closeInterpQueueBtn'),
+    interpQueueList: document.getElementById('interpQueueList'),
     undoBtn: document.getElementById('undoBtn'),
     redoBtn: document.getElementById('redoBtn'),
     snapToggleBtn: document.getElementById('snapToggleBtn'),
@@ -373,6 +381,14 @@
     previewTransitionOverlay: document.getElementById('previewTransitionOverlay'),
     previewEmptyOverlay: document.getElementById('previewEmptyOverlay'),
     previewClipBadge: document.getElementById('previewClipBadge'),
+    expandedPreviewHud: document.getElementById('expandedPreviewHud'),
+    expPlayBtn: document.getElementById('expPlayBtn'),
+    expPauseBtn: document.getElementById('expPauseBtn'),
+    expTrimLeftBtn: document.getElementById('expTrimLeftBtn'),
+    expSplitBtn: document.getElementById('expSplitBtn'),
+    expTrimRightBtn: document.getElementById('expTrimRightBtn'),
+    expTimecode: document.getElementById('expTimecode'),
+    expExitBtn: document.getElementById('expExitBtn'),
     fullscreenHud: document.getElementById('fullscreenHud'),
     fsPlayPauseBtn: document.getElementById('fsPlayPauseBtn'),
     fsPlayPauseIcon: document.getElementById('fsPlayPauseIcon'),
@@ -595,6 +611,7 @@
 
     transitionPopover: document.getElementById('transitionPopover'),
     closeTransitionPopoverBtn: document.getElementById('closeTransitionPopoverBtn'),
+    transitionPopoverTitleText: document.getElementById('transitionPopoverTitleText'),
     transitionPopoverMeta: document.getElementById('transitionPopoverMeta'),
     transOptTransformBtn: document.getElementById('transOptTransformBtn'),
     transOptTransformHint: document.getElementById('transOptTransformHint'),
@@ -1282,16 +1299,30 @@
     project.isMergeTarget = project.mergedInto ? false : Boolean(project.isMergeTarget);
     project.targetFps = Math.round(Number(project.targetFps)) === 48 ? 48 : 24;
     project.interpolationEngine = String(project.interpolationEngine || '').trim().toLowerCase() === 'rife' ? 'rife' : 'ffmpeg';
+    const t1ListNorm = Array.isArray(project.tracks?.track1) ? project.tracks.track1 : [];
+    const firstT1Id = t1ListNorm.length > 0 && t1ListNorm[0]?.id ? t1ListNorm[0].id : null;
+    const lastT1Id = t1ListNorm.length > 0 && t1ListNorm[t1ListNorm.length - 1]?.id ? t1ListNorm[t1ListNorm.length - 1].id : null;
     project.transitions = Array.isArray(project.transitions)
       ? project.transitions
-          .filter(
-            (t) =>
-              t &&
-              typeof t.fromClipId === 'string' &&
-              typeof t.toClipId === 'string' &&
-              ALLOWED_TRACK_TRANSITIONS.includes(t.type)
-          )
+          .filter((t) => {
+            if (!t || typeof t.fromClipId !== 'string' || typeof t.toClipId !== 'string') return false;
+            if (t.fromClipId === TIMELINE_START_ID) {
+              return isFadeTransition(t.type) && Boolean(firstT1Id) && t.toClipId === firstT1Id;
+            }
+            if (t.toClipId === TIMELINE_END_ID) {
+              return isFadeTransition(t.type) && Boolean(lastT1Id) && t.fromClipId === lastT1Id;
+            }
+            return ALLOWED_TRACK_TRANSITIONS.includes(t.type);
+          })
           .map((t) => {
+            if (t.fromClipId === TIMELINE_START_ID || t.toClipId === TIMELINE_END_ID) {
+              return {
+                fromClipId: t.fromClipId,
+                toClipId: t.toClipId,
+                type: t.type,
+                rampFrames: Math.max(1, Math.round(Number(t.rampFrames) || 12)),
+              };
+            }
             if (t.type === 'ai_morph') {
               const rf = Math.round(Number(t.rampFrames) || 0);
               const out = {
@@ -1403,13 +1434,67 @@
     );
   }
 
+  function isEdgeTransition(t) {
+    return Boolean(t && (t.fromClipId === TIMELINE_START_ID || t.toClipId === TIMELINE_END_ID));
+  }
+
+  function getTimelineStartFade(clipId) {
+    if (!state.project || !clipId) return null;
+    return (
+      (state.project.transitions || []).find(
+        (t) => t.fromClipId === TIMELINE_START_ID && t.toClipId === clipId && isFadeTransition(t.type)
+      ) || null
+    );
+  }
+
+  function getTimelineEndFade(clipId) {
+    if (!state.project || !clipId) return null;
+    return (
+      (state.project.transitions || []).find(
+        (t) => t.toClipId === TIMELINE_END_ID && t.fromClipId === clipId && isFadeTransition(t.type)
+      ) || null
+    );
+  }
+
+  function getMaxEdgeFadeFrames(clip, edge) {
+    if (!clip || !state.project) return 0;
+    const t1 = state.project.tracks?.track1 || [];
+    const dur = getClipDurationFrames(clip, 'track1');
+    if (dur < 2) return 0;
+    const idx = t1.findIndex((c) => c.id === clip.id);
+    if (t1.length === 1) {
+      const other = edge === 'start' ? getTimelineEndFade(clip.id) : getTimelineStartFade(clip.id);
+      if (other) {
+        const otherR = Math.max(1, Math.round(Number(other.rampFrames) || 1));
+        return Math.max(0, dur - 1 - otherR);
+      }
+      return Math.max(1, dur - 1);
+    }
+    if (edge === 'start') {
+      const rightTrans = idx >= 0 && idx < t1.length - 1 ? getAdjacentTransition(clip.id, t1[idx + 1].id) : null;
+      const rightFp = getTransitionFootprintFrames(rightTrans, 'right');
+      return Math.max(0, dur - 1 - rightFp);
+    }
+    const leftTrans = idx > 0 ? getAdjacentTransition(t1[idx - 1].id, clip.id) : null;
+    const leftFp = getTransitionFootprintFrames(leftTrans, 'left');
+    return Math.max(0, dur - 1 - leftFp);
+  }
+
   function getMinRequiredFramesForTransitions(leftTrans, rightTrans) {
     const leftFrames = getTransitionFootprintFrames(leftTrans, 'left');
     const isRightFb = Boolean(rightTrans && rightTrans.type === 'fast_backward');
     const rightFrames = getTransitionFootprintFrames(rightTrans, 'right');
     let minTypeFrames = 1;
-    if ((leftTrans && isFadeTransition(leftTrans.type)) || (rightTrans && isFadeTransition(rightTrans.type))) {
+    if (
+      (leftTrans && isFadeTransition(leftTrans.type) && !isEdgeTransition(leftTrans)) ||
+      (rightTrans && isFadeTransition(rightTrans.type) && !isEdgeTransition(rightTrans))
+    ) {
       minTypeFrames = 7;
+    } else if (
+      (leftTrans && isFadeTransition(leftTrans.type) && isEdgeTransition(leftTrans)) ||
+      (rightTrans && isFadeTransition(rightTrans.type) && isEdgeTransition(rightTrans))
+    ) {
+      minTypeFrames = 2;
     } else if (
       (leftTrans && leftTrans.type === 'fast_forward') ||
       (rightTrans && rightTrans.type === 'fast_forward')
@@ -1436,9 +1521,18 @@
   function getClipTransitionInfo(clipId) {
     const t1 = state.project?.tracks?.track1 || [];
     const idx = t1.findIndex((c) => c.id === clipId);
-    const leftTransition = idx > 0 ? getAdjacentTransition(t1[idx - 1].id, clipId) : null;
+    const leftTransition =
+      idx > 0
+        ? getAdjacentTransition(t1[idx - 1].id, clipId)
+        : idx === 0
+          ? getTimelineStartFade(clipId)
+          : null;
     const rightTransition =
-      idx >= 0 && idx < t1.length - 1 ? getAdjacentTransition(clipId, t1[idx + 1].id) : null;
+      idx >= 0 && idx < t1.length - 1
+        ? getAdjacentTransition(clipId, t1[idx + 1].id)
+        : idx >= 0 && idx === t1.length - 1
+          ? getTimelineEndFade(clipId)
+          : null;
     const leftTransitionFrames = getTransitionFootprintFrames(leftTransition, 'left');
     const rightTransitionFrames = getTransitionFootprintFrames(rightTransition, 'right');
     const minAllowedFrames = getMinRequiredFramesForTransitions(leftTransition, rightTransition);
@@ -1580,11 +1674,22 @@
     for (let i = 0; i < t1.length - 1; i += 1) {
       validPairs.add(`${t1[i].id}::${t1[i + 1].id}`);
     }
+    if (t1.length >= 1) {
+      validPairs.add(`${TIMELINE_START_ID}::${t1[0].id}`);
+      validPairs.add(`${t1[t1.length - 1].id}::${TIMELINE_END_ID}`);
+    }
 
     const survivingKeys = new Set();
     const candidates = (state.project.transitions || []).filter((t) => {
       const key = `${t.fromClipId}::${t.toClipId}`;
       if (!validPairs.has(key)) return false;
+      if (isEdgeTransition(t)) {
+        if (!isFadeTransition(t.type)) return false;
+        const targetClip = t.fromClipId === TIMELINE_START_ID ? t1[0] : t1[t1.length - 1];
+        if (!targetClip || getClipDurationFrames(targetClip, 'track1') < 2) return false;
+        survivingKeys.add(key);
+        return true;
+      }
       const a = t1.find((c) => c.id === t.fromClipId);
       const b = t1.find((c) => c.id === t.toClipId);
       if (!a || !b) return false;
@@ -1597,6 +1702,17 @@
     state.project.transitions = candidates;
     // Clamp rampFrames in sequence so adjacent transitions never exceed clip room
     state.project.transitions = candidates.filter((t) => {
+      if (isEdgeTransition(t)) {
+        const edge = t.fromClipId === TIMELINE_START_ID ? 'start' : 'end';
+        const targetClip = edge === 'start' ? t1[0] : t1[t1.length - 1];
+        const maxR = getMaxEdgeFadeFrames(targetClip, edge);
+        if (maxR < 1) {
+          survivingKeys.delete(`${t.fromClipId}::${t.toClipId}`);
+          return false;
+        }
+        t.rampFrames = Math.max(1, Math.min(maxR, Math.round(Number(t.rampFrames) || 12)));
+        return true;
+      }
       const a = t1.find((c) => c.id === t.fromClipId);
       const b = t1.find((c) => c.id === t.toClipId);
       if (!a || !b) return false;
@@ -2664,12 +2780,73 @@
     };
   }
 
+  function closeInterpQueuePopover() {
+    state.interpQueueOpen = false;
+    if (el.interpQueuePopover) el.interpQueuePopover.classList.add('hidden');
+  }
+
+  function renderInterpQueuePopover() {
+    if (!el.interpQueueList) return;
+    const active = Array.from(state.activeInterpolations.values()).filter(
+      (j) => j && (j.status === 'queued' || j.status === 'running')
+    );
+    active.sort((a, b) => (a.status === 'running' ? 0 : 1) - (b.status === 'running' ? 0 : 1));
+    const recent = Array.from(state.recentInterpHistory.values()).slice(-6).reverse();
+    const rows = active.concat(recent);
+    if (rows.length === 0) {
+      el.interpQueueList.innerHTML = '<div class="interp-queue-empty">No 48 fps conversions active.</div>';
+      return;
+    }
+    el.interpQueueList.innerHTML = rows
+      .map((j) => {
+        const src = getSourceById(j.sourceId);
+        const name = escapeHtml(src?.name || j.sourceName || j.sourceId || 'Clip');
+        const isRife = j.engine === 'rife';
+        const engText = isRife ? 'RIFE' : 'FFmpeg';
+        const pct = j.status === 'completed' ? 100 : Math.max(0, Math.min(99, Math.round(Number(j.percent) || 0)));
+        const statusText =
+          j.status === 'completed' ? 'Done' : j.status === 'failed' ? 'Failed' : j.status === 'running' ? `${pct}%` : 'Queued';
+        return `<div class="interp-queue-item">
+          <div class="interp-queue-row">
+            <span class="interp-queue-name" title="${name}">${name}</span>
+            <span class="interp-queue-meta">
+              <span class="interp-queue-eng${isRife ? ' is-rife' : ''}">${engText}</span>
+              <span>${statusText}</span>
+            </span>
+          </div>
+          <div class="interp-queue-bar">
+            <div class="interp-queue-bar-fill${isRife ? ' is-rife' : ''}" style="width:${pct}%"></div>
+          </div>
+        </div>`;
+      })
+      .join('');
+  }
+
+  function toggleInterpQueuePopover() {
+    if (!el.interpQueuePopover || !el.interpStatusBadge) return;
+    if (state.interpQueueOpen) {
+      closeInterpQueuePopover();
+      return;
+    }
+    closeTransitionPopover();
+    closeFxMenuPopover();
+    closeTextMenuPopover();
+    state.interpQueueOpen = true;
+    renderInterpQueuePopover();
+    el.interpQueuePopover.classList.remove('hidden');
+    const r = el.interpStatusBadge.getBoundingClientRect();
+    const popW = el.interpQueuePopover.offsetWidth || 310;
+    const left = Math.max(8, Math.min(window.innerWidth - popW - 8, r.left));
+    el.interpQueuePopover.style.left = `${left}px`;
+    el.interpQueuePopover.style.top = `${Math.round(r.bottom + 6)}px`;
+  }
+
   function syncProjectFpsUI() {
     const fps = getProjectTargetFps();
     const eng = getProjectInterpEngine();
     const engLabel = eng === 'rife' ? 'RIFE AI' : 'FFmpeg';
     if (el.projectFpsBtn && el.projectFpsBadgeText) {
-      el.projectFpsBadgeText.textContent = fps === 48 ? (eng === 'rife' ? '48 fps RIFE' : '48 fps FFmpeg') : '24 fps';
+      el.projectFpsBadgeText.textContent = fps === 48 ? (eng === 'rife' ? 'RIFE' : 'FFmpeg') : '24 fps';
       el.projectFpsBtn.classList.toggle('is-48fps', fps === 48);
       el.projectFpsBtn.classList.toggle('is-rife', fps === 48 && eng === 'rife');
       el.projectFpsBtn.title = fps === 48
@@ -2688,15 +2865,19 @@
       if (jobs.length === 0) {
         el.interpStatusBadge.classList.add('hidden');
         el.interpStatusBadge.classList.remove('is-rife');
+        if (state.interpQueueOpen) closeInterpQueuePopover();
+        state.recentInterpHistory.clear();
       } else {
         const running = jobs.find((j) => j.status === 'running') || jobs[0];
         const pct = Math.max(0, Math.min(99, Math.round(Number(running.percent) || 0)));
-        el.interpStatusText.textContent =
-          jobs.length > 1
-            ? `48 fps (${running.engine === 'rife' ? 'RIFE' : 'FFmpeg'} ${pct}% • ${jobs.length} left)`
-            : `48 fps (${running.engine === 'rife' ? 'RIFE' : 'FFmpeg'} ${pct}%)`;
+        el.interpStatusText.textContent = `48 fp ${pct}%`;
         el.interpStatusBadge.classList.toggle('is-rife', running.engine === 'rife');
         el.interpStatusBadge.classList.remove('hidden');
+        el.interpStatusBadge.title =
+          jobs.length > 1
+            ? `${jobs.length} clips in 48 fps queue — click to view progress`
+            : 'Click to view 48 fps conversion queue';
+        if (state.interpQueueOpen) renderInterpQueuePopover();
       }
     }
     if (el.exportModal && !el.exportModal.classList.contains('hidden') && !state.activeExportJob) {
@@ -2788,6 +2969,13 @@
 
           if (j.status === 'completed') {
             state.activeInterpolations.delete(jKey);
+            state.recentInterpHistory.set(jKey, {
+              sourceId: j.sourceId,
+              sourceName: j.source?.name || '',
+              engine: jEng,
+              status: 'completed',
+              percent: 100,
+            });
             if (j.source) applyCompletedInterpSource(projectId, j.source);
             syncProjectFpsUI();
             if (!quiet && !j.skippedNative) {
@@ -2798,6 +2986,13 @@
           }
           if (j.status === 'failed') {
             state.activeInterpolations.delete(jKey);
+            state.recentInterpHistory.set(jKey, {
+              sourceId: j.sourceId,
+              sourceName: getSourceById(j.sourceId)?.name || '',
+              engine: jEng,
+              status: 'failed',
+              percent: j.percent || 0,
+            });
             syncProjectFpsUI();
             renderSourcesList();
             renderAllTimelineClips();
@@ -3522,7 +3717,48 @@
     }
   }
 
+  function syncExpandedPreviewHud() {
+    if (!el.expandedPreviewHud) return;
+    el.expandedPreviewHud.classList.toggle('hidden', !state.expandedPreviewActive);
+    if (el.expPlayBtn) el.expPlayBtn.classList.toggle('active', Boolean(state.isPlaying));
+    if (el.expPauseBtn) el.expPauseBtn.classList.toggle('active', !state.isPlaying);
+    if (el.expTimecode) el.expTimecode.textContent = framesToTimecode(state.playheadFrame);
+  }
+
+  function enterExpandedPreviewMode() {
+    if (!state.project || state.previewSourceId || state.fullscreenActive) return;
+    if (state.expandedPreviewActive) return;
+    closeInterpQueuePopover();
+    state.expandedPreviewActive = true;
+    document.body.classList.add('is-expanded-preview');
+    syncExpandedPreviewHud();
+    drawTimelineRuler();
+    renderAllTimelineClips();
+    updatePlayheadUI(true);
+    state.lastTextRenderKey = null;
+    renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
+  }
+
+  function exitExpandedPreviewMode() {
+    if (!state.expandedPreviewActive) return;
+    state.expandedPreviewActive = false;
+    document.body.classList.remove('is-expanded-preview');
+    syncExpandedPreviewHud();
+    drawTimelineRuler();
+    renderAllTimelineClips();
+    updatePlayheadUI(true);
+    state.lastTextRenderKey = null;
+    renderTextOverlaysAtTime(state.playheadFrame / FPS, { force: true });
+  }
+
+  function toggleExpandedPreviewMode() {
+    if (state.expandedPreviewActive) exitExpandedPreviewMode();
+    else enterExpandedPreviewMode();
+  }
+
   function openProjectsModal() {
+    exitExpandedPreviewMode();
+    closeInterpQueuePopover();
     el.projectsModal.classList.remove('hidden');
     refreshProjectsModalList().catch((err) => showToast(err.message, 'error'));
   }
@@ -7556,6 +7792,7 @@
     if (force || state.lastUiPlayheadFrame !== state.playheadFrame) {
       el.currentTimecode.textContent = framesToTimecode(state.playheadFrame);
       el.frameCounterBadge.textContent = `Frame ${state.playheadFrame}`;
+      if (el.expTimecode) el.expTimecode.textContent = framesToTimecode(state.playheadFrame);
     }
     if (force || state.lastUiTotalFrames !== totalFrames) {
       el.totalTimecode.textContent = framesToTimecode(totalFrames);
@@ -8477,6 +8714,55 @@
         }
       }
     }
+    if (state.project && Array.isArray(state.project.tracks?.track1) && state.project.tracks.track1.length >= 1) {
+      const v1Lane = el.track1Lane;
+      const t1 = state.project.tracks.track1;
+      if (v1Lane) {
+        const makeEdgeBtn = (edge, clip) => {
+          const t = edge === 'start' ? getTimelineStartFade(clip.id) : getTimelineEndFade(clip.id);
+          const r = t ? Math.max(1, Math.round(Number(t.rampFrames) || 1)) : 0;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `tl-junction-btn tl-junction-edge-${edge}`;
+          const posPx = edge === 'start'
+            ? 2
+            : Math.max(24, ((clip.timelineStartFrame || 0) + getClipDurationFrames(clip, 'track1')) * state.pxPerFrame);
+          btn.style.left = `${posPx}px`;
+          let iconName = 'contrast';
+          let titleText = edge === 'start'
+            ? 'Add Fade Black / Fade White to first frames'
+            : 'Add Fade Black / Fade White to last frames';
+          if (t && t.type === 'fade_black') {
+            btn.classList.add('active', 'fade-black');
+            iconName = 'contrast';
+            titleText = edge === 'start' ? `Fade In Black (first ${r}f)` : `Fade Out Black (last ${r}f)`;
+          } else if (t && t.type === 'fade_white') {
+            btn.classList.add('active', 'fade-white');
+            iconName = 'brightness_high';
+            titleText = edge === 'start' ? `Fade In White (first ${r}f)` : `Fade Out White (last ${r}f)`;
+          }
+          const fid = edge === 'start' ? TIMELINE_START_ID : clip.id;
+          const tid = edge === 'start' ? clip.id : TIMELINE_END_ID;
+          if (
+            state.transitionPopover &&
+            state.transitionPopover.fromClipId === fid &&
+            state.transitionPopover.toClipId === tid
+          ) {
+            btn.classList.add('open');
+          }
+          btn.title = titleText;
+          btn.innerHTML = `<span class="material-symbols-rounded">${iconName}</span>`;
+          btn.addEventListener('mousedown', (e) => e.stopPropagation());
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openEdgeTransitionPopover(edge, clip, btn);
+          });
+          v1Lane.appendChild(btn);
+        };
+        makeEdgeBtn('start', t1[0]);
+        makeEdgeBtn('end', t1[t1.length - 1]);
+      }
+    }
     renderFilterLaneClips();
     renderTextLaneClips();
     scheduleStaleAiMorphRegens();
@@ -8486,6 +8772,10 @@
     state.transitionPopover = null;
     if (el.transitionPopover) {
       el.transitionPopover.classList.add('hidden');
+      el.transitionPopover.classList.remove('is-edge-mode');
+    }
+    if (el.transitionPopoverTitleText) {
+      el.transitionPopoverTitleText.textContent = 'Junction Transition';
     }
     Array.from(document.querySelectorAll('.tl-junction-btn.open')).forEach((b) =>
       b.classList.remove('open')
@@ -8495,6 +8785,59 @@
   function refreshTransitionPopoverUI() {
     if (!state.transitionPopover || !state.project) return;
     const t1 = state.project.tracks?.track1 || [];
+    if (state.transitionPopover.edge) {
+      const edge = state.transitionPopover.edge;
+      const clip = edge === 'start' ? t1[0] : t1[t1.length - 1];
+      const expectedFrom = edge === 'start' ? TIMELINE_START_ID : clip?.id;
+      const expectedTo = edge === 'start' ? clip?.id : TIMELINE_END_ID;
+      if (!clip || expectedFrom !== state.transitionPopover.fromClipId || expectedTo !== state.transitionPopover.toClipId) {
+        closeTransitionPopover();
+        return;
+      }
+      const src = getSourceById(clip.sourceId);
+      const dur = getClipDurationFrames(clip, 'track1');
+      const maxEdgeRamp = getMaxEdgeFadeFrames(clip, edge);
+      const canEdgeFade = maxEdgeRamp >= 1;
+      const activeTrans = edge === 'start' ? getTimelineStartFade(clip.id) : getTimelineEndFade(clip.id);
+      const activeType = activeTrans ? activeTrans.type : 'none';
+      el.transitionPopover.classList.add('is-edge-mode');
+      if (el.transitionPopoverTitleText) {
+        el.transitionPopoverTitleText.textContent = edge === 'start' ? 'Start Fade (First Video)' : 'End Fade (Last Video)';
+      }
+      el.transitionPopoverMeta.textContent = `${src?.name || (edge === 'start' ? 'First Clip' : 'Last Clip')} (${dur}f)`;
+      el.transOptFadeBlackBtn.disabled = !canEdgeFade;
+      el.transOptFadeBlackHint.textContent = canEdgeFade
+        ? (edge === 'start' ? 'Fades first X frames from black (0f duration change)' : 'Fades last X frames to black (0f duration change)')
+        : 'Requires >= 2 frames available';
+      el.transOptFadeWhiteBtn.disabled = !canEdgeFade;
+      el.transOptFadeWhiteHint.textContent = canEdgeFade
+        ? (edge === 'start' ? 'Fades first X frames from white (0f duration change)' : 'Fades last X frames to white (0f duration change)')
+        : 'Requires >= 2 frames available';
+      Array.from(el.transitionPopover.querySelectorAll('.transition-opt-btn')).forEach((b) => {
+        b.classList.toggle('selected', b.dataset.transitionType === activeType);
+      });
+      const showRamp = isFadeTransition(activeType) && canEdgeFade;
+      el.transitionRampRow.classList.toggle('hidden', !showRamp);
+      if (showRamp) {
+        const rampVal = Math.max(1, Math.min(maxEdgeRamp, Number(activeTrans.rampFrames) || Math.min(12, maxEdgeRamp)));
+        el.transitionRampInput.min = '1';
+        el.transitionRampInput.max = String(maxEdgeRamp);
+        el.transitionRampInput.value = String(rampVal);
+        if (el.transitionRampLabelText) {
+          el.transitionRampLabelText.textContent = edge === 'start' ? 'Fade frames (first X):' : 'Fade frames (last X):';
+        }
+        el.transitionRampMaxHint.textContent = `Max: ${maxEdgeRamp}f (${(rampVal / FPS).toFixed(2)}s)`;
+        el.transitionRampMinusBtn.disabled = rampVal <= 1;
+        el.transitionRampPlusBtn.disabled = rampVal >= maxEdgeRamp;
+      }
+      if (el.transitionAiMorphRow) el.transitionAiMorphRow.classList.add('hidden');
+      return;
+    }
+
+    el.transitionPopover.classList.remove('is-edge-mode');
+    if (el.transitionPopoverTitleText) {
+      el.transitionPopoverTitleText.textContent = 'Junction Transition';
+    }
     const idx = t1.findIndex((c) => c.id === state.transitionPopover.fromClipId);
     if (idx === -1 || !t1[idx + 1] || t1[idx + 1].id !== state.transitionPopover.toClipId) {
       closeTransitionPopover();
@@ -8676,6 +9019,41 @@
     }
   }
 
+  function openEdgeTransitionPopover(edge, clip, anchorBtn) {
+    const fromClipId = edge === 'start' ? TIMELINE_START_ID : clip.id;
+    const toClipId = edge === 'start' ? clip.id : TIMELINE_END_ID;
+    if (
+      state.transitionPopover &&
+      state.transitionPopover.fromClipId === fromClipId &&
+      state.transitionPopover.toClipId === toClipId
+    ) {
+      closeTransitionPopover();
+      return;
+    }
+    closeFxMenuPopover();
+    closeTextMenuPopover();
+    closeInterpQueuePopover();
+    state.transitionPopover = { fromClipId, toClipId, edge };
+    el.transitionPopover.classList.remove('hidden');
+    refreshTransitionPopoverUI();
+
+    const btnRect = anchorBtn.getBoundingClientRect();
+    const popRect = el.transitionPopover.getBoundingClientRect();
+    const popW = popRect.width || 288;
+    const popH = popRect.height || 220;
+    let left = Math.round(btnRect.left + btnRect.width / 2 - popW / 2);
+    left = Math.max(8, Math.min(window.innerWidth - popW - 8, left));
+    let top = Math.round(btnRect.top - popH - 10);
+    if (top < 8) top = Math.round(btnRect.bottom + 10);
+    top = Math.max(8, Math.min(window.innerHeight - popH - 8, top));
+    el.transitionPopover.style.left = `${left}px`;
+    el.transitionPopover.style.top = `${top}px`;
+
+    Array.from(document.querySelectorAll('.tl-junction-btn')).forEach((b) =>
+      b.classList.toggle('open', b === anchorBtn)
+    );
+  }
+
   function openTransitionPopover(clipA, clipB, anchorBtn) {
     if (
       state.transitionPopover &&
@@ -8687,7 +9065,8 @@
     }
 
     closeFxMenuPopover();
-    state.transitionPopover = { fromClipId: clipA.id, toClipId: clipB.id };
+    closeInterpQueuePopover();
+    state.transitionPopover = { fromClipId: clipA.id, toClipId: clipB.id, edge: null };
     el.transitionPopover.classList.remove('hidden');
     refreshTransitionPopoverUI();
 
@@ -8716,6 +9095,57 @@
   function applyJunctionTransition(nextType, explicitRamp = null) {
     if (!state.transitionPopover || !state.project) return;
     const t1 = state.project.tracks?.track1 || [];
+    if (state.transitionPopover.edge) {
+      if (nextType !== 'none' && !isFadeTransition(nextType)) return;
+      const edge = state.transitionPopover.edge;
+      const clip = edge === 'start' ? t1[0] : t1[t1.length - 1];
+      if (!clip) {
+        closeTransitionPopover();
+        return;
+      }
+      const fromClipId = edge === 'start' ? TIMELINE_START_ID : clip.id;
+      const toClipId = edge === 'start' ? clip.id : TIMELINE_END_ID;
+      const maxEdgeRamp = getMaxEdgeFadeFrames(clip, edge);
+      if (nextType !== 'none' && maxEdgeRamp < 1) {
+        showToast('Fade requires at least 2 available frames on this clip.', 'warn');
+        return;
+      }
+      const existingIdx = (state.project.transitions || []).findIndex(
+        (t) => t.fromClipId === fromClipId && t.toClipId === toClipId
+      );
+      const existing = existingIdx !== -1 ? state.project.transitions[existingIdx] : null;
+      const desiredRamp = nextType === 'none'
+        ? 0
+        : Math.max(1, Math.min(maxEdgeRamp, Math.round(
+            explicitRamp !== null
+              ? Number(explicitRamp)
+              : existing && isFadeTransition(existing.type)
+                ? Number(existing.rampFrames)
+                : Math.min(12, maxEdgeRamp)
+          ) || 1));
+      if (
+        (nextType === 'none' && !existing) ||
+        (existing && existing.type === nextType && existing.rampFrames === desiredRamp)
+      ) {
+        if (nextType === 'none') closeTransitionPopover();
+        return;
+      }
+      pushUndoState();
+      if (!Array.isArray(state.project.transitions)) state.project.transitions = [];
+      if (nextType === 'none') {
+        if (existingIdx !== -1) state.project.transitions.splice(existingIdx, 1);
+      } else {
+        const nextObj = { fromClipId, toClipId, type: nextType, rampFrames: desiredRamp };
+        if (existingIdx !== -1) state.project.transitions[existingIdx] = nextObj;
+        else state.project.transitions.push(nextObj);
+      }
+      renderTimelineAndInspector();
+      if (nextType === 'none') closeTransitionPopover();
+      else refreshTransitionPopoverUI();
+      syncPreviewAtCurrentFrame();
+      scheduleAutoSave();
+      return;
+    }
     const idx = t1.findIndex((c) => c.id === state.transitionPopover.fromClipId);
     if (idx === -1 || !t1[idx + 1] || t1[idx + 1].id !== state.transitionPopover.toClipId) {
       closeTransitionPopover();
@@ -12639,6 +13069,32 @@
   function getActiveFadeOverlayAtFrame(frame) {
     if (!state.project) return null;
     const t1 = state.project.tracks?.track1 || [];
+    if (t1.length >= 1) {
+      const startFade = getTimelineStartFade(t1[0].id);
+      if (startFade) {
+        const xS = Math.max(1, Math.min(getMaxEdgeFadeFrames(t1[0], 'start') || 1, Math.round(Number(startFade.rampFrames) || 1)));
+        if (frame >= 0 && frame < xS) {
+          return {
+            color: startFade.type === 'fade_white' ? '#FFFFFF' : '#000000',
+            opacity: (xS - frame) / xS,
+            isCenter: false,
+          };
+        }
+      }
+      const totalT1 = getTotalTrack1Frames();
+      const endFade = getTimelineEndFade(t1[t1.length - 1].id);
+      if (endFade && totalT1 > 1) {
+        const xE = Math.max(1, Math.min(getMaxEdgeFadeFrames(t1[t1.length - 1], 'end') || 1, Math.round(Number(endFade.rampFrames) || 1)));
+        const fadeStart = totalT1 - xE;
+        if (frame >= fadeStart && frame < totalT1) {
+          return {
+            color: endFade.type === 'fade_white' ? '#FFFFFF' : '#000000',
+            opacity: (frame - fadeStart + 1) / xE,
+            isCenter: false,
+          };
+        }
+      }
+    }
     for (let i = 0; i < t1.length - 1; i += 1) {
       const clipA = t1[i];
       const clipB = t1[i + 1];
@@ -13564,6 +14020,7 @@
   }
 
   async function enterPreviewFullscreen() {
+    exitExpandedPreviewMode();
     const container = el.previewFullscreenContainer;
     if (!container) return;
     try {
@@ -13653,7 +14110,7 @@
   }
 
   function renderVersionUI() {
-    const ver = String(state.appVersion || '1.8.0').replace(/^v/i, '');
+    const ver = String(state.appVersion || '1.8.1').replace(/^v/i, '');
     if (el.appVersionBtn) {
       el.appVersionBtn.textContent = `v${ver}`;
       el.appVersionBtn.title = `gCut v${ver} — View Version Changelog`;
@@ -14991,6 +15448,7 @@
 
   function startSourcePreview(sourceId) {
     if (!state.project) return;
+    exitExpandedPreviewMode();
     const src = getSourceById(sourceId);
     if (!src || src.missing || (src.mediaType !== 'video' && src.mediaType !== 'audio')) return;
     if (src.mediaType === 'audio' && !src.hasAudio) {
@@ -15153,6 +15611,7 @@
     const activePlayer = getActiveSourcePreviewPlayer();
     if (activePlayer) activePlayer.pause();
     el.playPauseIcon.textContent = 'play_arrow';
+    syncExpandedPreviewHud();
     updateFullscreenHudPlayIcon();
     showFullscreenHudTemporarily();
     drawVuMeter(true);
@@ -15204,6 +15663,7 @@
     if (el.sourceProgressBarWrap) el.sourceProgressBarWrap.classList.add('hidden');
     el.previewClipBadge?.classList.remove('source-mode');
     el.playPauseIcon.textContent = 'play_arrow';
+    syncExpandedPreviewHud();
     updateFullscreenHudPlayIcon();
     drawVuMeter(true);
     updateSourcesPreviewHighlight();
@@ -15245,6 +15705,7 @@
 
     state.isPlaying = true;
     el.playPauseIcon.textContent = 'pause';
+    syncExpandedPreviewHud();
     updateFullscreenHudPlayIcon();
     showFullscreenHudTemporarily();
     state.playStartAudioTime = state.audioCtx.currentTime;
@@ -15262,6 +15723,7 @@
     el.videoPlayerA.classList.remove('preloading');
     el.videoPlayerB.classList.remove('preloading');
     el.playPauseIcon.textContent = 'play_arrow';
+    syncExpandedPreviewHud();
     updateFullscreenHudPlayIcon();
     showFullscreenHudTemporarily();
     if (state.rafId) {
@@ -16248,6 +16710,33 @@
     if (el.projectFpsBtn) {
       el.projectFpsBtn.onclick = openProjectSettingsModal;
     }
+    if (el.interpStatusBadge) {
+      el.interpStatusBadge.onclick = (e) => {
+        e.stopPropagation();
+        toggleInterpQueuePopover();
+      };
+    }
+    if (el.closeInterpQueueBtn) {
+      el.closeInterpQueueBtn.onclick = closeInterpQueuePopover;
+    }
+    if (el.previewStage) {
+      el.previewStage.addEventListener('dblclick', (e) => {
+        if (state.previewSourceId || state.fullscreenActive || !state.project) return;
+        if (e.target && e.target.closest && e.target.closest('#expandedPreviewHud, #fullscreenHud, .source-audio-overlay')) return;
+        toggleExpandedPreviewMode();
+      });
+    }
+    if (el.expandedPreviewHud) {
+      ['mousedown', 'click', 'dblclick'].forEach((ev) => {
+        el.expandedPreviewHud.addEventListener(ev, (e) => e.stopPropagation());
+      });
+      if (el.expPlayBtn) el.expPlayBtn.onclick = () => { if (!state.isPlaying) startPlayback(); };
+      if (el.expPauseBtn) el.expPauseBtn.onclick = () => { if (state.isPlaying) stopPlayback(); };
+      if (el.expTrimLeftBtn) el.expTrimLeftBtn.onclick = () => trimLeftAtPlayhead();
+      if (el.expSplitBtn) el.expSplitBtn.onclick = () => splitAtPlayhead();
+      if (el.expTrimRightBtn) el.expTrimRightBtn.onclick = () => trimRightAtPlayhead();
+      if (el.expExitBtn) el.expExitBtn.onclick = () => exitExpandedPreviewMode();
+    }
     if (el.closeProjectSettingsModalBtn) {
       el.closeProjectSettingsModalBtn.onclick = closeProjectSettingsModal;
     }
@@ -16866,6 +17355,15 @@
     });
     const applyPopoverRamp = (nextRamp) => {
       if (!state.transitionPopover || !state.project) return;
+      if (state.transitionPopover.edge) {
+        const edge = state.transitionPopover.edge;
+        const t1 = state.project.tracks?.track1 || [];
+        const clip = edge === 'start' ? t1[0] : t1[t1.length - 1];
+        const t = clip ? (edge === 'start' ? getTimelineStartFade(clip.id) : getTimelineEndFade(clip.id)) : null;
+        if (!t || !isFadeTransition(t.type)) return;
+        applyJunctionTransition(t.type, Math.max(1, Math.round(Number(nextRamp) || 1)));
+        return;
+      }
       const t = getAdjacentTransition(state.transitionPopover.fromClipId, state.transitionPopover.toClipId);
       if (!t || t.type === 'transform' || t.type === 'none') return;
       const minR = getMinTransitionRampFrames(t.type);
@@ -17690,6 +18188,14 @@
       if (state.activeTextContextId && el.textClipContextMenu && !el.textClipContextMenu.contains(e.target)) {
         closeTextClipContextMenu();
       }
+      if (
+        state.interpQueueOpen &&
+        el.interpQueuePopover &&
+        !el.interpQueuePopover.contains(e.target) &&
+        !(el.interpStatusBadge && el.interpStatusBadge.contains(e.target))
+      ) {
+        closeInterpQueuePopover();
+      }
     });
 
     // Zoom Controls (Slider + Cmd/Ctrl + Wheel centered on playhead)
@@ -18407,10 +18913,11 @@
         return; // Ignore timeline editing hotkeys while in full screen
       }
 
-      if (e.key === 'Escape' && (state.a0MenuOpen || state.fxMenuOpen || state.textMenuOpen || state.videoContextClipId || state.audioContextClipId || state.fxContextFilterId || state.activeTextContextId)) {
+      if (e.key === 'Escape' && (state.a0MenuOpen || state.fxMenuOpen || state.textMenuOpen || state.interpQueueOpen || state.videoContextClipId || state.audioContextClipId || state.fxContextFilterId || state.activeTextContextId)) {
         closeA0MenuPopover();
         closeFxMenuPopover();
         closeTextMenuPopover();
+        closeInterpQueuePopover();
         closeVideoClipContextMenu();
         closeAudioClipContextMenu();
         closeFxClipContextMenu();
@@ -18473,6 +18980,10 @@
       }
       if (e.key === 'Escape' && state.transitionPopover) {
         closeTransitionPopover();
+        return;
+      }
+      if (e.key === 'Escape' && state.expandedPreviewActive) {
+        exitExpandedPreviewMode();
         return;
       }
       const tag = document.activeElement?.tagName;
