@@ -1,11 +1,21 @@
 {
-  "version": "1.9.3",
+  "version": "1.9.4",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.9.4",
+      "type": "tiny",
+      "date": "2026-12-24",
+      "title": "New Day & Night Filmstrip App and Chrome Tab Icons",
+      "changes": [
+        "Updated upper-left application logo and Chrome tab favicon for both Day (LOGO_W.png) and Night (LOGO_B.png) themes to the new 512×512 transparent RGBA filmstrip-play emblems",
+        "Preserved native PNG alpha transparency for upper-left logo and 64×64 Chrome tab favicon rendering without edge clipping or corner flood-fill"
+      ]
+    },
     {
       "version": "1.9.3",
       "type": "tiny",

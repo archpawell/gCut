@@ -3977,7 +3977,7 @@ app.post('/api/system/update', async (req, res) => {
   const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gcut_assets_bak_'));
   try { fs.chmodSync(backupDir, 0o700); } catch {}
   const updateLogPath = path.join(MONTAGE_ROOT, 'update.log');
-  const essentialAssets = ['LOGO_W.jpg', 'LOGO_B.jpg', 'magnet.png'];
+  const essentialAssets = ['LOGO_W.png', 'LOGO_B.png', 'magnet.png'];
 
   try {
     fs.mkdirSync(MONTAGE_ROOT, { recursive: true });

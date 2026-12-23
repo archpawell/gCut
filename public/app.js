@@ -150,7 +150,7 @@
 
   const initialSourcesFilters = loadSavedSourcesFilters();
 
-  const LOGO_ASSET_VERSION = '20261222f';
+  const LOGO_ASSET_VERSION = '20261224a';
   const state = {
     csrfToken: document.querySelector('meta[name="gcut-csrf-token"]')?.getAttribute('content') || '',
     systemStatus: {
@@ -2198,29 +2198,8 @@
 
   function updateCircularBrandLogo(resolvedTheme) {
     if (!el.brandLogoImg) return;
-    if (brandLogoDataUrlCache.has(resolvedTheme)) {
-      el.brandLogoImg.src = brandLogoDataUrlCache.get(resolvedTheme);
-      return;
-    }
-
-    const srcUrl = `${resolvedTheme === 'light' ? '/LOGO_W.jpg' : '/LOGO_B.jpg'}?v=${LOGO_ASSET_VERSION}`;
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      try {
-        const dataUrl = buildCircularBrandLogoDataUrl(img);
-        brandLogoDataUrlCache.set(resolvedTheme, dataUrl);
-        if (document.documentElement.dataset.theme === resolvedTheme && el.brandLogoImg) {
-          el.brandLogoImg.src = dataUrl;
-        }
-      } catch {
-        el.brandLogoImg.src = srcUrl;
-      }
-    };
-    img.onerror = () => {
-      if (el.brandLogoImg) el.brandLogoImg.src = srcUrl;
-    };
-    img.src = srcUrl;
+    const srcUrl = `${resolvedTheme === 'light' ? '/LOGO_W.png' : '/LOGO_B.png'}?v=${LOGO_ASSET_VERSION}`;
+    el.brandLogoImg.src = srcUrl;
   }
 
   function buildTransparentFaviconDataUrl(img) {
@@ -2254,25 +2233,32 @@
       }
     };
 
-    // Seed all 4 corners to clear connected outer JPEG background only
-    enqueueIfBg(0);
-    enqueueIfBg(size - 1);
-    enqueueIfBg((size - 1) * size);
-    enqueueIfBg(size * size - 1);
+    // Seed all 4 corners to clear connected outer background only (skip if already transparent PNG)
+    const cornersAlreadyTransparent =
+      data[3] < 20 &&
+      data[(size - 1) * 4 + 3] < 20 &&
+      data[(size - 1) * size * 4 + 3] < 20 &&
+      data[(size * size - 1) * 4 + 3] < 20;
+    if (!cornersAlreadyTransparent) {
+      enqueueIfBg(0);
+      enqueueIfBg(size - 1);
+      enqueueIfBg((size - 1) * size);
+      enqueueIfBg(size * size - 1);
 
-    while (head < tail) {
-      const idx = queue[head++];
-      data[idx * 4 + 3] = 0;
+      while (head < tail) {
+        const idx = queue[head++];
+        data[idx * 4 + 3] = 0;
 
-      const x = idx % size;
-      const y = (idx - x) / size;
-      if (x > 0) enqueueIfBg(idx - 1);
-      if (x < size - 1) enqueueIfBg(idx + 1);
-      if (y > 0) enqueueIfBg(idx - size);
-      if (y < size - 1) enqueueIfBg(idx + size);
+        const x = idx % size;
+        const y = (idx - x) / size;
+        if (x > 0) enqueueIfBg(idx - 1);
+        if (x < size - 1) enqueueIfBg(idx + 1);
+        if (y > 0) enqueueIfBg(idx - size);
+        if (y < size - 1) enqueueIfBg(idx + size);
+      }
+
+      workCtx.putImageData(imgData, 0, 0);
     }
-
-    workCtx.putImageData(imgData, 0, 0);
 
     const outCanvas = document.createElement('canvas');
     outCanvas.width = 64;
@@ -2293,7 +2279,7 @@
       return;
     }
 
-    const srcUrl = `${resolvedTheme === 'light' ? '/LOGO_W.jpg' : '/LOGO_B.jpg'}?v=${LOGO_ASSET_VERSION}`;
+    const srcUrl = `${resolvedTheme === 'light' ? '/LOGO_W.png' : '/LOGO_B.png'}?v=${LOGO_ASSET_VERSION}`;
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {

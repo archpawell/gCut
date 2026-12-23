@@ -9749,7 +9749,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             os.chmod(backup_dir, 0o700)
         except Exception:
             pass
-        essential_assets = ['LOGO_W.jpg', 'LOGO_B.jpg', 'magnet.png']
+        essential_assets = ['LOGO_W.png', 'LOGO_B.png', 'magnet.png']
         update_log_path = os.path.join(MONTAGE_ROOT, 'update.log')
         try:
             os.makedirs(MONTAGE_ROOT, exist_ok=True)
