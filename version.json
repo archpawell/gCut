@@ -1,11 +1,23 @@
 {
-  "version": "1.12.0",
+  "version": "1.12.1",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.12.1",
+      "type": "tiny",
+      "date": "2026-12-25",
+      "title": "Clean Keep Checkboxes, PNG/JSON Protection, + Add Label & Projects Hub Disk Usage",
+      "changes": [
+        "Added a Keep checkbox to every row in the Clean Unused Project Files modal so you can check files not to remove, with live summary/group count updates and backend enforcement of keepRelPaths and keepSourceIds (keeping an unused source preserves its local file and cache files)",
+        "Protected all .png (titles) and .json files from being listed or deleted during Clean across unused sources, AI Morph bridge metadata, exports, peaks caches, export chunks, and baked text assets",
+        "Renamed the Sources '+ Add from Disk' button (and empty-state hint) to '+ Add'",
+        "Added a Storage bar at the top of Projects Hub displaying total space used by all projects / total disk size / free disk space (deduplicating hardlinked clones across projects) and added used assets / total project folder size to every project row"
+      ]
+    },
     {
       "version": "1.12.0",
       "type": "minor",

@@ -10932,6 +10932,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         try:
             os.makedirs(PROJECTS_ROOT, exist_ok=True)
             proj_list = []
+            seen_global_inodes = set()
+            all_projects_bytes = 0
             with os.scandir(PROJECTS_ROOT) as it:
                 for entry in it:
                     if not entry.is_dir(follow_symlinks=False) or entry.name.startswith('.'):
@@ -10953,6 +10955,30 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                         total_frames = compute_track1_duration_frames(t1, project.get('transitions') or [])
                         sources = project.get('sources') if isinstance(project.get('sources'), list) else []
                         merged_into = normalize_merged_into(project.get('mergedInto'))
+                        total_disk_bytes, global_added_bytes = self._measure_project_dir_bytes(
+                            paths_obj['root'], seen_global_inodes
+                        )
+                        all_projects_bytes += global_added_bytes
+                        try:
+                            clean_analysis = self._analyze_project_clean_targets(paths_obj, project)
+                            clean_inodes = set()
+                            clean_bytes = 0
+                            for fp in clean_analysis.get('filesToDelete') or []:
+                                if os.path.islink(fp) or not os.path.isfile(fp):
+                                    continue
+                                try:
+                                    st = os.lstat(fp)
+                                    ikey = (st.st_dev, st.st_ino) if getattr(st, 'st_ino', 0) else None
+                                    if ikey is not None and ikey in clean_inodes:
+                                        continue
+                                    if ikey is not None:
+                                        clean_inodes.add(ikey)
+                                    clean_bytes += int(st.st_size)
+                                except OSError:
+                                    pass
+                            used_assets_bytes = max(0, total_disk_bytes - clean_bytes)
+                        except Exception:
+                            used_assets_bytes = total_disk_bytes
                         proj_list.append({
                             'id': project.get('id') or entry.name,
                             'name': project.get('name') or 'Untitled Project',
@@ -10966,14 +10992,33 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                             'isMergeTarget': False if merged_into else bool(project.get('isMergeTarget')),
                             'mergedInto': merged_into,
                             'tags': normalize_project_tags(project.get('tags')),
+                            'usedAssetsBytes': used_assets_bytes,
+                            'totalDiskBytes': total_disk_bytes,
                         })
                     except Exception:
                         # Skip malformed directory
                         pass
 
+            disk_total_bytes = 0
+            disk_free_bytes = 0
+            try:
+                du = shutil.disk_usage(PROJECTS_ROOT)
+                disk_total_bytes = int(du.total)
+                disk_free_bytes = int(du.free)
+            except OSError:
+                pass
+
             proj_list.sort(key=lambda p: project_sort_key_ms(p.get('updatedAt')), reverse=True)
             available_tags = get_all_available_tags(proj_list)
-            return self.send_json(200, {'projects': proj_list, 'availableTags': available_tags}, head_only=head_only)
+            return self.send_json(200, {
+                'projects': proj_list,
+                'availableTags': available_tags,
+                'storageStats': {
+                    'allProjectsBytes': all_projects_bytes,
+                    'diskTotalBytes': disk_total_bytes,
+                    'diskFreeBytes': disk_free_bytes,
+                },
+            }, head_only=head_only)
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)}, head_only=head_only)
 
@@ -11383,6 +11428,41 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             'groups': groups,
         }
 
+    @staticmethod
+    def _is_clean_protected_file(name_or_path):
+        ext = os.path.splitext(str(name_or_path or ''))[1].lower()
+        return ext in ('.png', '.json')
+
+    @staticmethod
+    def _measure_project_dir_bytes(root_dir, seen_global_inodes=None):
+        total_bytes = 0
+        global_added = 0
+        local_seen = set()
+        if not root_dir or not os.path.isdir(root_dir):
+            return 0, 0
+        for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+            for fname in filenames:
+                full_p = os.path.join(dirpath, fname)
+                if os.path.islink(full_p) or not os.path.isfile(full_p):
+                    continue
+                try:
+                    st = os.lstat(full_p)
+                except OSError:
+                    continue
+                sz = int(st.st_size)
+                ikey = (st.st_dev, st.st_ino) if getattr(st, 'st_ino', 0) else None
+                if ikey is None or ikey not in local_seen:
+                    total_bytes += sz
+                    if ikey is not None:
+                        local_seen.add(ikey)
+                if seen_global_inodes is not None:
+                    if ikey is None or ikey not in seen_global_inodes:
+                        global_added += sz
+                        if ikey is not None:
+                            seen_global_inodes.add(ikey)
+        return total_bytes, global_added
+
     def _analyze_project_clean_targets(self, paths_obj, project):
         root_real = os.path.realpath(paths_obj['root'])
         sources_dir = paths_obj['sourcesDir']
@@ -11416,6 +11496,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 return 0
             if os.path.islink(full_p) or not os.path.isfile(rp):
                 return 0
+            if self._is_clean_protected_file(rp):
+                return 0
             try:
                 sz = int(os.path.getsize(rp))
             except OSError:
@@ -11424,6 +11506,14 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             return sz
 
         unused_source_ids = set()
+        source_id_by_source_rel = {}
+        rel_paths_by_source_id = {}
+
+        def _record_source_rel(sid, rel_p):
+            if not sid or not rel_p:
+                return
+            rel_paths_by_source_id.setdefault(sid, set()).add(rel_p)
+
         buckets = {
             'unused_sources': {'key': 'unused_sources', 'label': 'Unused Sources', 'items': []},
             'ai_morph': {'key': 'ai_morph', 'label': 'Removed AI Morph Bridges', 'items': []},
@@ -11438,9 +11528,11 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             sid = s.get('id')
             if not sid or sid in used_ids:
                 continue
-            unused_source_ids.add(sid)
             sname = str(s.get('name') or sid)
             sp = str(s.get('path') or '').strip()
+            if self._is_clean_protected_file(sname) or self._is_clean_protected_file(sp):
+                continue
+            unused_source_ids.add(sid)
             rp = ''
             is_inside = False
             if sp:
@@ -11451,14 +11543,21 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     is_inside = False
             if is_inside and rp and rp not in used_disk_paths and os.path.isfile(rp):
                 sz = _queue_file(rp)
+                rel_p = os.path.relpath(rp, root_real).replace('\\', '/')
+                source_id_by_source_rel[rel_p] = sid
+                _record_source_rel(sid, rel_p)
                 buckets['unused_sources']['items'].append({
+                    'itemId': 'src:' + sid,
+                    'sourceId': sid,
                     'name': sname,
-                    'relPath': os.path.relpath(rp, root_real).replace('\\', '/'),
+                    'relPath': rel_p,
                     'sizeBytes': sz,
                     'detail': 'Copied in project (will be deleted)',
                 })
             elif not is_inside and sp:
                 buckets['unused_sources']['items'].append({
+                    'itemId': 'src:' + sid,
+                    'sourceId': sid,
                     'name': sname,
                     'relPath': '',
                     'sizeBytes': 0,
@@ -11466,6 +11565,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 })
             else:
                 buckets['unused_sources']['items'].append({
+                    'itemId': 'src:' + sid,
+                    'sourceId': sid,
                     'name': sname,
                     'relPath': '',
                     'sizeBytes': 0,
@@ -11475,6 +11576,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         # 1b. Orphaned files in sources/
         if os.path.isdir(sources_dir):
             for rel_posix, full_p in _iter_regular_rel_files(sources_dir):
+                if self._is_clean_protected_file(rel_posix):
+                    continue
                 try:
                     rp = os.path.realpath(full_p)
                 except OSError:
@@ -11482,9 +11585,12 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 if rp in used_disk_paths or rp in files_to_delete_map:
                     continue
                 sz = _queue_file(rp)
+                rel_p = 'sources/' + rel_posix
                 buckets['unused_sources']['items'].append({
+                    'itemId': 'file:' + rel_p,
+                    'sourceId': '',
                     'name': os.path.basename(rel_posix),
-                    'relPath': 'sources/' + rel_posix,
+                    'relPath': rel_p,
                     'sizeBytes': sz,
                     'detail': 'Orphaned file in sources/',
                 })
@@ -11512,6 +11618,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             for fname in sorted(os.listdir(cache_dir)):
                 if fname == '.DS_Store' or fname.startswith('._'):
                     continue
+                if self._is_clean_protected_file(fname):
+                    continue
                 full_p = os.path.join(cache_dir, fname)
                 if os.path.islink(full_p) or not os.path.isfile(full_p):
                     continue
@@ -11519,33 +11627,50 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 if bm:
                     if bm.group(1).lower() not in active_bridge_hashes:
                         sz = _queue_file(full_p)
+                        rel_p = 'cache/' + fname
                         buckets['ai_morph']['items'].append({
+                            'itemId': 'file:' + rel_p,
+                            'sourceId': '',
                             'name': fname,
-                            'relPath': 'cache/' + fname,
+                            'relPath': rel_p,
                             'sizeBytes': sz,
                             'detail': 'Removed from timeline',
                         })
                     continue
                 if fname.startswith('.tmp_bridge_'):
                     sz = _queue_file(full_p)
+                    rel_p = 'cache/' + fname
                     buckets['ai_morph']['items'].append({
+                        'itemId': 'file:' + rel_p,
+                        'sourceId': '',
                         'name': fname,
-                        'relPath': 'cache/' + fname,
+                        'relPath': rel_p,
                         'sizeBytes': sz,
                         'detail': 'Temporary bridge file',
                     })
                     continue
                 # Stale cache files belonging to unused or removed sources
-                is_unused_src_cache = any(fname.startswith(uid + '_') or fname.startswith(uid + '.') for uid in unused_source_ids)
+                matched_uid = ''
+                for uid in unused_source_ids:
+                    if fname.startswith(uid + '_') or fname.startswith(uid + '.'):
+                        matched_uid = uid
+                        break
+                is_unused_src_cache = bool(matched_uid)
                 if not is_unused_src_cache:
                     sm = re_src_cache.match(fname)
                     if sm and sm.group(1) not in used_ids:
                         is_unused_src_cache = True
+                        matched_uid = sm.group(1)
                 if is_unused_src_cache:
                     sz = _queue_file(full_p)
+                    rel_p = 'cache/' + fname
+                    if matched_uid in unused_source_ids:
+                        _record_source_rel(matched_uid, rel_p)
                     buckets['cache']['items'].append({
+                        'itemId': 'file:' + rel_p,
+                        'sourceId': matched_uid if matched_uid in unused_source_ids else '',
                         'name': fname,
-                        'relPath': 'cache/' + fname,
+                        'relPath': rel_p,
                         'sizeBytes': sz,
                         'detail': 'Cache for unused source',
                     })
@@ -11553,10 +11678,15 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         # 3. Exported earlier videos in exports/
         if os.path.isdir(exports_dir):
             for rel_posix, full_p in _iter_regular_rel_files(exports_dir):
+                if self._is_clean_protected_file(rel_posix):
+                    continue
                 sz = _queue_file(full_p)
+                rel_p = 'exports/' + rel_posix
                 buckets['exports']['items'].append({
+                    'itemId': 'file:' + rel_p,
+                    'sourceId': '',
                     'name': os.path.basename(rel_posix),
-                    'relPath': 'exports/' + rel_posix,
+                    'relPath': rel_p,
                     'sizeBytes': sz,
                     'detail': 'Previously exported video',
                 })
@@ -11564,15 +11694,20 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         # 4. Stale export chunks
         if os.path.isdir(chunks_dir):
             for rel_posix, full_p in _iter_regular_rel_files(chunks_dir):
+                if self._is_clean_protected_file(rel_posix):
+                    continue
                 sz = _queue_file(full_p)
+                rel_p = 'cache/export_chunks/' + rel_posix
                 buckets['cache']['items'].append({
+                    'itemId': 'file:' + rel_p,
+                    'sourceId': '',
                     'name': os.path.basename(rel_posix),
-                    'relPath': 'cache/export_chunks/' + rel_posix,
+                    'relPath': rel_p,
                     'sizeBytes': sz,
                     'detail': 'Cached export chunk',
                 })
 
-        # 5. Unused baked text overlay assets
+        # 5. Unused baked text overlay assets (protects .png and .json)
         active_text_hashes = set()
         active_text_basenames = set()
         for tc in (project.get('texts') or []):
@@ -11586,14 +11721,19 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 active_text_basenames.add(os.path.basename(ap))
         if text_dir and os.path.isdir(text_dir):
             for rel_posix, full_p in _iter_regular_rel_files(text_dir):
+                if self._is_clean_protected_file(rel_posix):
+                    continue
                 fname = os.path.basename(rel_posix)
                 stem = os.path.splitext(fname)[0].lower()
                 if stem in active_text_hashes or fname in active_text_basenames:
                     continue
                 sz = _queue_file(full_p)
+                rel_p = 'cache/text_assets/' + rel_posix
                 buckets['cache']['items'].append({
+                    'itemId': 'file:' + rel_p,
+                    'sourceId': '',
                     'name': fname,
-                    'relPath': 'cache/text_assets/' + rel_posix,
+                    'relPath': rel_p,
                     'sizeBytes': sz,
                     'detail': 'Unused text overlay asset',
                 })
@@ -11622,6 +11762,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             'totalBytes': total_bytes,
             'groups': groups,
             'unusedSourceIds': unused_source_ids,
+            'sourceIdBySourceRelPath': source_id_by_source_rel,
+            'relPathsBySourceId': rel_paths_by_source_id,
             'filesToDelete': sorted(files_to_delete_map.keys()),
         }
 
@@ -11647,7 +11789,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 return self.send_json(404, {'error': 'Project not found'}, head_only=head_only)
             normalize_project_data(project)
             analysis = self._analyze_project_clean_targets(paths_obj, project)
-            pub = {k: v for k, v in analysis.items() if k not in ('unusedSourceIds', 'filesToDelete')}
+            excluded = ('unusedSourceIds', 'sourceIdBySourceRelPath', 'relPathsBySourceId', 'filesToDelete')
+            pub = {k: v for k, v in analysis.items() if k not in excluded}
             return self.send_json(200, pub, head_only=head_only)
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)}, head_only=head_only)
@@ -11666,6 +11809,15 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         if str(body.get('confirm') or '').strip().lower() != 'clean':
             return self.send_json(400, {'error': 'Type "clean" to confirm deleting unused project files.'})
 
+        raw_keep_rels = body.get('keepRelPaths') if isinstance(body.get('keepRelPaths'), list) else []
+        raw_keep_sids = body.get('keepSourceIds') if isinstance(body.get('keepSourceIds'), list) else []
+        keep_rel_set = set()
+        for rr in raw_keep_rels:
+            norm = str(rr or '').replace('\\', '/').lstrip('/').strip()
+            if norm:
+                keep_rel_set.add(norm)
+        keep_sid_req = set(str(s or '').strip() for s in raw_keep_sids if str(s or '').strip())
+
         for ej in list(export_jobs.values()):
             if isinstance(ej, dict) and ej.get('projectId') == proj_id and ej.get('status') in ('running', 'cancelling'):
                 return self.send_json(409, {'error': 'Cannot clean project while an export is running.'})
@@ -11678,12 +11830,54 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 normalize_project_data(project)
                 analysis = self._analyze_project_clean_targets(paths_obj, project)
                 root_real = os.path.realpath(paths_obj['root'])
+
+                unused_ids = set(analysis['unusedSourceIds'])
+                src_by_rel = analysis.get('sourceIdBySourceRelPath') or {}
+                rels_by_src = analysis.get('relPathsBySourceId') or {}
+
+                kept_source_ids = set(sid for sid in keep_sid_req if sid in unused_ids)
+                for r_rel in keep_rel_set:
+                    mapped_sid = src_by_rel.get(r_rel)
+                    if mapped_sid and mapped_sid in unused_ids:
+                        kept_source_ids.add(mapped_sid)
+
+                kept_abs_paths = set()
+                for r_rel in keep_rel_set:
+                    try:
+                        cand = os.path.realpath(os.path.join(root_real, r_rel))
+                        if cand.startswith(root_real + os.sep):
+                            kept_abs_paths.add(cand)
+                    except OSError:
+                        pass
+                for sid in kept_source_ids:
+                    for rel_p in rels_by_src.get(sid) or ():
+                        keep_rel_set.add(rel_p)
+                        try:
+                            cand = os.path.realpath(os.path.join(root_real, rel_p))
+                            if cand.startswith(root_real + os.sep):
+                                kept_abs_paths.add(cand)
+                        except OSError:
+                            pass
+
+                kept_count = 0
+                for g in analysis.get('groups') or []:
+                    for it in g.get('items') or []:
+                        item_id = str(it.get('itemId') or '')
+                        sid = str(it.get('sourceId') or '')
+                        rp_rel = str(it.get('relPath') or '')
+                        if (item_id.startswith('src:') and sid and sid in kept_source_ids) or (
+                            rp_rel and rp_rel in keep_rel_set
+                        ):
+                            kept_count += 1
+
                 deleted_count = 0
                 freed_bytes = 0
                 for fp in analysis['filesToDelete']:
                     try:
                         rp = os.path.realpath(fp)
                         if not rp.startswith(root_real + os.sep) or os.path.islink(fp) or not os.path.isfile(rp):
+                            continue
+                        if rp in kept_abs_paths or self._is_clean_protected_file(rp):
                             continue
                         sz = int(os.path.getsize(rp))
                         os.unlink(rp)
@@ -11692,9 +11886,9 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     except OSError:
                         pass
 
-                unused_ids = analysis['unusedSourceIds']
+                to_remove_ids = unused_ids - kept_source_ids
                 orig_sources = project.get('sources') if isinstance(project.get('sources'), list) else []
-                next_sources = [s for s in orig_sources if isinstance(s, dict) and s.get('id') not in unused_ids]
+                next_sources = [s for s in orig_sources if isinstance(s, dict) and s.get('id') not in to_remove_ids]
                 removed_sources_count = len(orig_sources) - len(next_sources)
                 if removed_sources_count > 0:
                     project['sources'] = next_sources
@@ -11705,6 +11899,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     'ok': True,
                     'deletedFilesCount': deleted_count,
                     'removedSourcesCount': removed_sources_count,
+                    'keptCount': kept_count,
                     'freedBytes': freed_bytes,
                     'project': project,
                 })

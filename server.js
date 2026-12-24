@@ -4771,6 +4771,8 @@ app.get('/api/projects', (_req, res) => {
   try {
     const entries = fs.readdirSync(PROJECTS_ROOT, { withFileTypes: true });
     const list = [];
+    const seenGlobalInodes = new Set();
+    let allProjectsBytes = 0;
 
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
@@ -4788,6 +4790,28 @@ app.get('/api/projects', (_req, res) => {
           (Array.isArray(tracks.track4) ? tracks.track4.length : 0);
         const totalFrames = computeTrack1DurationFrames(tracks.track1 || [], project.transitions || []);
         const mergedInto = normalizeMergedInto(project.mergedInto);
+        const { totalBytes: totalDiskBytes, globalAddedBytes } = measureProjectDirBytes(
+          pathsObj.root,
+          seenGlobalInodes
+        );
+        allProjectsBytes += globalAddedBytes;
+        let usedAssetsBytes = totalDiskBytes;
+        try {
+          const cleanAnalysis = analyzeProjectCleanTargets(pathsObj, project);
+          const cleanInodes = new Set();
+          let cleanBytes = 0;
+          for (const fp of cleanAnalysis.filesToDelete || []) {
+            try {
+              const lst = fs.lstatSync(fp);
+              if (lst.isSymbolicLink() || !lst.isFile()) continue;
+              const ikey = lst.ino ? `${lst.dev}:${lst.ino}` : null;
+              if (ikey && cleanInodes.has(ikey)) continue;
+              if (ikey) cleanInodes.add(ikey);
+              cleanBytes += lst.size;
+            } catch {}
+          }
+          usedAssetsBytes = Math.max(0, totalDiskBytes - cleanBytes);
+        } catch {}
         list.push({
           id: project.id || entry.name,
           name: project.name || 'Untitled Project',
@@ -4801,14 +4825,34 @@ app.get('/api/projects', (_req, res) => {
           isMergeTarget: mergedInto ? false : Boolean(project.isMergeTarget),
           mergedInto,
           tags: normalizeProjectTags(project.tags),
+          usedAssetsBytes,
+          totalDiskBytes,
         });
       } catch {
         // Skip malformed directory
       }
     }
 
+    let diskTotalBytes = 0;
+    let diskFreeBytes = 0;
+    try {
+      if (typeof fs.statfsSync === 'function') {
+        const sfs = fs.statfsSync(PROJECTS_ROOT);
+        diskTotalBytes = Number(sfs.bsize) * Number(sfs.blocks);
+        diskFreeBytes = Number(sfs.bsize) * Number(sfs.bavail);
+      }
+    } catch {}
+
     list.sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
-    res.json({ projects: list, availableTags: getAllAvailableTags(list) });
+    res.json({
+      projects: list,
+      availableTags: getAllAvailableTags(list),
+      storageStats: {
+        allProjectsBytes,
+        diskTotalBytes,
+        diskFreeBytes,
+      },
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -5328,6 +5372,44 @@ function buildProjectDeletePreview(pathsObj) {
   return { projectId: pathsObj.id, projectName: projName, totalFiles, totalBytes, linkedSourcesCount: linkedCount, groups };
 }
 
+function isCleanProtectedFile(nameOrPath) {
+  const ext = path.extname(String(nameOrPath || '')).toLowerCase();
+  return ext === '.png' || ext === '.json';
+}
+
+function measureProjectDirBytes(rootDir, seenGlobalInodes = null) {
+  let totalBytes = 0;
+  let globalAddedBytes = 0;
+  const localSeen = new Set();
+  if (!rootDir || !fs.existsSync(rootDir)) return { totalBytes: 0, globalAddedBytes: 0 };
+  const walk = (dir) => {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.isFile()) {
+        let lst;
+        try { lst = fs.lstatSync(full); } catch { continue; }
+        const ikey = lst.ino ? `${lst.dev}:${lst.ino}` : null;
+        if (!ikey || !localSeen.has(ikey)) {
+          totalBytes += lst.size;
+          if (ikey) localSeen.add(ikey);
+        }
+        if (seenGlobalInodes) {
+          if (!ikey || !seenGlobalInodes.has(ikey)) {
+            globalAddedBytes += lst.size;
+            if (ikey) seenGlobalInodes.add(ikey);
+          }
+        }
+      }
+    }
+  };
+  walk(rootDir);
+  return { totalBytes, globalAddedBytes };
+}
+
 function analyzeProjectCleanTargets(pathsObj, project) {
   const rootReal = fs.realpathSync(pathsObj.root);
   const usedIds = collectUsedSourceIds(project);
@@ -5346,6 +5428,7 @@ function analyzeProjectCleanTargets(pathsObj, project) {
       if (lst.isSymbolicLink() || !lst.isFile()) return 0;
       const rp = fs.realpathSync(fullP);
       if (!rp.startsWith(rootReal + path.sep)) return 0;
+      if (isCleanProtectedFile(rp)) return 0;
       const sz = lst.size;
       filesToDeleteMap.set(rp, sz);
       return sz;
@@ -5353,6 +5436,14 @@ function analyzeProjectCleanTargets(pathsObj, project) {
   };
 
   const unusedSourceIds = new Set();
+  const sourceIdBySourceRelPath = new Map();
+  const relPathsBySourceId = new Map();
+  const recordSourceRel = (sid, relP) => {
+    if (!sid || !relP) return;
+    if (!relPathsBySourceId.has(sid)) relPathsBySourceId.set(sid, new Set());
+    relPathsBySourceId.get(sid).add(relP);
+  };
+
   const buckets = {
     unused_sources: { key: 'unused_sources', label: 'Unused Sources', items: [] },
     ai_morph: { key: 'ai_morph', label: 'Removed AI Morph Bridges', items: [] },
@@ -5362,9 +5453,10 @@ function analyzeProjectCleanTargets(pathsObj, project) {
 
   for (const s of sourcesList) {
     if (!s || !s.id || usedIds.has(s.id)) continue;
-    unusedSourceIds.add(s.id);
     const sname = String(s.name || s.id);
     const sp = String(s.path || '').trim();
+    if (isCleanProtectedFile(sname) || isCleanProtectedFile(sp)) continue;
+    unusedSourceIds.add(s.id);
     let rp = '';
     let isInside = false;
     if (sp) {
@@ -5375,21 +5467,26 @@ function analyzeProjectCleanTargets(pathsObj, project) {
     }
     if (isInside && rp && !usedDiskPaths.has(rp) && fs.existsSync(rp)) {
       const sz = queueFile(rp);
-      buckets.unused_sources.items.push({ name: sname, relPath: path.relative(rootReal, rp).replace(/\\/g, '/'), sizeBytes: sz, detail: 'Copied in project (will be deleted)' });
+      const relP = path.relative(rootReal, rp).replace(/\\/g, '/');
+      sourceIdBySourceRelPath.set(relP, s.id);
+      recordSourceRel(s.id, relP);
+      buckets.unused_sources.items.push({ itemId: `src:${s.id}`, sourceId: s.id, name: sname, relPath: relP, sizeBytes: sz, detail: 'Copied in project (will be deleted)' });
     } else if (!isInside && sp) {
-      buckets.unused_sources.items.push({ name: sname, relPath: '', sizeBytes: 0, detail: 'Linked file (removed from Sources only; disk file kept)' });
+      buckets.unused_sources.items.push({ itemId: `src:${s.id}`, sourceId: s.id, name: sname, relPath: '', sizeBytes: 0, detail: 'Linked file (removed from Sources only; disk file kept)' });
     } else {
-      buckets.unused_sources.items.push({ name: sname, relPath: '', sizeBytes: 0, detail: 'Missing / shared file (removed from Sources list)' });
+      buckets.unused_sources.items.push({ itemId: `src:${s.id}`, sourceId: s.id, name: sname, relPath: '', sizeBytes: 0, detail: 'Missing / shared file (removed from Sources list)' });
     }
   }
 
   if (fs.existsSync(pathsObj.sourcesDir)) {
     for (const { relPosix, fullPath } of iterRegularRelFiles(pathsObj.sourcesDir)) {
+      if (isCleanProtectedFile(relPosix)) continue;
       let rp = '';
       try { rp = fs.realpathSync(fullPath); } catch { continue; }
       if (usedDiskPaths.has(rp) || filesToDeleteMap.has(rp)) continue;
       const sz = queueFile(rp);
-      buckets.unused_sources.items.push({ name: path.basename(relPosix), relPath: `sources/${relPosix}`, sizeBytes: sz, detail: 'Orphaned file in sources/' });
+      const relP = `sources/${relPosix}`;
+      buckets.unused_sources.items.push({ itemId: `file:${relP}`, sourceId: '', name: path.basename(relPosix), relPath: relP, sizeBytes: sz, detail: 'Orphaned file in sources/' });
     }
   }
 
@@ -5410,6 +5507,7 @@ function analyzeProjectCleanTargets(pathsObj, project) {
   if (fs.existsSync(pathsObj.cacheDir)) {
     for (const fname of fs.readdirSync(pathsObj.cacheDir).sort()) {
       if (fname === '.DS_Store' || fname.startsWith('._')) continue;
+      if (isCleanProtectedFile(fname)) continue;
       const fullP = path.join(pathsObj.cacheDir, fname);
       let lst;
       try { lst = fs.lstatSync(fullP); } catch { continue; }
@@ -5418,40 +5516,50 @@ function analyzeProjectCleanTargets(pathsObj, project) {
       if (bm) {
         if (!activeBridgeHashes.has(bm[1].toLowerCase())) {
           const sz = queueFile(fullP);
-          buckets.ai_morph.items.push({ name: fname, relPath: `cache/${fname}`, sizeBytes: sz, detail: 'Removed from timeline' });
+          const relP = `cache/${fname}`;
+          buckets.ai_morph.items.push({ itemId: `file:${relP}`, sourceId: '', name: fname, relPath: relP, sizeBytes: sz, detail: 'Removed from timeline' });
         }
         continue;
       }
       if (fname.startsWith('.tmp_bridge_')) {
         const sz = queueFile(fullP);
-        buckets.ai_morph.items.push({ name: fname, relPath: `cache/${fname}`, sizeBytes: sz, detail: 'Temporary bridge file' });
+        const relP = `cache/${fname}`;
+        buckets.ai_morph.items.push({ itemId: `file:${relP}`, sourceId: '', name: fname, relPath: relP, sizeBytes: sz, detail: 'Temporary bridge file' });
         continue;
       }
-      let isUnusedCache = false;
+      let matchedUid = '';
       for (const uid of unusedSourceIds) {
-        if (fname.startsWith(`${uid}_`) || fname.startsWith(`${uid}.`)) { isUnusedCache = true; break; }
+        if (fname.startsWith(`${uid}_`) || fname.startsWith(`${uid}.`)) { matchedUid = uid; break; }
       }
+      let isUnusedCache = Boolean(matchedUid);
       if (!isUnusedCache) {
         const sm = fname.match(reSrcCache);
-        if (sm && !usedIds.has(sm[1])) isUnusedCache = true;
+        if (sm && !usedIds.has(sm[1])) { isUnusedCache = true; matchedUid = sm[1]; }
       }
       if (isUnusedCache) {
         const sz = queueFile(fullP);
-        buckets.cache.items.push({ name: fname, relPath: `cache/${fname}`, sizeBytes: sz, detail: 'Cache for unused source' });
+        const relP = `cache/${fname}`;
+        const ownedByUnused = unusedSourceIds.has(matchedUid);
+        if (ownedByUnused) recordSourceRel(matchedUid, relP);
+        buckets.cache.items.push({ itemId: `file:${relP}`, sourceId: ownedByUnused ? matchedUid : '', name: fname, relPath: relP, sizeBytes: sz, detail: 'Cache for unused source' });
       }
     }
   }
 
   if (fs.existsSync(pathsObj.exportsDir)) {
     for (const { relPosix, fullPath } of iterRegularRelFiles(pathsObj.exportsDir)) {
+      if (isCleanProtectedFile(relPosix)) continue;
       const sz = queueFile(fullPath);
-      buckets.exports.items.push({ name: path.basename(relPosix), relPath: `exports/${relPosix}`, sizeBytes: sz, detail: 'Previously exported video' });
+      const relP = `exports/${relPosix}`;
+      buckets.exports.items.push({ itemId: `file:${relP}`, sourceId: '', name: path.basename(relPosix), relPath: relP, sizeBytes: sz, detail: 'Previously exported video' });
     }
   }
   if (fs.existsSync(pathsObj.exportChunksDir)) {
     for (const { relPosix, fullPath } of iterRegularRelFiles(pathsObj.exportChunksDir)) {
+      if (isCleanProtectedFile(relPosix)) continue;
       const sz = queueFile(fullPath);
-      buckets.cache.items.push({ name: path.basename(relPosix), relPath: `cache/export_chunks/${relPosix}`, sizeBytes: sz, detail: 'Cached export chunk' });
+      const relP = `cache/export_chunks/${relPosix}`;
+      buckets.cache.items.push({ itemId: `file:${relP}`, sourceId: '', name: path.basename(relPosix), relPath: relP, sizeBytes: sz, detail: 'Cached export chunk' });
     }
   }
   const activeTextHashes = new Set();
@@ -5463,11 +5571,13 @@ function analyzeProjectCleanTargets(pathsObj, project) {
   }
   if (pathsObj.textAssetsDir && fs.existsSync(pathsObj.textAssetsDir)) {
     for (const { relPosix, fullPath } of iterRegularRelFiles(pathsObj.textAssetsDir)) {
+      if (isCleanProtectedFile(relPosix)) continue;
       const fname = path.basename(relPosix);
       const stem = path.basename(fname, path.extname(fname)).toLowerCase();
       if (activeTextHashes.has(stem) || activeTextBasenames.has(fname)) continue;
       const sz = queueFile(fullPath);
-      buckets.cache.items.push({ name: fname, relPath: `cache/text_assets/${relPosix}`, sizeBytes: sz, detail: 'Unused text overlay asset' });
+      const relP = `cache/text_assets/${relPosix}`;
+      buckets.cache.items.push({ itemId: `file:${relP}`, sourceId: '', name: fname, relPath: relP, sizeBytes: sz, detail: 'Unused text overlay asset' });
     }
   }
 
@@ -5490,6 +5600,8 @@ function analyzeProjectCleanTargets(pathsObj, project) {
     totalBytes,
     groups,
     unusedSourceIds,
+    sourceIdBySourceRelPath,
+    relPathsBySourceId,
     filesToDelete: Array.from(filesToDeleteMap.keys()).sort(),
   };
 }
@@ -5512,7 +5624,13 @@ app.get('/api/projects/:id/clean-preview', (req, res) => {
     const project = readProjectJson(pathsObj);
     if (!project) return res.status(404).json({ error: 'Project not found' });
     normalizeProjectData(project);
-    const { unusedSourceIds, filesToDelete, ...pub } = analyzeProjectCleanTargets(pathsObj, project);
+    const {
+      unusedSourceIds,
+      sourceIdBySourceRelPath,
+      relPathsBySourceId,
+      filesToDelete,
+      ...pub
+    } = analyzeProjectCleanTargets(pathsObj, project);
     res.json(pub);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -5526,6 +5644,16 @@ app.post('/api/projects/:id/clean', (req, res) => {
   if (String(body.confirm || '').trim().toLowerCase() !== 'clean') {
     return res.status(400).json({ error: 'Type "clean" to confirm deleting unused project files.' });
   }
+  const keepRelSet = new Set(
+    (Array.isArray(body.keepRelPaths) ? body.keepRelPaths : [])
+      .map((rr) => String(rr || '').replace(/\\/g, '/').replace(/^\/+/, '').trim())
+      .filter(Boolean)
+  );
+  const keepSidReq = new Set(
+    (Array.isArray(body.keepSourceIds) ? body.keepSourceIds : [])
+      .map((s) => String(s || '').trim())
+      .filter(Boolean)
+  );
   for (const ej of exportJobs.values()) {
     if (ej && ej.projectId === req.params.id && (ej.status === 'running' || ej.status === 'cancelling')) {
       return res.status(409).json({ error: 'Cannot clean project while an export is running.' });
@@ -5537,6 +5665,47 @@ app.post('/api/projects/:id/clean', (req, res) => {
     normalizeProjectData(project);
     const analysis = analyzeProjectCleanTargets(pathsObj, project);
     const rootReal = fs.realpathSync(pathsObj.root);
+
+    const keptSourceIds = new Set();
+    for (const sid of keepSidReq) {
+      if (analysis.unusedSourceIds.has(sid)) keptSourceIds.add(sid);
+    }
+    for (const relP of keepRelSet) {
+      const mappedSid = analysis.sourceIdBySourceRelPath.get(relP);
+      if (mappedSid && analysis.unusedSourceIds.has(mappedSid)) keptSourceIds.add(mappedSid);
+    }
+
+    const keptAbsPaths = new Set();
+    for (const relP of keepRelSet) {
+      try {
+        const cand = fs.realpathSync(path.join(rootReal, relP));
+        if (cand.startsWith(rootReal + path.sep)) keptAbsPaths.add(cand);
+      } catch {}
+    }
+    for (const sid of keptSourceIds) {
+      const relSet = analysis.relPathsBySourceId.get(sid);
+      if (!relSet) continue;
+      for (const relP of relSet) {
+        keepRelSet.add(relP);
+        try {
+          const cand = fs.realpathSync(path.join(rootReal, relP));
+          if (cand.startsWith(rootReal + path.sep)) keptAbsPaths.add(cand);
+        } catch {}
+      }
+    }
+
+    let keptCount = 0;
+    for (const g of analysis.groups || []) {
+      for (const it of g.items || []) {
+        const itemId = String(it.itemId || '');
+        const sid = String(it.sourceId || '');
+        const rpRel = String(it.relPath || '');
+        if ((itemId.startsWith('src:') && sid && keptSourceIds.has(sid)) || (rpRel && keepRelSet.has(rpRel))) {
+          keptCount += 1;
+        }
+      }
+    }
+
     let deletedFilesCount = 0;
     let freedBytes = 0;
     for (const fp of analysis.filesToDelete) {
@@ -5545,13 +5714,16 @@ app.post('/api/projects/:id/clean', (req, res) => {
         if (lst.isSymbolicLink() || !lst.isFile()) continue;
         const rp = fs.realpathSync(fp);
         if (!rp.startsWith(rootReal + path.sep)) continue;
+        if (keptAbsPaths.has(rp) || isCleanProtectedFile(rp)) continue;
         fs.unlinkSync(rp);
         deletedFilesCount += 1;
         freedBytes += lst.size;
       } catch {}
     }
     const origSources = Array.isArray(project.sources) ? project.sources : [];
-    const nextSources = origSources.filter((s) => s && !analysis.unusedSourceIds.has(s.id));
+    const nextSources = origSources.filter(
+      (s) => s && (!analysis.unusedSourceIds.has(s.id) || keptSourceIds.has(s.id))
+    );
     const removedSourcesCount = origSources.length - nextSources.length;
     if (removedSourcesCount > 0) {
       project.sources = nextSources;
@@ -5559,7 +5731,7 @@ app.post('/api/projects/:id/clean', (req, res) => {
       writeProjectJsonAtomic(pathsObj, project);
     }
     verifyProjectSources(project, pathsObj);
-    res.json({ ok: true, deletedFilesCount, removedSourcesCount, freedBytes, project });
+    res.json({ ok: true, deletedFilesCount, removedSourcesCount, keptCount, freedBytes, project });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

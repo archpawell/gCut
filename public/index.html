@@ -12,7 +12,7 @@
     rel="stylesheet"
   />
   <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261222f" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=20261225b" />
+  <link rel="stylesheet" href="/styles.css?v=20261225c" />
 </head>
 <body>
   <!-- Startup Loading Splash (#8) -->
@@ -40,7 +40,7 @@
           <img id="brandLogoImg" src="/LOGO_B.png?v=20261224a" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.12.0</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.12.1</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -138,7 +138,7 @@
             </button>
             <button id="addFromDiskBtn" class="btn btn-tonal btn-sm" title="Browse macOS folders (~/Downloads)">
               <span class="material-symbols-rounded">add</span>
-              <span>Add from Disk</span>
+              <span>Add</span>
             </button>
           </div>
         </div>
@@ -191,7 +191,7 @@
         </div>
 
         <div id="sourcesList" class="sources-list">
-          <div class="empty-hint">No media in this project yet. Drop files from Finder or click "+ Add from Disk".</div>
+          <div class="empty-hint">No media in this project yet. Drop files from Finder or click "+ Add".</div>
         </div>
       </aside>
 
@@ -1044,6 +1044,19 @@
         </button>
       </div>
       <div class="modal-body">
+        <div id="projectsDiskSummaryBar" class="projects-disk-summary hidden" aria-label="Projects and disk storage summary">
+          <div class="projects-disk-summary-row">
+            <span class="projects-disk-summary-title">
+              <span class="material-symbols-rounded">hard_drive</span>
+              <span>Storage</span>
+            </span>
+            <span id="projectsDiskSummaryValues" class="projects-disk-summary-values">—</span>
+          </div>
+          <div class="projects-disk-bar-track" aria-hidden="true">
+            <div id="projectsDiskBarUsed" class="projects-disk-bar-used" style="width:0%"></div>
+            <div id="projectsDiskBarProjects" class="projects-disk-bar-projects" style="width:0%"></div>
+          </div>
+        </div>
         <form id="createProjectForm" class="create-project-form">
           <div class="create-project-row">
             <input
@@ -2821,6 +2834,7 @@
           <strong>Unused &amp; Exported Files</strong>
           <span id="cleanProjectSummaryMeta" class="danger-summary-meta">Scanning unused assets...</span>
         </div>
+        <div id="cleanProjectKeepHint" class="clean-keep-hint hidden">Check <strong>Keep</strong> on any file you do not want removed. <code>.png</code> (titles) and <code>.json</code> files are always preserved.</div>
         <div id="cleanProjectEmptyState" class="danger-empty-state hidden">
           <span class="material-symbols-rounded">verified</span>
           <span>Everything in this project is in use — no unused sources, removed AI Morph bridges, stale cache, or exported videos found.</span>
@@ -2844,6 +2858,6 @@
   </div>
 
   <script src="/text-renderer.js?v=20261224a"></script>
-  <script src="/app.js?v=20261225b"></script>
+  <script src="/app.js?v=20261225c"></script>
 </body>
 </html>

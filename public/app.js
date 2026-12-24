@@ -307,6 +307,8 @@
     pendingLutDelete: null,
     pendingDeleteProject: null,
     pendingCleanPreview: null,
+    cleanKeptItemIds: new Set(),
+    projectsStorageStats: null,
     deleteProjectBusy: false,
     cleanProjectBusy: false,
     lutRenderer: null,
@@ -395,6 +397,7 @@
     cancelCleanProjectBtn: document.getElementById('cancelCleanProjectBtn'),
     confirmCleanProjectBtn: document.getElementById('confirmCleanProjectBtn'),
     cleanProjectSummaryMeta: document.getElementById('cleanProjectSummaryMeta'),
+    cleanProjectKeepHint: document.getElementById('cleanProjectKeepHint'),
     cleanProjectAssetsList: document.getElementById('cleanProjectAssetsList'),
     cleanProjectEmptyState: document.getElementById('cleanProjectEmptyState'),
     cleanProjectConfirmBlock: document.getElementById('cleanProjectConfirmBlock'),
@@ -668,6 +671,10 @@
     projectTagPopoverList: document.getElementById('projectTagPopoverList'),
     projectTagPopoverCreateForm: document.getElementById('projectTagPopoverCreateForm'),
     projectTagPopoverInput: document.getElementById('projectTagPopoverInput'),
+    projectsDiskSummaryBar: document.getElementById('projectsDiskSummaryBar'),
+    projectsDiskSummaryValues: document.getElementById('projectsDiskSummaryValues'),
+    projectsDiskBarUsed: document.getElementById('projectsDiskBarUsed'),
+    projectsDiskBarProjects: document.getElementById('projectsDiskBarProjects'),
     projectsList: document.getElementById('projectsList'),
 
     fsBrowserModal: document.getElementById('fsBrowserModal'),
@@ -4215,10 +4222,18 @@
       };
       header.appendChild(nameBtn);
 
-      // Line 2: Modified, length, number of clips
+      // Line 2: Modified, length, number of clips, disk usage
       const metaLine = document.createElement('div');
       metaLine.className = 'project-row-meta';
       metaLine.textContent = `Modified: ${modDate} • ${formatDurationShort(proj.durationSec)} • ${proj.clipCount} ${clipLabel}`;
+      if (typeof proj.totalDiskBytes === 'number') {
+        const sep = document.createTextNode(' • ');
+        const diskSpan = document.createElement('span');
+        diskSpan.className = 'project-row-disk';
+        diskSpan.title = 'Used assets / Total project folder size';
+        diskSpan.textContent = `${formatBytes(proj.usedAssetsBytes || 0)} / ${formatBytes(proj.totalDiskBytes || 0)}`;
+        metaLine.append(sep, diskSpan);
+      }
 
       // Line 2b: Project Tags
       const tagsLine = document.createElement('div');
@@ -4375,12 +4390,38 @@
     }
   }
 
-  function renderDangerAssetGroups(containerEl, groups) {
+  function renderProjectsDiskSummary() {
+    if (!el.projectsDiskSummaryBar || !el.projectsDiskSummaryValues) return;
+    const stats = state.projectsStorageStats;
+    if (!stats || typeof stats !== 'object') {
+      el.projectsDiskSummaryBar.classList.add('hidden');
+      return;
+    }
+    const allProj = Math.max(0, Number(stats.allProjectsBytes) || 0);
+    const total = Math.max(0, Number(stats.diskTotalBytes) || 0);
+    const free = Math.max(0, Number(stats.diskFreeBytes) || 0);
+    const totalText = total > 0 ? formatBytes(total) : '—';
+    const freeText = total > 0 ? formatBytes(free) : '—';
+    el.projectsDiskSummaryValues.textContent = `All Projects: ${formatBytes(allProj)} / Total Disk: ${totalText} / Free: ${freeText}`;
+    if (el.projectsDiskBarUsed) {
+      const usedPct = total > 0 ? Math.min(100, Math.max(0, ((total - free) / total) * 100)) : 0;
+      el.projectsDiskBarUsed.style.width = `${usedPct.toFixed(1)}%`;
+    }
+    if (el.projectsDiskBarProjects) {
+      const projPct = total > 0 ? Math.min(100, Math.max(allProj > 0 ? 0.5 : 0, (allProj / total) * 100)) : 0;
+      el.projectsDiskBarProjects.style.width = `${projPct.toFixed(1)}%`;
+    }
+    el.projectsDiskSummaryBar.classList.remove('hidden');
+  }
+
+  function renderDangerAssetGroups(containerEl, groups, options = null) {
     if (!containerEl) return;
     if (!Array.isArray(groups) || groups.length === 0) {
       containerEl.innerHTML = '';
       return;
     }
+    const selectable = Boolean(options && options.selectable);
+    const keptIds = (options && options.keptIds) || new Set();
     containerEl.innerHTML = groups
       .map((g) => {
         const rowsHtml = (g.items || [])
@@ -4388,7 +4429,16 @@
             const name = escapeHtml(it.name || it.relPath || 'File');
             const detail = it.detail ? `<span class="danger-asset-detail" title="${escapeHtml(it.detail)}">${escapeHtml(it.detail)}</span>` : '';
             const sz = Number(it.sizeBytes) > 0 ? formatBytes(Number(it.sizeBytes)) : '—';
-            return `<div class="danger-asset-row">
+            const itemId = String(it.itemId || (it.relPath ? `file:${it.relPath}` : ''));
+            const isKept = selectable && itemId && keptIds.has(itemId);
+            const keepHtml = selectable && itemId
+              ? `<label class="clean-keep-toggle" title="Check to keep this file and prevent removal">
+                  <input type="checkbox" class="clean-keep-checkbox" data-item-id="${escapeHtml(itemId)}" ${isKept ? 'checked' : ''} />
+                  <span>Keep</span>
+                </label>`
+              : '';
+            return `<div class="danger-asset-row${isKept ? ' is-kept' : ''}" data-item-id="${escapeHtml(itemId)}" data-rel-path="${escapeHtml(it.relPath || '')}" data-source-id="${escapeHtml(it.sourceId || '')}">
+              ${keepHtml}
               <div class="danger-asset-info">
                 <span class="danger-asset-name" title="${name}">${name}</span>
                 ${detail}
@@ -4398,10 +4448,10 @@
           })
           .join('');
         const gBytes = Number(g.bytes) > 0 ? ` • ${formatBytes(Number(g.bytes))}` : '';
-        return `<div class="danger-asset-group">
+        return `<div class="danger-asset-group" data-group-key="${escapeHtml(g.key)}">
           <div class="danger-asset-group-head">
             <span>${escapeHtml(g.label || g.key)}</span>
-            <span class="danger-asset-group-meta">${g.count || 0} item${g.count === 1 ? '' : 's'}${gBytes}</span>
+            <span class="danger-asset-group-meta" data-group-meta="${escapeHtml(g.key)}">${g.count || 0} item${g.count === 1 ? '' : 's'}${gBytes}</span>
           </div>
           ${rowsHtml}
         </div>`;
@@ -4489,27 +4539,156 @@
     }
   }
 
+  function getCleanSelectionStats() {
+    const preview = state.pendingCleanPreview;
+    const groups = preview?.groups || [];
+    const directKeepSids = new Set();
+    const keepRelPaths = new Set();
+    for (const g of groups) {
+      for (const it of g.items || []) {
+        const id = String(it.itemId || (it.relPath ? `file:${it.relPath}` : ''));
+        if (!id || !state.cleanKeptItemIds.has(id)) continue;
+        if (id.startsWith('src:') && it.sourceId) directKeepSids.add(String(it.sourceId));
+        if (it.relPath) keepRelPaths.add(String(it.relPath));
+      }
+    }
+    const keepSourceIds = new Set(directKeepSids);
+    // Keep a copied source's record if its sources/ file was checked directly
+    for (const g of groups) {
+      if (g.key !== 'unused_sources') continue;
+      for (const it of g.items || []) {
+        if (it.sourceId && it.relPath && keepRelPaths.has(String(it.relPath))) {
+          keepSourceIds.add(String(it.sourceId));
+        }
+      }
+    }
+    // Auto-keep copied source files and cache files tied to any kept sourceId
+    for (const g of groups) {
+      for (const it of g.items || []) {
+        if (it.sourceId && keepSourceIds.has(String(it.sourceId)) && it.relPath) {
+          keepRelPaths.add(String(it.relPath));
+        }
+      }
+    }
+    let removeItems = 0;
+    let keptItems = 0;
+    const removeRelPaths = new Set();
+    let removeBytes = 0;
+    const groupStats = new Map();
+    for (const g of groups) {
+      let gRem = 0;
+      let gKept = 0;
+      let gRemBytes = 0;
+      for (const it of g.items || []) {
+        const id = String(it.itemId || (it.relPath ? `file:${it.relPath}` : ''));
+        const isKept = Boolean(
+          (id.startsWith('src:') && it.sourceId && keepSourceIds.has(String(it.sourceId))) ||
+          (it.relPath && keepRelPaths.has(String(it.relPath)))
+        );
+        if (isKept) {
+          keptItems += 1;
+          gKept += 1;
+        } else {
+          removeItems += 1;
+          gRem += 1;
+          if (it.relPath && !removeRelPaths.has(it.relPath)) {
+            removeRelPaths.add(it.relPath);
+            removeBytes += Number(it.sizeBytes) || 0;
+          }
+          gRemBytes += Number(it.sizeBytes) || 0;
+        }
+      }
+      groupStats.set(g.key, { remove: gRem, kept: gKept, removeBytes: gRemBytes });
+    }
+    return {
+      keepSourceIds: Array.from(keepSourceIds),
+      keepRelPaths: Array.from(keepRelPaths),
+      removeItems,
+      removeFiles: removeRelPaths.size,
+      removeBytes,
+      keptItems,
+      groupStats,
+    };
+  }
+
   function closeCleanProjectModal() {
     state.pendingCleanPreview = null;
+    state.cleanKeptItemIds = new Set();
     state.cleanProjectBusy = false;
     if (el.cleanProjectModal) el.cleanProjectModal.classList.add('hidden');
+    if (el.cleanProjectKeepHint) el.cleanProjectKeepHint.classList.add('hidden');
     if (el.cleanProjectConfirmInput) el.cleanProjectConfirmInput.value = '';
     if (el.confirmCleanProjectBtn) el.confirmCleanProjectBtn.disabled = true;
   }
 
   function syncCleanProjectConfirmBtn() {
     if (!el.confirmCleanProjectBtn || !el.cleanProjectConfirmInput) return;
-    const hasItems = Boolean(state.pendingCleanPreview && state.pendingCleanPreview.totalItems > 0);
-    const ok = !state.cleanProjectBusy && hasItems &&
+    const stats = state.pendingCleanPreview ? getCleanSelectionStats() : null;
+    const hasRemovable = Boolean(stats && stats.removeItems > 0);
+    const ok = !state.cleanProjectBusy && hasRemovable &&
       el.cleanProjectConfirmInput.value.trim().toLowerCase() === 'clean';
     el.confirmCleanProjectBtn.disabled = !ok;
+  }
+
+  function syncCleanSummaryAndConfirm() {
+    const preview = state.pendingCleanPreview;
+    if (!preview) {
+      syncCleanProjectConfirmBtn();
+      return;
+    }
+    const totalItems = Number(preview.totalItems) || 0;
+    const stats = getCleanSelectionStats();
+    const keepSidSet = new Set(stats.keepSourceIds);
+    const keepRelSet = new Set(stats.keepRelPaths);
+
+    if (el.cleanProjectSummaryMeta) {
+      if (totalItems === 0) {
+        el.cleanProjectSummaryMeta.textContent = 'Already clean';
+      } else if (stats.removeItems === 0) {
+        el.cleanProjectSummaryMeta.textContent = `All ${stats.keptItems} item${stats.keptItems === 1 ? '' : 's'} kept (0 to remove)`;
+      } else {
+        const keptSuffix = stats.keptItems > 0 ? ` • ${stats.keptItems} kept` : '';
+        el.cleanProjectSummaryMeta.textContent = `${stats.removeItems} to remove (${stats.removeFiles} file${stats.removeFiles === 1 ? '' : 's'}) • ${formatBytes(stats.removeBytes)}${keptSuffix}`;
+      }
+    }
+
+    if (el.cleanProjectAssetsList) {
+      for (const row of el.cleanProjectAssetsList.querySelectorAll('.danger-asset-row')) {
+        const itemId = row.dataset.itemId || '';
+        const relPath = row.dataset.relPath || '';
+        const sourceId = row.dataset.sourceId || '';
+        const directlyKept = Boolean(itemId && state.cleanKeptItemIds.has(itemId));
+        const effectivelyKept = Boolean(
+          (itemId.startsWith('src:') && sourceId && keepSidSet.has(sourceId)) ||
+          (relPath && keepRelSet.has(relPath))
+        );
+        const autoKept = effectivelyKept && !directlyKept;
+        row.classList.toggle('is-kept', effectivelyKept);
+        const cb = row.querySelector('.clean-keep-checkbox');
+        if (cb) {
+          cb.checked = effectivelyKept;
+          cb.disabled = autoKept;
+        }
+      }
+      for (const metaEl of el.cleanProjectAssetsList.querySelectorAll('.danger-asset-group-meta[data-group-meta]')) {
+        const gKey = metaEl.dataset.groupMeta;
+        const gs = stats.groupStats.get(gKey);
+        if (!gs) continue;
+        const keptTxt = gs.kept > 0 ? ` (${gs.kept} kept)` : '';
+        const bytesTxt = gs.removeBytes > 0 ? ` • ${formatBytes(gs.removeBytes)}` : '';
+        metaEl.textContent = `${gs.remove} to remove${keptTxt}${bytesTxt}`;
+      }
+    }
+    syncCleanProjectConfirmBtn();
   }
 
   async function openCleanProjectModal() {
     if (!state.project || !el.cleanProjectModal) return;
     state.pendingCleanPreview = null;
+    state.cleanKeptItemIds = new Set();
     state.cleanProjectBusy = false;
     if (el.cleanProjectSummaryMeta) el.cleanProjectSummaryMeta.textContent = 'Scanning unused assets...';
+    if (el.cleanProjectKeepHint) el.cleanProjectKeepHint.classList.add('hidden');
     if (el.cleanProjectEmptyState) el.cleanProjectEmptyState.classList.add('hidden');
     if (el.cleanProjectConfirmBlock) el.cleanProjectConfirmBlock.classList.add('hidden');
     if (el.cleanProjectAssetsList) {
@@ -4525,21 +4704,22 @@
       const preview = await apiJson(`/api/projects/${encodeURIComponent(state.project.id)}/clean-preview`);
       state.pendingCleanPreview = preview;
       const totalItems = Number(preview.totalItems) || 0;
-      const totalFiles = Number(preview.totalFiles) || 0;
-      if (el.cleanProjectSummaryMeta) {
-        el.cleanProjectSummaryMeta.textContent = totalItems === 0
-          ? 'Already clean'
-          : `${totalItems} item${totalItems === 1 ? '' : 's'} (${totalFiles} file${totalFiles === 1 ? '' : 's'}) • ${formatBytes(preview.totalBytes || 0)}`;
-      }
       if (totalItems === 0) {
+        if (el.cleanProjectSummaryMeta) el.cleanProjectSummaryMeta.textContent = 'Already clean';
+        if (el.cleanProjectKeepHint) el.cleanProjectKeepHint.classList.add('hidden');
         if (el.cleanProjectAssetsList) el.cleanProjectAssetsList.classList.add('hidden');
         if (el.cleanProjectConfirmBlock) el.cleanProjectConfirmBlock.classList.add('hidden');
         if (el.cleanProjectEmptyState) el.cleanProjectEmptyState.classList.remove('hidden');
       } else {
         if (el.cleanProjectEmptyState) el.cleanProjectEmptyState.classList.add('hidden');
+        if (el.cleanProjectKeepHint) el.cleanProjectKeepHint.classList.remove('hidden');
         if (el.cleanProjectAssetsList) el.cleanProjectAssetsList.classList.remove('hidden');
-        renderDangerAssetGroups(el.cleanProjectAssetsList, preview.groups || []);
+        renderDangerAssetGroups(el.cleanProjectAssetsList, preview.groups || [], {
+          selectable: true,
+          keptIds: state.cleanKeptItemIds,
+        });
         if (el.cleanProjectConfirmBlock) el.cleanProjectConfirmBlock.classList.remove('hidden');
+        syncCleanSummaryAndConfirm();
         setTimeout(() => el.cleanProjectConfirmInput?.focus(), 30);
       }
       syncCleanProjectConfirmBtn();
@@ -4553,6 +4733,8 @@
 
   async function executeCleanProject() {
     if (!state.project || state.cleanProjectBusy || !state.pendingCleanPreview) return;
+    const stats = getCleanSelectionStats();
+    if (stats.removeItems === 0) return;
     if (!el.cleanProjectConfirmInput || el.cleanProjectConfirmInput.value.trim().toLowerCase() !== 'clean') return;
     state.cleanProjectBusy = true;
     syncCleanProjectConfirmBtn();
@@ -4560,7 +4742,11 @@
       const res = await apiJson(`/api/projects/${encodeURIComponent(state.project.id)}/clean`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirm: 'clean' }),
+        body: JSON.stringify({
+          confirm: 'clean',
+          keepRelPaths: stats.keepRelPaths,
+          keepSourceIds: stats.keepSourceIds,
+        }),
       });
       if (res && res.project) {
         state.project = normalizeProjectModel(res.project);
@@ -4581,8 +4767,12 @@
       syncPreviewAtCurrentFrame();
       const df = Number(res?.deletedFilesCount) || 0;
       const rs = Number(res?.removedSourcesCount) || 0;
+      const kc = Number(res?.keptCount) || 0;
       const fb = formatBytes(Number(res?.freedBytes) || 0);
-      showToast(`Cleaned ${df} file${df === 1 ? '' : 's'}${rs > 0 ? ` and ${rs} unused source${rs === 1 ? '' : 's'}` : ''} — freed ${fb}`, 'success');
+      showToast(
+        `Cleaned ${df} file${df === 1 ? '' : 's'}${rs > 0 ? ` and ${rs} unused source${rs === 1 ? '' : 's'}` : ''} — freed ${fb}${kc > 0 ? ` (${kc} kept)` : ''}`,
+        'success'
+      );
     } catch (err) {
       state.cleanProjectBusy = false;
       syncCleanProjectConfirmBtn();
@@ -4594,6 +4784,8 @@
     const data = await apiJson('/api/projects');
     state.projectsList = data.projects || [];
     state.availableTags = Array.isArray(data.availableTags) ? data.availableTags : [];
+    state.projectsStorageStats = data.storageStats || null;
+    renderProjectsDiskSummary();
     renderProjectTagsBar();
     renderProjectsListRows();
   }
@@ -19380,6 +19572,17 @@
         }
       });
     }
+    if (el.cleanProjectAssetsList) {
+      el.cleanProjectAssetsList.addEventListener('change', (ev) => {
+        const cb = ev.target?.closest?.('.clean-keep-checkbox');
+        if (!cb) return;
+        const itemId = cb.dataset.itemId || '';
+        if (!itemId) return;
+        if (cb.checked) state.cleanKeptItemIds.add(itemId);
+        else state.cleanKeptItemIds.delete(itemId);
+        syncCleanSummaryAndConfirm();
+      });
+    }
     if (el.cleanProjectModal) {
       el.cleanProjectModal.addEventListener('mousedown', (ev) => {
         if (ev.target === el.cleanProjectModal) closeCleanProjectModal();
@@ -22285,6 +22488,8 @@
       const data = await apiJson('/api/projects');
       state.projectsList = data.projects || [];
       state.availableTags = Array.isArray(data.availableTags) ? data.availableTags : [];
+      state.projectsStorageStats = data.storageStats || null;
+      renderProjectsDiskSummary();
       const targetProj = state.projectsList[0] || null;
 
       if (targetProj) {
