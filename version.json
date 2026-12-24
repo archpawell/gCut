@@ -1,11 +1,23 @@
 {
-  "version": "1.11.0",
+  "version": "1.12.0",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.12.0",
+      "type": "minor",
+      "date": "2026-12-25",
+      "title": "Safe Delete Project Modal & Clean Unused Project Files",
+      "changes": [
+        "Replaced the browser confirmation dialog on Delete Project with an app-styled modal showing a categorized list of every file that will be deleted, total disk size, a safety note for external linked sources, and requiring manual entry of 'delete' before enabling the confirm button",
+        "Added a compact Clean button directly right of 'Sources' in the Sources header opening an app-styled modal that lists all unused sources (and orphaned files in sources/), removed AI Morph bridges, previously exported videos, stale export chunks, unused text overlay assets, and caches belonging to unused sources",
+        "Required manual entry of 'clean' to approve cleaning, added CSRF-protected GET /api/projects/:id/delete-preview, GET /api/projects/:id/clean-preview, and POST /api/projects/:id/clean in both server.py and server.js (blocking clean while an export is running with 409)",
+        "Preserved all in-use timeline sources, active AI Morph bridges, in-use 48 fps and reversed caches, and external linked files outside the project folder"
+      ]
+    },
     {
       "version": "1.11.0",
       "type": "minor",

@@ -9395,6 +9395,9 @@ def _run_master_pipeline_worker(job_id, plan):
 # ---------------------------------------------------------------------------
 
 RE_PROJECT_ROOT = re.compile(r'^/api/projects/([^/]+)$')
+RE_PROJECT_DELETE_PREVIEW = re.compile(r'^/api/projects/([^/]+)/delete-preview$')
+RE_PROJECT_CLEAN_PREVIEW = re.compile(r'^/api/projects/([^/]+)/clean-preview$')
+RE_PROJECT_CLEAN = re.compile(r'^/api/projects/([^/]+)/clean$')
 RE_PROJECT_TAG_ITEM = re.compile(r'^/api/tags/([^/]+)$')
 RE_PROJECT_DUPLICATE = re.compile(r'^/api/projects/([^/]+)/duplicate$')
 RE_PROJECT_MERGE_INTO = re.compile(r'^/api/projects/([^/]+)/merge-into$')
@@ -9854,6 +9857,14 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 head_only=head_only,
             )
 
+        m = RE_PROJECT_DELETE_PREVIEW.match(req_path)
+        if m:
+            return self._handle_project_delete_preview(urllib.parse.unquote(m.group(1)), head_only=head_only)
+
+        m = RE_PROJECT_CLEAN_PREVIEW.match(req_path)
+        if m:
+            return self._handle_project_clean_preview(urllib.parse.unquote(m.group(1)), head_only=head_only)
+
         m = RE_PROJECT_ROOT.match(req_path)
         if m:
             proj_id = urllib.parse.unquote(m.group(1))
@@ -10229,6 +10240,10 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         m = RE_PROJECT_VERIFY_SOURCES.match(req_path)
         if m:
             return self._handle_verify_sources(urllib.parse.unquote(m.group(1)))
+
+        m = RE_PROJECT_CLEAN.match(req_path)
+        if m:
+            return self._handle_clean_project(urllib.parse.unquote(m.group(1)))
 
         m = RE_PROJECT_RELINK.match(req_path)
         if m:
@@ -11285,6 +11300,414 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 return self.send_json(404, {'error': 'Project not found'})
             shutil.rmtree(paths_obj['root'])
             return self.send_json(200, {'deleted': True, 'id': paths_obj['id']})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _build_project_delete_preview(self, paths_obj):
+        root_real = os.path.realpath(paths_obj['root'])
+        project = None
+        try:
+            project = read_project_json(paths_obj)
+        except Exception:
+            project = None
+        proj_name = (project.get('name') if isinstance(project, dict) else None) or paths_obj['id']
+        linked_count = 0
+        if isinstance(project, dict):
+            for s in (project.get('sources') or []):
+                if not isinstance(s, dict):
+                    continue
+                sp = s.get('path') or ''
+                is_inside = False
+                if sp:
+                    try:
+                        is_inside = os.path.realpath(str(sp)).startswith(root_real + os.sep)
+                    except OSError:
+                        is_inside = False
+                if not is_inside or s.get('origin') != 'copied':
+                    if not is_inside and sp:
+                        linked_count += 1
+
+        buckets = {
+            'sources': {'key': 'sources', 'label': 'Project Media (sources/)', 'items': []},
+            'exports': {'key': 'exports', 'label': 'Exported Videos (exports/)', 'items': []},
+            'ai_morph': {'key': 'ai_morph', 'label': 'AI Morph Bridges', 'items': []},
+            'cache': {'key': 'cache', 'label': 'Cache & Generated Files', 'items': []},
+            'metadata': {'key': 'metadata', 'label': 'Project Data', 'items': []},
+        }
+        re_bridge = re.compile(r'^bridge_([0-9a-fA-F]{8,64})(?:\.mp4|_preview\.jpg|\.json)$')
+        total_files = 0
+        total_bytes = 0
+        for rel_posix, full_p in _iter_regular_rel_files(root_real):
+            try:
+                sz = int(os.path.getsize(full_p))
+            except OSError:
+                sz = 0
+            fname = os.path.basename(rel_posix)
+            total_files += 1
+            total_bytes += sz
+            if rel_posix.startswith('sources/'):
+                cat = 'sources'
+            elif rel_posix.startswith('exports/'):
+                cat = 'exports'
+            elif rel_posix.startswith('cache/') and '/' not in rel_posix[6:] and (re_bridge.match(fname) or fname.startswith('.tmp_bridge_')):
+                cat = 'ai_morph'
+            elif rel_posix.startswith('cache/'):
+                cat = 'cache'
+            else:
+                cat = 'metadata'
+            buckets[cat]['items'].append({
+                'name': fname,
+                'relPath': rel_posix,
+                'sizeBytes': sz,
+                'detail': rel_posix if '/' in rel_posix else '',
+            })
+
+        groups = []
+        for k in ('sources', 'exports', 'ai_morph', 'cache', 'metadata'):
+            items = buckets[k]['items']
+            if not items:
+                continue
+            groups.append({
+                'key': k,
+                'label': buckets[k]['label'],
+                'count': len(items),
+                'bytes': sum(i['sizeBytes'] for i in items),
+                'items': items,
+            })
+        return {
+            'projectId': paths_obj['id'],
+            'projectName': proj_name,
+            'totalFiles': total_files,
+            'totalBytes': total_bytes,
+            'linkedSourcesCount': linked_count,
+            'groups': groups,
+        }
+
+    def _analyze_project_clean_targets(self, paths_obj, project):
+        root_real = os.path.realpath(paths_obj['root'])
+        sources_dir = paths_obj['sourcesDir']
+        cache_dir = paths_obj['cacheDir']
+        chunks_dir = paths_obj['exportChunksDir']
+        text_dir = paths_obj.get('textAssetsDir')
+        exports_dir = paths_obj['exportsDir']
+
+        used_ids = collect_used_source_ids(project)
+        sources_list = project.get('sources') if isinstance(project.get('sources'), list) else []
+        used_disk_paths = set()
+        for s in sources_list:
+            if not isinstance(s, dict):
+                continue
+            if s.get('id') in used_ids and s.get('path'):
+                try:
+                    used_disk_paths.add(os.path.realpath(str(s['path'])))
+                except OSError:
+                    pass
+
+        files_to_delete_map = {}
+
+        def _queue_file(full_p):
+            if not full_p:
+                return 0
+            try:
+                rp = os.path.realpath(str(full_p))
+            except OSError:
+                return 0
+            if not rp.startswith(root_real + os.sep):
+                return 0
+            if os.path.islink(full_p) or not os.path.isfile(rp):
+                return 0
+            try:
+                sz = int(os.path.getsize(rp))
+            except OSError:
+                sz = 0
+            files_to_delete_map[rp] = sz
+            return sz
+
+        unused_source_ids = set()
+        buckets = {
+            'unused_sources': {'key': 'unused_sources', 'label': 'Unused Sources', 'items': []},
+            'ai_morph': {'key': 'ai_morph', 'label': 'Removed AI Morph Bridges', 'items': []},
+            'exports': {'key': 'exports', 'label': 'Exported Earlier Videos', 'items': []},
+            'cache': {'key': 'cache', 'label': 'Stale Cache & Temp Files', 'items': []},
+        }
+
+        # 1. Unused sources in project['sources']
+        for s in sources_list:
+            if not isinstance(s, dict):
+                continue
+            sid = s.get('id')
+            if not sid or sid in used_ids:
+                continue
+            unused_source_ids.add(sid)
+            sname = str(s.get('name') or sid)
+            sp = str(s.get('path') or '').strip()
+            rp = ''
+            is_inside = False
+            if sp:
+                try:
+                    rp = os.path.realpath(sp)
+                    is_inside = rp.startswith(root_real + os.sep)
+                except OSError:
+                    is_inside = False
+            if is_inside and rp and rp not in used_disk_paths and os.path.isfile(rp):
+                sz = _queue_file(rp)
+                buckets['unused_sources']['items'].append({
+                    'name': sname,
+                    'relPath': os.path.relpath(rp, root_real).replace('\\', '/'),
+                    'sizeBytes': sz,
+                    'detail': 'Copied in project (will be deleted)',
+                })
+            elif not is_inside and sp:
+                buckets['unused_sources']['items'].append({
+                    'name': sname,
+                    'relPath': '',
+                    'sizeBytes': 0,
+                    'detail': 'Linked file (removed from Sources only; disk file kept)',
+                })
+            else:
+                buckets['unused_sources']['items'].append({
+                    'name': sname,
+                    'relPath': '',
+                    'sizeBytes': 0,
+                    'detail': 'Missing / shared file (removed from Sources list)',
+                })
+
+        # 1b. Orphaned files in sources/
+        if os.path.isdir(sources_dir):
+            for rel_posix, full_p in _iter_regular_rel_files(sources_dir):
+                try:
+                    rp = os.path.realpath(full_p)
+                except OSError:
+                    continue
+                if rp in used_disk_paths or rp in files_to_delete_map:
+                    continue
+                sz = _queue_file(rp)
+                buckets['unused_sources']['items'].append({
+                    'name': os.path.basename(rel_posix),
+                    'relPath': 'sources/' + rel_posix,
+                    'sizeBytes': sz,
+                    'detail': 'Orphaned file in sources/',
+                })
+
+        # 2. Active vs removed AI Morph bridges in cache/
+        t1 = (project.get('tracks') or {}).get('track1') or []
+        valid_pairs = set()
+        for i in range(max(0, len(t1) - 1)):
+            a, b = t1[i], t1[i + 1]
+            if isinstance(a, dict) and isinstance(b, dict) and a.get('id') and b.get('id'):
+                valid_pairs.add((a['id'], b['id']))
+        active_bridge_hashes = set()
+        for t in (project.get('transitions') or []):
+            if not isinstance(t, dict) or t.get('type') != 'ai_morph':
+                continue
+            if (t.get('fromClipId'), t.get('toClipId')) not in valid_pairs:
+                continue
+            bh = str(t.get('bridgeHash') or '').strip().lower()
+            if bh:
+                active_bridge_hashes.add(bh)
+
+        re_bridge = re.compile(r'^bridge_([0-9a-fA-F]{8,64})(?:\.mp4|_preview\.jpg|\.json)$')
+        re_src_cache = re.compile(r'^(src_[a-zA-Z0-9_-]+?)(?:_rev_|_48fps_|_thumb|_peaks|\.)')
+        if os.path.isdir(cache_dir):
+            for fname in sorted(os.listdir(cache_dir)):
+                if fname == '.DS_Store' or fname.startswith('._'):
+                    continue
+                full_p = os.path.join(cache_dir, fname)
+                if os.path.islink(full_p) or not os.path.isfile(full_p):
+                    continue
+                bm = re_bridge.match(fname)
+                if bm:
+                    if bm.group(1).lower() not in active_bridge_hashes:
+                        sz = _queue_file(full_p)
+                        buckets['ai_morph']['items'].append({
+                            'name': fname,
+                            'relPath': 'cache/' + fname,
+                            'sizeBytes': sz,
+                            'detail': 'Removed from timeline',
+                        })
+                    continue
+                if fname.startswith('.tmp_bridge_'):
+                    sz = _queue_file(full_p)
+                    buckets['ai_morph']['items'].append({
+                        'name': fname,
+                        'relPath': 'cache/' + fname,
+                        'sizeBytes': sz,
+                        'detail': 'Temporary bridge file',
+                    })
+                    continue
+                # Stale cache files belonging to unused or removed sources
+                is_unused_src_cache = any(fname.startswith(uid + '_') or fname.startswith(uid + '.') for uid in unused_source_ids)
+                if not is_unused_src_cache:
+                    sm = re_src_cache.match(fname)
+                    if sm and sm.group(1) not in used_ids:
+                        is_unused_src_cache = True
+                if is_unused_src_cache:
+                    sz = _queue_file(full_p)
+                    buckets['cache']['items'].append({
+                        'name': fname,
+                        'relPath': 'cache/' + fname,
+                        'sizeBytes': sz,
+                        'detail': 'Cache for unused source',
+                    })
+
+        # 3. Exported earlier videos in exports/
+        if os.path.isdir(exports_dir):
+            for rel_posix, full_p in _iter_regular_rel_files(exports_dir):
+                sz = _queue_file(full_p)
+                buckets['exports']['items'].append({
+                    'name': os.path.basename(rel_posix),
+                    'relPath': 'exports/' + rel_posix,
+                    'sizeBytes': sz,
+                    'detail': 'Previously exported video',
+                })
+
+        # 4. Stale export chunks
+        if os.path.isdir(chunks_dir):
+            for rel_posix, full_p in _iter_regular_rel_files(chunks_dir):
+                sz = _queue_file(full_p)
+                buckets['cache']['items'].append({
+                    'name': os.path.basename(rel_posix),
+                    'relPath': 'cache/export_chunks/' + rel_posix,
+                    'sizeBytes': sz,
+                    'detail': 'Cached export chunk',
+                })
+
+        # 5. Unused baked text overlay assets
+        active_text_hashes = set()
+        active_text_basenames = set()
+        for tc in (project.get('texts') or []):
+            if not isinstance(tc, dict):
+                continue
+            ah = str(tc.get('assetHash') or '').strip().lower()
+            if ah:
+                active_text_hashes.add(ah)
+            ap = str(tc.get('assetPath') or '').strip()
+            if ap:
+                active_text_basenames.add(os.path.basename(ap))
+        if text_dir and os.path.isdir(text_dir):
+            for rel_posix, full_p in _iter_regular_rel_files(text_dir):
+                fname = os.path.basename(rel_posix)
+                stem = os.path.splitext(fname)[0].lower()
+                if stem in active_text_hashes or fname in active_text_basenames:
+                    continue
+                sz = _queue_file(full_p)
+                buckets['cache']['items'].append({
+                    'name': fname,
+                    'relPath': 'cache/text_assets/' + rel_posix,
+                    'sizeBytes': sz,
+                    'detail': 'Unused text overlay asset',
+                })
+
+        groups = []
+        total_items = 0
+        for k in ('unused_sources', 'ai_morph', 'exports', 'cache'):
+            items = buckets[k]['items']
+            if not items:
+                continue
+            total_items += len(items)
+            groups.append({
+                'key': k,
+                'label': buckets[k]['label'],
+                'count': len(items),
+                'bytes': sum(i['sizeBytes'] for i in items),
+                'items': items,
+            })
+
+        total_bytes = sum(files_to_delete_map.values())
+        return {
+            'projectId': paths_obj['id'],
+            'projectName': project.get('name') or paths_obj['id'],
+            'totalItems': total_items,
+            'totalFiles': len(files_to_delete_map),
+            'totalBytes': total_bytes,
+            'groups': groups,
+            'unusedSourceIds': unused_source_ids,
+            'filesToDelete': sorted(files_to_delete_map.keys()),
+        }
+
+    def _handle_project_delete_preview(self, proj_id, head_only=False):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            return self.send_json(400, {'error': 'Invalid project id'}, head_only=head_only)
+        if not os.path.exists(paths_obj['root']):
+            return self.send_json(404, {'error': 'Project not found'}, head_only=head_only)
+        try:
+            preview = self._build_project_delete_preview(paths_obj)
+            return self.send_json(200, preview, head_only=head_only)
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)}, head_only=head_only)
+
+    def _handle_project_clean_preview(self, proj_id, head_only=False):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            return self.send_json(400, {'error': 'Invalid project id'}, head_only=head_only)
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'}, head_only=head_only)
+            normalize_project_data(project)
+            analysis = self._analyze_project_clean_targets(paths_obj, project)
+            pub = {k: v for k, v in analysis.items() if k not in ('unusedSourceIds', 'filesToDelete')}
+            return self.send_json(200, pub, head_only=head_only)
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)}, head_only=head_only)
+
+    def _handle_clean_project(self, proj_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+        try:
+            body = self.read_json_body()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        if str(body.get('confirm') or '').strip().lower() != 'clean':
+            return self.send_json(400, {'error': 'Type "clean" to confirm deleting unused project files.'})
+
+        for ej in list(export_jobs.values()):
+            if isinstance(ej, dict) and ej.get('projectId') == proj_id and ej.get('status') in ('running', 'cancelling'):
+                return self.send_json(409, {'error': 'Cannot clean project while an export is running.'})
+
+        try:
+            with project_write_lock:
+                project = read_project_json(paths_obj)
+                if not project:
+                    return self.send_json(404, {'error': 'Project not found'})
+                normalize_project_data(project)
+                analysis = self._analyze_project_clean_targets(paths_obj, project)
+                root_real = os.path.realpath(paths_obj['root'])
+                deleted_count = 0
+                freed_bytes = 0
+                for fp in analysis['filesToDelete']:
+                    try:
+                        rp = os.path.realpath(fp)
+                        if not rp.startswith(root_real + os.sep) or os.path.islink(fp) or not os.path.isfile(rp):
+                            continue
+                        sz = int(os.path.getsize(rp))
+                        os.unlink(rp)
+                        deleted_count += 1
+                        freed_bytes += sz
+                    except OSError:
+                        pass
+
+                unused_ids = analysis['unusedSourceIds']
+                orig_sources = project.get('sources') if isinstance(project.get('sources'), list) else []
+                next_sources = [s for s in orig_sources if isinstance(s, dict) and s.get('id') not in unused_ids]
+                removed_sources_count = len(orig_sources) - len(next_sources)
+                if removed_sources_count > 0:
+                    project['sources'] = next_sources
+                    project['updatedAt'] = iso_now()
+                    write_project_json_atomic(paths_obj, project)
+                verify_project_sources(project, paths_obj)
+                return self.send_json(200, {
+                    'ok': True,
+                    'deletedFilesCount': deleted_count,
+                    'removedSourcesCount': removed_sources_count,
+                    'freedBytes': freed_bytes,
+                    'project': project,
+                })
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
 

@@ -7096,3 +7096,222 @@ body.is-fullscreen .text-inspector-panel {
   gap: 6px;
   margin-top: 2px;
 }
+
+/* Sources Header Clean Button & Danger Confirmation Modals (v1.12.0) */
+.sources-clean-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px;
+  margin-left: 2px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+
+.sources-clean-btn .material-symbols-rounded {
+  font-size: 13.5px;
+}
+
+.sources-clean-btn:hover:not(:disabled) {
+  background: var(--accent-red-soft);
+  border-color: var(--accent-red);
+  color: var(--accent-red);
+}
+
+.modal-backdrop-danger {
+  z-index: 1320;
+}
+
+.danger-modal-card {
+  width: min(520px, 92vw);
+}
+
+.danger-title-icon {
+  color: var(--accent-red);
+}
+
+.danger-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.danger-summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--accent-red-soft);
+  border: 1px solid rgba(217, 48, 37, 0.3);
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.danger-target-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.danger-summary-meta {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent-red);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.danger-linked-note {
+  font-size: 11.5px;
+  line-height: 1.4;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--accent-blue-soft);
+  border: 1px solid rgba(26, 115, 232, 0.3);
+  color: var(--text-primary);
+}
+
+.danger-assets-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.danger-asset-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.danger-asset-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 2px 4px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.danger-asset-group-meta {
+  font-family: "Google Sans Mono", ui-monospace, monospace;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.danger-asset-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+}
+
+.danger-asset-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.danger-asset-name {
+  color: var(--text-primary);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.danger-asset-detail {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.danger-asset-size {
+  font-family: "Google Sans Mono", ui-monospace, monospace;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  padding-top: 1px;
+}
+
+.danger-empty-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 12px;
+  border-radius: 8px;
+  background: var(--accent-green-soft);
+  border: 1px solid rgba(30, 142, 62, 0.35);
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.danger-empty-state .material-symbols-rounded {
+  font-size: 20px;
+  color: var(--accent-green);
+  flex-shrink: 0;
+}
+
+.danger-confirm-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.danger-confirm-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.danger-confirm-label code {
+  font-family: "Google Sans Mono", ui-monospace, monospace;
+  font-weight: 700;
+  color: var(--accent-red);
+  background: var(--accent-red-soft);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.danger-confirm-input {
+  width: 100%;
+  height: 34px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: "Google Sans Mono", ui-monospace, monospace;
+  font-size: 13px;
+  outline: none;
+}
+
+.danger-confirm-input:focus {
+  border-color: var(--accent-red);
+}

@@ -305,6 +305,10 @@
     activeSplitZone: 'shad',
     cgGroupsOpen: null,
     pendingLutDelete: null,
+    pendingDeleteProject: null,
+    pendingCleanPreview: null,
+    deleteProjectBusy: false,
+    cleanProjectBusy: false,
     lutRenderer: null,
     lastVignetteKey: '',
     autoMatchBusy: false,
@@ -375,7 +379,26 @@
     exportHistoryBtn: document.getElementById('exportHistoryBtn'),
 
     sourceCountPill: document.getElementById('sourceCountPill'),
+    cleanProjectBtn: document.getElementById('cleanProjectBtn'),
     verifySourcesBtn: document.getElementById('verifySourcesBtn'),
+    deleteProjectModal: document.getElementById('deleteProjectModal'),
+    closeDeleteProjectModalBtn: document.getElementById('closeDeleteProjectModalBtn'),
+    cancelDeleteProjectBtn: document.getElementById('cancelDeleteProjectBtn'),
+    confirmDeleteProjectBtn: document.getElementById('confirmDeleteProjectBtn'),
+    deleteProjectTargetName: document.getElementById('deleteProjectTargetName'),
+    deleteProjectSummaryMeta: document.getElementById('deleteProjectSummaryMeta'),
+    deleteProjectLinkedNote: document.getElementById('deleteProjectLinkedNote'),
+    deleteProjectAssetsList: document.getElementById('deleteProjectAssetsList'),
+    deleteProjectConfirmInput: document.getElementById('deleteProjectConfirmInput'),
+    cleanProjectModal: document.getElementById('cleanProjectModal'),
+    closeCleanProjectModalBtn: document.getElementById('closeCleanProjectModalBtn'),
+    cancelCleanProjectBtn: document.getElementById('cancelCleanProjectBtn'),
+    confirmCleanProjectBtn: document.getElementById('confirmCleanProjectBtn'),
+    cleanProjectSummaryMeta: document.getElementById('cleanProjectSummaryMeta'),
+    cleanProjectAssetsList: document.getElementById('cleanProjectAssetsList'),
+    cleanProjectEmptyState: document.getElementById('cleanProjectEmptyState'),
+    cleanProjectConfirmBlock: document.getElementById('cleanProjectConfirmBlock'),
+    cleanProjectConfirmInput: document.getElementById('cleanProjectConfirmInput'),
     addFromDiskBtn: document.getElementById('addFromDiskBtn'),
     sourcesSearchInput: document.getElementById('sourcesSearchInput'),
     sourcesSearchClearBtn: document.getElementById('sourcesSearchClearBtn'),
@@ -4344,26 +4367,226 @@
       delBtn.title = 'Delete Project';
       delBtn.style.color = 'var(--accent-red)';
       delBtn.innerHTML = '<span class="material-symbols-rounded">delete</span>';
-      delBtn.onclick = async () => {
-        if (!window.confirm(`Delete project "${proj.name}" permanently?`)) return;
-        try {
-          await apiJson(`/api/projects/${proj.id}`, { method: 'DELETE' });
-          if (state.project?.id === proj.id) {
-            state.project = null;
-            el.activeProjectName.textContent = 'No Project';
-          }
-          await refreshProjectsModalList();
-          if (!state.project && state.projectsList.length > 0) {
-            await loadProject(state.projectsList[0].id);
-          }
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
-      };
+      delBtn.onclick = () => openDeleteProjectModal(proj);
 
       actions.append(fpsIcon, openBtn, addToProjBtn, statusActionBtn, dupBtn, zipBtn, renameBtn, delBtn);
       row.append(header, metaLine, tagsLine, actions);
       el.projectsList.appendChild(row);
+    }
+  }
+
+  function renderDangerAssetGroups(containerEl, groups) {
+    if (!containerEl) return;
+    if (!Array.isArray(groups) || groups.length === 0) {
+      containerEl.innerHTML = '';
+      return;
+    }
+    containerEl.innerHTML = groups
+      .map((g) => {
+        const rowsHtml = (g.items || [])
+          .map((it) => {
+            const name = escapeHtml(it.name || it.relPath || 'File');
+            const detail = it.detail ? `<span class="danger-asset-detail" title="${escapeHtml(it.detail)}">${escapeHtml(it.detail)}</span>` : '';
+            const sz = Number(it.sizeBytes) > 0 ? formatBytes(Number(it.sizeBytes)) : '—';
+            return `<div class="danger-asset-row">
+              <div class="danger-asset-info">
+                <span class="danger-asset-name" title="${name}">${name}</span>
+                ${detail}
+              </div>
+              <span class="danger-asset-size">${sz}</span>
+            </div>`;
+          })
+          .join('');
+        const gBytes = Number(g.bytes) > 0 ? ` • ${formatBytes(Number(g.bytes))}` : '';
+        return `<div class="danger-asset-group">
+          <div class="danger-asset-group-head">
+            <span>${escapeHtml(g.label || g.key)}</span>
+            <span class="danger-asset-group-meta">${g.count || 0} item${g.count === 1 ? '' : 's'}${gBytes}</span>
+          </div>
+          ${rowsHtml}
+        </div>`;
+      })
+      .join('');
+  }
+
+  function closeDeleteProjectModal() {
+    state.pendingDeleteProject = null;
+    state.deleteProjectBusy = false;
+    if (el.deleteProjectModal) el.deleteProjectModal.classList.add('hidden');
+    if (el.deleteProjectConfirmInput) el.deleteProjectConfirmInput.value = '';
+    if (el.confirmDeleteProjectBtn) el.confirmDeleteProjectBtn.disabled = true;
+  }
+
+  function syncDeleteProjectConfirmBtn() {
+    if (!el.confirmDeleteProjectBtn || !el.deleteProjectConfirmInput) return;
+    const ok = !state.deleteProjectBusy && Boolean(state.pendingDeleteProject) &&
+      el.deleteProjectConfirmInput.value.trim().toLowerCase() === 'delete';
+    el.confirmDeleteProjectBtn.disabled = !ok;
+  }
+
+  async function openDeleteProjectModal(proj) {
+    if (!proj || !el.deleteProjectModal) return;
+    state.pendingDeleteProject = proj;
+    state.deleteProjectBusy = false;
+    if (el.deleteProjectTargetName) el.deleteProjectTargetName.textContent = proj.name || proj.id;
+    if (el.deleteProjectSummaryMeta) el.deleteProjectSummaryMeta.textContent = 'Scanning project files...';
+    if (el.deleteProjectLinkedNote) el.deleteProjectLinkedNote.classList.add('hidden');
+    if (el.deleteProjectAssetsList) el.deleteProjectAssetsList.innerHTML = '<div class="empty-hint">Loading file list...</div>';
+    if (el.deleteProjectConfirmInput) el.deleteProjectConfirmInput.value = '';
+    if (el.confirmDeleteProjectBtn) el.confirmDeleteProjectBtn.disabled = true;
+    el.deleteProjectModal.classList.remove('hidden');
+    setTimeout(() => el.deleteProjectConfirmInput?.focus(), 30);
+
+    try {
+      const preview = await apiJson(`/api/projects/${encodeURIComponent(proj.id)}/delete-preview`);
+      if (!state.pendingDeleteProject || state.pendingDeleteProject.id !== proj.id) return;
+      if (el.deleteProjectTargetName) el.deleteProjectTargetName.textContent = preview.projectName || proj.name;
+      if (el.deleteProjectSummaryMeta) {
+        el.deleteProjectSummaryMeta.textContent = `${preview.totalFiles || 0} file${preview.totalFiles === 1 ? '' : 's'} • ${formatBytes(preview.totalBytes || 0)}`;
+      }
+      if (el.deleteProjectLinkedNote) {
+        const lc = Number(preview.linkedSourcesCount) || 0;
+        if (lc > 0) {
+          el.deleteProjectLinkedNote.textContent = `${lc} external linked source file${lc === 1 ? '' : 's'} outside this project folder will NOT be deleted from disk.`;
+          el.deleteProjectLinkedNote.classList.remove('hidden');
+        } else {
+          el.deleteProjectLinkedNote.classList.add('hidden');
+        }
+      }
+      renderDangerAssetGroups(el.deleteProjectAssetsList, preview.groups || []);
+      syncDeleteProjectConfirmBtn();
+    } catch (err) {
+      if (el.deleteProjectSummaryMeta) el.deleteProjectSummaryMeta.textContent = 'Preview unavailable';
+      if (el.deleteProjectAssetsList) {
+        el.deleteProjectAssetsList.innerHTML = `<div class="empty-hint">Could not list files: ${escapeHtml(err.message)}</div>`;
+      }
+    }
+  }
+
+  async function executeDeleteProject() {
+    const proj = state.pendingDeleteProject;
+    if (!proj || state.deleteProjectBusy) return;
+    if (!el.deleteProjectConfirmInput || el.deleteProjectConfirmInput.value.trim().toLowerCase() !== 'delete') return;
+    state.deleteProjectBusy = true;
+    syncDeleteProjectConfirmBtn();
+    try {
+      await apiJson(`/api/projects/${encodeURIComponent(proj.id)}`, { method: 'DELETE' });
+      const wasActive = state.project?.id === proj.id;
+      closeDeleteProjectModal();
+      if (wasActive) {
+        state.project = null;
+        el.activeProjectName.textContent = 'No Project';
+      }
+      await refreshProjectsModalList();
+      if (!state.project && state.projectsList.length > 0) {
+        await loadProject(state.projectsList[0].id);
+      }
+      showToast(`Deleted project "${proj.name}"`, 'info');
+    } catch (err) {
+      state.deleteProjectBusy = false;
+      syncDeleteProjectConfirmBtn();
+      showToast(err.message, 'error');
+    }
+  }
+
+  function closeCleanProjectModal() {
+    state.pendingCleanPreview = null;
+    state.cleanProjectBusy = false;
+    if (el.cleanProjectModal) el.cleanProjectModal.classList.add('hidden');
+    if (el.cleanProjectConfirmInput) el.cleanProjectConfirmInput.value = '';
+    if (el.confirmCleanProjectBtn) el.confirmCleanProjectBtn.disabled = true;
+  }
+
+  function syncCleanProjectConfirmBtn() {
+    if (!el.confirmCleanProjectBtn || !el.cleanProjectConfirmInput) return;
+    const hasItems = Boolean(state.pendingCleanPreview && state.pendingCleanPreview.totalItems > 0);
+    const ok = !state.cleanProjectBusy && hasItems &&
+      el.cleanProjectConfirmInput.value.trim().toLowerCase() === 'clean';
+    el.confirmCleanProjectBtn.disabled = !ok;
+  }
+
+  async function openCleanProjectModal() {
+    if (!state.project || !el.cleanProjectModal) return;
+    state.pendingCleanPreview = null;
+    state.cleanProjectBusy = false;
+    if (el.cleanProjectSummaryMeta) el.cleanProjectSummaryMeta.textContent = 'Scanning unused assets...';
+    if (el.cleanProjectEmptyState) el.cleanProjectEmptyState.classList.add('hidden');
+    if (el.cleanProjectConfirmBlock) el.cleanProjectConfirmBlock.classList.add('hidden');
+    if (el.cleanProjectAssetsList) {
+      el.cleanProjectAssetsList.classList.remove('hidden');
+      el.cleanProjectAssetsList.innerHTML = '<div class="empty-hint">Scanning sources, AI Morph bridges, cache &amp; exports...</div>';
+    }
+    if (el.cleanProjectConfirmInput) el.cleanProjectConfirmInput.value = '';
+    if (el.confirmCleanProjectBtn) el.confirmCleanProjectBtn.disabled = true;
+    el.cleanProjectModal.classList.remove('hidden');
+
+    try {
+      await flushProjectSaveNow();
+      const preview = await apiJson(`/api/projects/${encodeURIComponent(state.project.id)}/clean-preview`);
+      state.pendingCleanPreview = preview;
+      const totalItems = Number(preview.totalItems) || 0;
+      const totalFiles = Number(preview.totalFiles) || 0;
+      if (el.cleanProjectSummaryMeta) {
+        el.cleanProjectSummaryMeta.textContent = totalItems === 0
+          ? 'Already clean'
+          : `${totalItems} item${totalItems === 1 ? '' : 's'} (${totalFiles} file${totalFiles === 1 ? '' : 's'}) • ${formatBytes(preview.totalBytes || 0)}`;
+      }
+      if (totalItems === 0) {
+        if (el.cleanProjectAssetsList) el.cleanProjectAssetsList.classList.add('hidden');
+        if (el.cleanProjectConfirmBlock) el.cleanProjectConfirmBlock.classList.add('hidden');
+        if (el.cleanProjectEmptyState) el.cleanProjectEmptyState.classList.remove('hidden');
+      } else {
+        if (el.cleanProjectEmptyState) el.cleanProjectEmptyState.classList.add('hidden');
+        if (el.cleanProjectAssetsList) el.cleanProjectAssetsList.classList.remove('hidden');
+        renderDangerAssetGroups(el.cleanProjectAssetsList, preview.groups || []);
+        if (el.cleanProjectConfirmBlock) el.cleanProjectConfirmBlock.classList.remove('hidden');
+        setTimeout(() => el.cleanProjectConfirmInput?.focus(), 30);
+      }
+      syncCleanProjectConfirmBtn();
+    } catch (err) {
+      if (el.cleanProjectSummaryMeta) el.cleanProjectSummaryMeta.textContent = 'Scan failed';
+      if (el.cleanProjectAssetsList) {
+        el.cleanProjectAssetsList.innerHTML = `<div class="empty-hint">Could not scan project: ${escapeHtml(err.message)}</div>`;
+      }
+    }
+  }
+
+  async function executeCleanProject() {
+    if (!state.project || state.cleanProjectBusy || !state.pendingCleanPreview) return;
+    if (!el.cleanProjectConfirmInput || el.cleanProjectConfirmInput.value.trim().toLowerCase() !== 'clean') return;
+    state.cleanProjectBusy = true;
+    syncCleanProjectConfirmBtn();
+    try {
+      const res = await apiJson(`/api/projects/${encodeURIComponent(state.project.id)}/clean`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: 'clean' }),
+      });
+      if (res && res.project) {
+        state.project = normalizeProjectModel(res.project);
+      }
+      // Drop cached preview sprites for removed AI Morph bridges
+      const activeHashes = new Set(
+        (state.project?.transitions || [])
+          .filter((t) => t && t.type === 'ai_morph' && t.bridgeHash)
+          .map((t) => String(t.bridgeHash))
+      );
+      for (const h of Array.from(state.bridgePreviewCache.keys())) {
+        if (!activeHashes.has(h)) state.bridgePreviewCache.delete(h);
+      }
+      state.exportHistoryItems = [];
+      closeCleanProjectModal();
+      renderSourcesList();
+      renderTimelineAndInspector();
+      syncPreviewAtCurrentFrame();
+      const df = Number(res?.deletedFilesCount) || 0;
+      const rs = Number(res?.removedSourcesCount) || 0;
+      const fb = formatBytes(Number(res?.freedBytes) || 0);
+      showToast(`Cleaned ${df} file${df === 1 ? '' : 's'}${rs > 0 ? ` and ${rs} unused source${rs === 1 ? '' : 's'}` : ''} — freed ${fb}`, 'success');
+    } catch (err) {
+      state.cleanProjectBusy = false;
+      syncCleanProjectConfirmBtn();
+      showToast(err.message, 'error');
     }
   }
 
@@ -19127,6 +19350,41 @@
     });
 
     el.addFromDiskBtn.onclick = () => openFsBrowser('link');
+    if (el.cleanProjectBtn) el.cleanProjectBtn.onclick = openCleanProjectModal;
+    if (el.closeDeleteProjectModalBtn) el.closeDeleteProjectModalBtn.onclick = closeDeleteProjectModal;
+    if (el.cancelDeleteProjectBtn) el.cancelDeleteProjectBtn.onclick = closeDeleteProjectModal;
+    if (el.confirmDeleteProjectBtn) el.confirmDeleteProjectBtn.onclick = executeDeleteProject;
+    if (el.deleteProjectConfirmInput) {
+      el.deleteProjectConfirmInput.addEventListener('input', syncDeleteProjectConfirmBtn);
+      el.deleteProjectConfirmInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' && !el.confirmDeleteProjectBtn?.disabled) {
+          ev.preventDefault();
+          executeDeleteProject();
+        }
+      });
+    }
+    if (el.deleteProjectModal) {
+      el.deleteProjectModal.addEventListener('mousedown', (ev) => {
+        if (ev.target === el.deleteProjectModal) closeDeleteProjectModal();
+      });
+    }
+    if (el.closeCleanProjectModalBtn) el.closeCleanProjectModalBtn.onclick = closeCleanProjectModal;
+    if (el.cancelCleanProjectBtn) el.cancelCleanProjectBtn.onclick = closeCleanProjectModal;
+    if (el.confirmCleanProjectBtn) el.confirmCleanProjectBtn.onclick = executeCleanProject;
+    if (el.cleanProjectConfirmInput) {
+      el.cleanProjectConfirmInput.addEventListener('input', syncCleanProjectConfirmBtn);
+      el.cleanProjectConfirmInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' && !el.confirmCleanProjectBtn?.disabled) {
+          ev.preventDefault();
+          executeCleanProject();
+        }
+      });
+    }
+    if (el.cleanProjectModal) {
+      el.cleanProjectModal.addEventListener('mousedown', (ev) => {
+        if (ev.target === el.cleanProjectModal) closeCleanProjectModal();
+      });
+    }
     el.verifySourcesBtn.onclick = async () => {
       if (!state.project) return;
       try {
@@ -21835,6 +22093,14 @@
         return; // Ignore timeline editing hotkeys while in full screen
       }
 
+      if (e.key === 'Escape' && el.deleteProjectModal && !el.deleteProjectModal.classList.contains('hidden')) {
+        closeDeleteProjectModal();
+        return;
+      }
+      if (e.key === 'Escape' && el.cleanProjectModal && !el.cleanProjectModal.classList.contains('hidden')) {
+        closeCleanProjectModal();
+        return;
+      }
       if (e.key === 'Escape' && el.aiMorphSetupModal && !el.aiMorphSetupModal.classList.contains('hidden')) {
         closeAiMorphSetupModal();
         return;

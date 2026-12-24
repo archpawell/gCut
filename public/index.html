@@ -12,7 +12,7 @@
     rel="stylesheet"
   />
   <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261222f" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=20261225a" />
+  <link rel="stylesheet" href="/styles.css?v=20261225b" />
 </head>
 <body>
   <!-- Startup Loading Splash (#8) -->
@@ -40,7 +40,7 @@
           <img id="brandLogoImg" src="/LOGO_B.png?v=20261224a" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.11.0</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.12.0</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -127,6 +127,10 @@
             <span class="material-symbols-rounded">perm_media</span>
             <h2>Sources</h2>
             <span id="sourceCountPill" class="count-pill">0</span>
+            <button id="cleanProjectBtn" type="button" class="btn btn-outlined btn-xs sources-clean-btn" title="Clean unused sources, removed AI Morph bridges, stale cache &amp; exported videos">
+              <span class="material-symbols-rounded">layers_clear</span>
+              <span>Clean</span>
+            </button>
           </div>
           <div class="panel-actions">
             <button id="verifySourcesBtn" class="icon-btn icon-btn-sm" data-tooltip="Verify source files" aria-label="Verify source files">
@@ -2764,7 +2768,82 @@
     </div>
   </div>
 
+  <!-- Delete Project Confirmation Modal (Type "delete") -->
+  <div id="deleteProjectModal" class="modal-backdrop modal-backdrop-danger hidden" role="dialog" aria-modal="true" aria-labelledby="deleteProjectModalTitle">
+    <div class="modal-card danger-modal-card">
+      <div class="modal-header">
+        <div class="modal-title-row">
+          <span class="material-symbols-rounded danger-title-icon">warning</span>
+          <h3 id="deleteProjectModalTitle">Delete Project Permanently</h3>
+        </div>
+        <button id="closeDeleteProjectModalBtn" type="button" class="icon-btn icon-btn-sm" title="Cancel">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+      <div class="modal-body danger-modal-body">
+        <div class="danger-summary-bar">
+          <strong id="deleteProjectTargetName" class="danger-target-name">Project</strong>
+          <span id="deleteProjectSummaryMeta" class="danger-summary-meta">Scanning project files...</span>
+        </div>
+        <div id="deleteProjectLinkedNote" class="danger-linked-note hidden"></div>
+        <div id="deleteProjectAssetsList" class="danger-assets-list"></div>
+        <div class="danger-confirm-box">
+          <label for="deleteProjectConfirmInput" class="danger-confirm-label">
+            Type <code>delete</code> below to permanently delete this project and all listed files:
+          </label>
+          <input id="deleteProjectConfirmInput" type="text" class="input-text danger-confirm-input" placeholder="Type delete" autocomplete="off" spellcheck="false" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="cancelDeleteProjectBtn" type="button" class="btn btn-outlined">Cancel</button>
+        <button id="confirmDeleteProjectBtn" type="button" class="btn btn-danger" disabled>
+          <span class="material-symbols-rounded">delete</span>
+          <span>Delete Project</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Clean Unused Project Files Modal (Type "clean") -->
+  <div id="cleanProjectModal" class="modal-backdrop modal-backdrop-danger hidden" role="dialog" aria-modal="true" aria-labelledby="cleanProjectModalTitle">
+    <div class="modal-card danger-modal-card">
+      <div class="modal-header">
+        <div class="modal-title-row">
+          <span class="material-symbols-rounded danger-title-icon">layers_clear</span>
+          <h3 id="cleanProjectModalTitle">Clean Unused Project Files</h3>
+        </div>
+        <button id="closeCleanProjectModalBtn" type="button" class="icon-btn icon-btn-sm" title="Close">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+      <div class="modal-body danger-modal-body">
+        <div class="danger-summary-bar">
+          <strong>Unused &amp; Exported Files</strong>
+          <span id="cleanProjectSummaryMeta" class="danger-summary-meta">Scanning unused assets...</span>
+        </div>
+        <div id="cleanProjectEmptyState" class="danger-empty-state hidden">
+          <span class="material-symbols-rounded">verified</span>
+          <span>Everything in this project is in use — no unused sources, removed AI Morph bridges, stale cache, or exported videos found.</span>
+        </div>
+        <div id="cleanProjectAssetsList" class="danger-assets-list"></div>
+        <div id="cleanProjectConfirmBlock" class="danger-confirm-box hidden">
+          <label for="cleanProjectConfirmInput" class="danger-confirm-label">
+            Type <code>clean</code> below to permanently delete these unused files:
+          </label>
+          <input id="cleanProjectConfirmInput" type="text" class="input-text danger-confirm-input" placeholder="Type clean" autocomplete="off" spellcheck="false" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="cancelCleanProjectBtn" type="button" class="btn btn-outlined">Cancel</button>
+        <button id="confirmCleanProjectBtn" type="button" class="btn btn-danger" disabled>
+          <span class="material-symbols-rounded">layers_clear</span>
+          <span>Clean Files</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <script src="/text-renderer.js?v=20261224a"></script>
-  <script src="/app.js?v=20261225a"></script>
+  <script src="/app.js?v=20261225b"></script>
 </body>
 </html>
