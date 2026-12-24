@@ -87,6 +87,10 @@
       transformStr: '',
       filterStr: '',
       svgValuesStr: '',
+      toneRStr: '',
+      toneGStr: '',
+      toneBStr: '',
+      sharpenStr: '',
       playPending: false,
       loadToken,
       frameReady: false,
@@ -295,6 +299,15 @@
     fullscreenHudTimer: null,
     cgPreDragSnapshot: null,
     lastRenderedColorClipId: null,
+    customLuts: [],
+    parsedLutCache: new Map(),
+    copiedColorGrade: null,
+    activeSplitZone: 'shad',
+    cgGroupsOpen: null,
+    pendingLutDelete: null,
+    lutRenderer: null,
+    lastVignetteKey: '',
+    autoMatchBusy: false,
     exportFilenameTouched: false,
     previewSourceId: null,
     previewSourceType: null, // 'video' | 'audio' | null
@@ -454,12 +467,35 @@
     txtKineticNote: document.getElementById('txtKineticNote'),
     cgClipTargetLabel: document.getElementById('cgClipTargetLabel'),
     cgResetAllBtn: document.getElementById('cgResetAllBtn'),
+    cgCopyBtn: document.getElementById('cgCopyBtn'),
+    cgPasteBtn: document.getElementById('cgPasteBtn'),
+    cgAutoMatchBtn: document.getElementById('cgAutoMatchBtn'),
     cgExposureSlider: document.getElementById('cgExposureSlider'),
     cgExposureVal: document.getElementById('cgExposureVal'),
-    cgSaturationSlider: document.getElementById('cgSaturationSlider'),
-    cgSaturationVal: document.getElementById('cgSaturationVal'),
+    cgBrightnessSlider: document.getElementById('cgBrightnessSlider'),
+    cgBrightnessVal: document.getElementById('cgBrightnessVal'),
     cgContrastSlider: document.getElementById('cgContrastSlider'),
     cgContrastVal: document.getElementById('cgContrastVal'),
+    cgGammaSlider: document.getElementById('cgGammaSlider'),
+    cgGammaVal: document.getElementById('cgGammaVal'),
+    cgHighlightsSlider: document.getElementById('cgHighlightsSlider'),
+    cgHighlightsVal: document.getElementById('cgHighlightsVal'),
+    cgShadowsSlider: document.getElementById('cgShadowsSlider'),
+    cgShadowsVal: document.getElementById('cgShadowsVal'),
+    cgWhitesSlider: document.getElementById('cgWhitesSlider'),
+    cgWhitesVal: document.getElementById('cgWhitesVal'),
+    cgBlacksSlider: document.getElementById('cgBlacksSlider'),
+    cgBlacksVal: document.getElementById('cgBlacksVal'),
+    cgFadeSlider: document.getElementById('cgFadeSlider'),
+    cgFadeVal: document.getElementById('cgFadeVal'),
+    cgTemperatureSlider: document.getElementById('cgTemperatureSlider'),
+    cgTemperatureVal: document.getElementById('cgTemperatureVal'),
+    cgTintSlider: document.getElementById('cgTintSlider'),
+    cgTintVal: document.getElementById('cgTintVal'),
+    cgSaturationSlider: document.getElementById('cgSaturationSlider'),
+    cgSaturationVal: document.getElementById('cgSaturationVal'),
+    cgVibranceSlider: document.getElementById('cgVibranceSlider'),
+    cgVibranceVal: document.getElementById('cgVibranceVal'),
     cgHueSlider: document.getElementById('cgHueSlider'),
     cgHueVal: document.getElementById('cgHueVal'),
     cgRedSlider: document.getElementById('cgRedSlider'),
@@ -468,8 +504,38 @@
     cgGreenVal: document.getElementById('cgGreenVal'),
     cgBlueSlider: document.getElementById('cgBlueSlider'),
     cgBlueVal: document.getElementById('cgBlueVal'),
+    cgSplitRSlider: document.getElementById('cgSplitRSlider'),
+    cgSplitRVal: document.getElementById('cgSplitRVal'),
+    cgSplitGSlider: document.getElementById('cgSplitGSlider'),
+    cgSplitGVal: document.getElementById('cgSplitGVal'),
+    cgSplitBSlider: document.getElementById('cgSplitBSlider'),
+    cgSplitBVal: document.getElementById('cgSplitBVal'),
+    cgSharpenSlider: document.getElementById('cgSharpenSlider'),
+    cgSharpenVal: document.getElementById('cgSharpenVal'),
+    cgVignetteSlider: document.getElementById('cgVignetteSlider'),
+    cgVignetteVal: document.getElementById('cgVignetteVal'),
+    cgLutSelect: document.getElementById('cgLutSelect'),
+    cgLutUploadBtn: document.getElementById('cgLutUploadBtn'),
+    cgLutDeleteBtn: document.getElementById('cgLutDeleteBtn'),
+    cgLutFileInput: document.getElementById('cgLutFileInput'),
+    cgLutIntensitySlider: document.getElementById('cgLutIntensitySlider'),
+    cgLutIntensityVal: document.getElementById('cgLutIntensityVal'),
+    lutDeleteConfirmPopover: document.getElementById('lutDeleteConfirmPopover'),
+    lutDeleteConfirmFile: document.getElementById('lutDeleteConfirmFile'),
+    lutDeleteCancelBtn: document.getElementById('lutDeleteCancelBtn'),
+    lutDeleteConfirmBtn: document.getElementById('lutDeleteConfirmBtn'),
+    previewLutCanvas: document.getElementById('previewLutCanvas'),
+    previewClipVignetteOverlay: document.getElementById('previewClipVignetteOverlay'),
     clipRgbMatrixA: document.getElementById('clipRgbMatrixA'),
     clipRgbMatrixB: document.getElementById('clipRgbMatrixB'),
+    clipToneFuncRA: document.getElementById('clipToneFuncRA'),
+    clipToneFuncGA: document.getElementById('clipToneFuncGA'),
+    clipToneFuncBA: document.getElementById('clipToneFuncBA'),
+    clipToneFuncRB: document.getElementById('clipToneFuncRB'),
+    clipToneFuncGB: document.getElementById('clipToneFuncGB'),
+    clipToneFuncBB: document.getElementById('clipToneFuncBB'),
+    clipSharpenMatrixA: document.getElementById('clipSharpenMatrixA'),
+    clipSharpenMatrixB: document.getElementById('clipSharpenMatrixB'),
     vuMeterCanvas: document.getElementById('vuMeterCanvas'),
 
     currentTimecode: document.getElementById('currentTimecode'),
@@ -1030,14 +1096,35 @@
     return (state.project.sources || []).find((s) => s.id === sourceId) || null;
   }
 
+  const RE_SAFE_LUT_FILENAME = /^[a-zA-Z0-9][a-zA-Z0-9._() +-]{0,95}\.cube$/i;
+  const CG_GROUPS_STORAGE_KEY = 'gcut_cg_groups_open';
+  const CG_GROUPS_DEFAULT_OPEN = { tone: true, color: true, rgb: false, split: false, detail: false };
+
   function clampColorGrade(val) {
     const n = Math.round(Number(val) || 0);
     return Math.max(-100, Math.min(100, n));
   }
 
+  function clampColorGrade0100(val, fallback = 0) {
+    if (val === undefined || val === null || val === '' || typeof val === 'boolean') {
+      return Math.max(0, Math.min(100, Math.round(fallback)));
+    }
+    const num = Number(val);
+    const n = Math.round(Number.isFinite(num) ? num : fallback);
+    return Math.max(0, Math.min(100, n));
+  }
+
   function clampHueGrade(val) {
     const n = Math.round(Number(val) || 0);
     return Math.max(-180, Math.min(180, n));
+  }
+
+  function normalizeLutFile(val) {
+    if (typeof val !== 'string') return null;
+    const s = val.trim();
+    if (!s || s.includes('..') || s.includes('/') || s.includes('\\')) return null;
+    if (!RE_SAFE_LUT_FILENAME.test(s)) return null;
+    return s;
   }
 
   function formatSignedGrade(val) {
@@ -1046,23 +1133,202 @@
     return v > 0 ? `+${v}` : String(v);
   }
 
+  function formatSignedPercent(val) {
+    const v = clampColorGrade0100(val, 0);
+    if (v === 0) return '';
+    return String(v);
+  }
+
+  function formatLutStrength(val) {
+    return `${clampColorGrade0100(val, 100)}%`;
+  }
+
   function formatSignedHue(val) {
     const v = clampHueGrade(val);
     if (v === 0) return '';
     return `${v > 0 ? `+${v}` : String(v)}°`;
   }
 
+  const COLOR_GRADE_FIELDS = [
+    { key: 'exposure', group: 'tone', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'brightness', group: 'tone', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'contrast', group: 'tone', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'gamma', group: 'tone', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'highlights', group: 'tone', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'shadows', group: 'tone', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'whites', group: 'tone', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'blacks', group: 'tone', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'fade', group: 'tone', def: 0, clamp: (v) => clampColorGrade0100(v, 0), fmt: formatSignedPercent },
+    { key: 'temperature', group: 'color', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'tint', group: 'color', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'saturation', group: 'color', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'vibrance', group: 'color', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'hue', group: 'color', def: 0, clamp: clampHueGrade, fmt: formatSignedHue },
+    { key: 'red', group: 'rgb', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'green', group: 'rgb', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'blue', group: 'rgb', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'splitShadR', group: 'split', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'splitShadG', group: 'split', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'splitShadB', group: 'split', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'splitMidR', group: 'split', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'splitMidG', group: 'split', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'splitMidB', group: 'split', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'splitHighR', group: 'split', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'splitHighG', group: 'split', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'splitHighB', group: 'split', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+    { key: 'sharpen', group: 'detail', def: 0, clamp: (v) => clampColorGrade0100(v, 0), fmt: formatSignedPercent },
+    { key: 'vignette', group: 'detail', def: 0, clamp: clampColorGrade, fmt: formatSignedGrade },
+  ];
+
+  const COLOR_GRADE_FIELD_MAP = new Map(COLOR_GRADE_FIELDS.map((f) => [f.key, f]));
+  const COLOR_GRADE_GROUP_FIELDS = {
+    tone: COLOR_GRADE_FIELDS.filter((f) => f.group === 'tone').map((f) => f.key),
+    color: COLOR_GRADE_FIELDS.filter((f) => f.group === 'color').map((f) => f.key),
+    rgb: COLOR_GRADE_FIELDS.filter((f) => f.group === 'rgb').map((f) => f.key),
+    split: COLOR_GRADE_FIELDS.filter((f) => f.group === 'split').map((f) => f.key),
+    detail: ['sharpen', 'vignette', 'lutFile', 'lutIntensity'],
+  };
+  const COLOR_GRADE_DEFAULTS = Object.freeze({
+    exposure: 0,
+    brightness: 0,
+    contrast: 0,
+    gamma: 0,
+    highlights: 0,
+    shadows: 0,
+    whites: 0,
+    blacks: 0,
+    fade: 0,
+    temperature: 0,
+    tint: 0,
+    saturation: 0,
+    vibrance: 0,
+    hue: 0,
+    red: 0,
+    green: 0,
+    blue: 0,
+    splitShadR: 0,
+    splitShadG: 0,
+    splitShadB: 0,
+    splitMidR: 0,
+    splitMidG: 0,
+    splitMidB: 0,
+    splitHighR: 0,
+    splitHighG: 0,
+    splitHighB: 0,
+    sharpen: 0,
+    vignette: 0,
+    lutFile: null,
+    lutIntensity: 100,
+  });
+
+  function normalizeClipColorFields(clip) {
+    const c = clip && typeof clip === 'object' ? clip : {};
+    const out = {};
+    for (const f of COLOR_GRADE_FIELDS) {
+      out[f.key] = f.clamp(c[f.key]);
+    }
+    out.lutFile = normalizeLutFile(c.lutFile);
+    out.lutIntensity = clampColorGrade0100(c.lutIntensity, 100);
+    return out;
+  }
+
+  function extractClipColorGrade(clip) {
+    return normalizeClipColorFields(clip);
+  }
+
+  function applyClipColorGrade(clip, gradeObj) {
+    if (!clip || !gradeObj) return;
+    const norm = normalizeClipColorFields(gradeObj);
+    Object.assign(clip, norm);
+  }
+
+  function isSplitZoneActive(clip, zone) {
+    if (!clip) return false;
+    const prefix = zone === 'mid' ? 'splitMid' : zone === 'high' ? 'splitHigh' : 'splitShad';
+    return (
+      clampColorGrade(clip[`${prefix}R`]) !== 0 ||
+      clampColorGrade(clip[`${prefix}G`]) !== 0 ||
+      clampColorGrade(clip[`${prefix}B`]) !== 0
+    );
+  }
+
+  function isClipColorGroupDefault(clip, groupKey) {
+    if (!clip) return true;
+    const keys = COLOR_GRADE_GROUP_FIELDS[groupKey];
+    if (!keys) return true;
+    for (const k of keys) {
+      if (k === 'lutFile') {
+        if (normalizeLutFile(clip.lutFile)) return false;
+      } else if (k === 'lutIntensity') {
+        continue;
+      } else {
+        const meta = COLOR_GRADE_FIELD_MAP.get(k);
+        if (meta && meta.clamp(clip[k]) !== meta.def) return false;
+      }
+    }
+    return true;
+  }
+
   function isClipColorDefault(clip) {
     if (!clip) return true;
-    return (
-      clampColorGrade(clip.exposure) === 0 &&
-      clampColorGrade(clip.saturation) === 0 &&
-      clampColorGrade(clip.contrast) === 0 &&
-      clampHueGrade(clip.hue) === 0 &&
-      clampColorGrade(clip.red) === 0 &&
-      clampColorGrade(clip.green) === 0 &&
-      clampColorGrade(clip.blue) === 0
-    );
+    for (const f of COLOR_GRADE_FIELDS) {
+      if (f.clamp(clip[f.key]) !== f.def) return false;
+    }
+    if (normalizeLutFile(clip.lutFile)) return false;
+    return true;
+  }
+
+  function evalToneCurve(t, highlights, shadows, whites, blacks, fade) {
+    let y = Number(t);
+    if (blacks !== 0) y += (blacks / 100) * 0.22 * Math.pow(1 - t, 4);
+    if (shadows !== 0) y += (shadows / 100) * 0.24 * Math.exp(-Math.pow((t - 0.25) / 0.22, 2)) * (1 - Math.exp(-t * 14));
+    if (highlights !== 0) y += (highlights / 100) * 0.24 * Math.exp(-Math.pow((t - 0.75) / 0.22, 2)) * (1 - Math.exp(-(1 - t) * 14));
+    if (whites !== 0) y += (whites / 100) * 0.22 * Math.pow(t, 4);
+    y = Math.max(0, Math.min(1, y));
+    if (fade > 0) {
+      const fadeLift = (fade / 100) * 0.22;
+      y = fadeLift + y * (1 - fadeLift * 0.65);
+    }
+    return Math.max(0, Math.min(1, y));
+  }
+
+  function getSplitZoneFieldKey(zone, channel) {
+    const prefix = zone === 'mid' ? 'splitMid' : zone === 'high' ? 'splitHigh' : 'splitShad';
+    return `${prefix}${String(channel || 'R').toUpperCase()}`;
+  }
+
+  function loadCgGroupsOpenState() {
+    if (state.cgGroupsOpen) return state.cgGroupsOpen;
+    let parsed = null;
+    try {
+      const raw = localStorage.getItem(CG_GROUPS_STORAGE_KEY);
+      if (raw) parsed = JSON.parse(raw);
+    } catch {}
+    state.cgGroupsOpen = {
+      tone: parsed && typeof parsed.tone === 'boolean' ? parsed.tone : CG_GROUPS_DEFAULT_OPEN.tone,
+      color: parsed && typeof parsed.color === 'boolean' ? parsed.color : CG_GROUPS_DEFAULT_OPEN.color,
+      rgb: parsed && typeof parsed.rgb === 'boolean' ? parsed.rgb : CG_GROUPS_DEFAULT_OPEN.rgb,
+      split: parsed && typeof parsed.split === 'boolean' ? parsed.split : CG_GROUPS_DEFAULT_OPEN.split,
+      detail: parsed && typeof parsed.detail === 'boolean' ? parsed.detail : CG_GROUPS_DEFAULT_OPEN.detail,
+    };
+    return state.cgGroupsOpen;
+  }
+
+  function saveCgGroupsOpenState() {
+    try {
+      localStorage.setItem(CG_GROUPS_STORAGE_KEY, JSON.stringify(loadCgGroupsOpenState()));
+    } catch {}
+  }
+
+  function applyCgGroupsOpenUI() {
+    const openMap = loadCgGroupsOpenState();
+    document.querySelectorAll('#colorGradingPanel .cg-section[data-cg-group]').forEach((sec) => {
+      const gk = sec.dataset.cgGroup;
+      const isOpen = Boolean(openMap[gk]);
+      sec.classList.toggle('open', isOpen);
+      const hdr = sec.querySelector('.cg-section-header');
+      if (hdr) hdr.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    });
   }
 
   function sanitizeTrack1LockGroups(track1) {
@@ -1249,13 +1515,7 @@
           const next = {
             ...c,
             mirrored: Boolean(c.mirrored),
-            exposure: clampColorGrade(c.exposure),
-            saturation: clampColorGrade(c.saturation),
-            contrast: clampColorGrade(c.contrast),
-            hue: clampHueGrade(c.hue),
-            red: clampColorGrade(c.red),
-            green: clampColorGrade(c.green),
-            blue: clampColorGrade(c.blue),
+            ...normalizeClipColorFields(c),
           };
           const gid = typeof c?.lockGroupId === 'string' ? c.lockGroupId.trim() : '';
           if (gid) next.lockGroupId = gid;
@@ -5397,13 +5657,7 @@
       speed: 1.0,
       reversed: false,
       mirrored: false,
-      exposure: 0,
-      saturation: 0,
-      contrast: 0,
-      hue: 0,
-      red: 0,
-      green: 0,
-      blue: 0,
+      ...COLOR_GRADE_DEFAULTS,
       timelineStartFrame: Math.max(0, Math.round(dropFrame)),
       volume: 1.0,
       fadeInSec: 0.0,
@@ -5643,13 +5897,7 @@
       speed: 1.0,
       reversed: false,
       mirrored: false,
-      exposure: 0,
-      saturation: 0,
-      contrast: 0,
-      hue: 0,
-      red: 0,
-      green: 0,
-      blue: 0,
+      ...COLOR_GRADE_DEFAULTS,
       timelineStartFrame: Math.max(0, Math.round(timelineStartFrame)),
       volume: 1.0,
       fadeInSec: 0.0,
@@ -7929,17 +8177,7 @@
       return null;
     }
 
-    const baseGrades = trackKey === 'track1'
-      ? {
-          exposure: clampColorGrade(clip.exposure),
-          saturation: clampColorGrade(clip.saturation),
-          contrast: clampColorGrade(clip.contrast),
-          hue: clampHueGrade(clip.hue),
-          red: clampColorGrade(clip.red),
-          green: clampColorGrade(clip.green),
-          blue: clampColorGrade(clip.blue),
-        }
-      : {};
+    const baseGrades = trackKey === 'track1' ? normalizeClipColorFields(clip) : {};
 
     if (clip.reversed) {
       return {
@@ -11490,6 +11728,448 @@
     }
   }
 
+  function parseCubeLutText(text) {
+    if (typeof text !== 'string' || text.includes('\0')) return null;
+    let is1d = null;
+    let size = 0;
+    let domainMin = [0, 0, 0];
+    let domainMax = [1, 1, 1];
+    const triplets = [];
+    const lines = text.split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const upper = line.toUpperCase();
+      if (upper.startsWith('TITLE')) continue;
+      if (upper.startsWith('LUT_3D_SIZE')) {
+        const parts = line.split(/\s+/);
+        const n = Number(parts[1]);
+        if (is1d !== null || !Number.isInteger(n) || n < 2 || n > 65) return null;
+        is1d = false;
+        size = n;
+        continue;
+      }
+      if (upper.startsWith('LUT_1D_SIZE')) {
+        const parts = line.split(/\s+/);
+        const n = Number(parts[1]);
+        if (is1d !== null || !Number.isInteger(n) || n < 2 || n > 65536) return null;
+        is1d = true;
+        size = n;
+        continue;
+      }
+      if (upper.startsWith('DOMAIN_MIN')) {
+        const p = line.split(/\s+/);
+        if (p.length === 4) domainMin = [Number(p[1]), Number(p[2]), Number(p[3])];
+        continue;
+      }
+      if (upper.startsWith('DOMAIN_MAX')) {
+        const p = line.split(/\s+/);
+        if (p.length === 4) domainMax = [Number(p[1]), Number(p[2]), Number(p[3])];
+        continue;
+      }
+      if (upper.startsWith('LUT_3D_INPUT_RANGE') || upper.startsWith('LUT_1D_INPUT_RANGE')) {
+        const p = line.split(/\s+/);
+        if (p.length === 3) {
+          const r0 = Number(p[1]);
+          const r1 = Number(p[2]);
+          domainMin = [r0, r0, r0];
+          domainMax = [r1, r1, r1];
+        }
+        continue;
+      }
+      const p = line.split(/\s+/);
+      if (p.length !== 3) return null;
+      const r = Number(p[0]);
+      const g = Number(p[1]);
+      const b = Number(p[2]);
+      if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
+      triplets.push(r, g, b);
+    }
+    if (is1d === null || size < 2) return null;
+    const expected = is1d ? size : size * size * size;
+    if (triplets.length < expected * 3) return null;
+    const data = new Float32Array(triplets.slice(0, expected * 3));
+    const diagR = new Float32Array(65);
+    const diagG = new Float32Array(65);
+    const diagB = new Float32Array(65);
+    for (let i = 0; i < 65; i += 1) {
+      const t = i / 64;
+      if (is1d) {
+        const fi = t * (size - 1);
+        const i0 = Math.floor(fi);
+        const i1 = Math.min(size - 1, i0 + 1);
+        const f = fi - i0;
+        diagR[i] = data[i0 * 3] * (1 - f) + data[i1 * 3] * f;
+        diagG[i] = data[i0 * 3 + 1] * (1 - f) + data[i1 * 3 + 1] * f;
+        diagB[i] = data[i0 * 3 + 2] * (1 - f) + data[i1 * 3 + 2] * f;
+      } else {
+        const fi = t * (size - 1);
+        const i0 = Math.floor(fi);
+        const i1 = Math.min(size - 1, i0 + 1);
+        const f = fi - i0;
+        const idx0 = (i0 + i0 * size + i0 * size * size) * 3;
+        const idx1 = (i1 + i1 * size + i1 * size * size) * 3;
+        diagR[i] = data[idx0] * (1 - f) + data[idx1] * f;
+        diagG[i] = data[idx0 + 1] * (1 - f) + data[idx1 + 1] * f;
+        diagB[i] = data[idx0 + 2] * (1 - f) + data[idx1 + 2] * f;
+      }
+    }
+    return { is3D: !is1d, is1d: Boolean(is1d), size, domainMin, domainMax, data, diagR, diagG, diagB };
+  }
+
+  function buildLutAtlasBytes(lut) {
+    const n = lut.size;
+    if (lut.is1d) {
+      const bytes = new Uint8Array(n * 4);
+      for (let i = 0; i < n; i += 1) {
+        bytes[i * 4] = Math.max(0, Math.min(255, Math.round(lut.data[i * 3] * 255)));
+        bytes[i * 4 + 1] = Math.max(0, Math.min(255, Math.round(lut.data[i * 3 + 1] * 255)));
+        bytes[i * 4 + 2] = Math.max(0, Math.min(255, Math.round(lut.data[i * 3 + 2] * 255)));
+        bytes[i * 4 + 3] = 255;
+      }
+      return { width: n, height: 1, bytes };
+    }
+    const width = n * n;
+    const height = n;
+    const bytes = new Uint8Array(width * height * 4);
+    for (let bi = 0; bi < n; bi += 1) {
+      for (let gi = 0; gi < n; gi += 1) {
+        for (let ri = 0; ri < n; ri += 1) {
+          const srcIdx = (ri + gi * n + bi * n * n) * 3;
+          const x = bi * n + ri;
+          const y = gi;
+          const dstIdx = (y * width + x) * 4;
+          bytes[dstIdx] = Math.max(0, Math.min(255, Math.round(lut.data[srcIdx] * 255)));
+          bytes[dstIdx + 1] = Math.max(0, Math.min(255, Math.round(lut.data[srcIdx + 1] * 255)));
+          bytes[dstIdx + 2] = Math.max(0, Math.min(255, Math.round(lut.data[srcIdx + 2] * 255)));
+          bytes[dstIdx + 3] = 255;
+        }
+      }
+    }
+    return { width, height, bytes };
+  }
+
+  function getOrCreateLutRenderer() {
+    if (state.lutRenderer) return state.lutRenderer;
+    const canvas = el.previewLutCanvas;
+    if (!canvas) return null;
+    let gl = null;
+    try {
+      gl = canvas.getContext('webgl', { premultipliedAlpha: false, alpha: false, antialias: false, preserveDrawingBuffer: false })
+        || canvas.getContext('experimental-webgl', { premultipliedAlpha: false, alpha: false, antialias: false });
+    } catch {
+      gl = null;
+    }
+    if (!gl) {
+      state.lutRenderer = { unavailable: true };
+      return state.lutRenderer;
+    }
+    const vsSrc = `
+      attribute vec2 aPos;
+      varying vec2 vUv;
+      void main() {
+        vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
+        gl_Position = vec4(aPos, 0.0, 1.0);
+      }
+    `;
+    const fsSrc = `
+      precision mediump float;
+      varying vec2 vUv;
+      uniform sampler2D uVideo;
+      uniform sampler2D uLut;
+      uniform float uSize;
+      uniform float uIs3d;
+      uniform float uIntensity;
+      uniform vec3 uDomainMin;
+      uniform vec3 uDomainMax;
+
+      vec3 sampleLut3D(vec3 c) {
+        vec3 span = max(uDomainMax - uDomainMin, vec3(0.0001));
+        vec3 n = clamp((c - uDomainMin) / span, 0.0, 1.0);
+        float maxIdx = uSize - 1.0;
+        float width = uSize * uSize;
+        float bScaled = n.b * maxIdx;
+        float b0 = floor(bScaled);
+        float b1 = min(maxIdx, b0 + 1.0);
+        float bf = bScaled - b0;
+        float rx = n.r * maxIdx + 0.5;
+        float gy = (n.g * maxIdx + 0.5) / uSize;
+        vec2 uv0 = vec2((b0 * uSize + rx) / width, gy);
+        vec2 uv1 = vec2((b1 * uSize + rx) / width, gy);
+        vec3 col0 = texture2D(uLut, uv0).rgb;
+        vec3 col1 = texture2D(uLut, uv1).rgb;
+        return mix(col0, col1, bf);
+      }
+
+      vec3 sampleLut1D(vec3 c) {
+        vec3 span = max(uDomainMax - uDomainMin, vec3(0.0001));
+        vec3 n = clamp((c - uDomainMin) / span, 0.0, 1.0);
+        float r = texture2D(uLut, vec2((n.r * (uSize - 1.0) + 0.5) / uSize, 0.5)).r;
+        float g = texture2D(uLut, vec2((n.g * (uSize - 1.0) + 0.5) / uSize, 0.5)).g;
+        float b = texture2D(uLut, vec2((n.b * (uSize - 1.0) + 0.5) / uSize, 0.5)).b;
+        return vec3(r, g, b);
+      }
+
+      void main() {
+        vec4 src = texture2D(uVideo, vUv);
+        vec3 graded = uIs3d > 0.5 ? sampleLut3D(src.rgb) : sampleLut1D(src.rgb);
+        vec3 outRgb = mix(src.rgb, graded, uIntensity);
+        gl_FragColor = vec4(outRgb, 1.0);
+      }
+    `;
+    const compile = (type, src) => {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        gl.deleteShader(sh);
+        return null;
+      }
+      return sh;
+    };
+    const vs = compile(gl.VERTEX_SHADER, vsSrc);
+    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) {
+      state.lutRenderer = { unavailable: true };
+      return state.lutRenderer;
+    }
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      state.lutRenderer = { unavailable: true };
+      return state.lutRenderer;
+    }
+    gl.useProgram(prog);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const aPos = gl.getAttribLocation(prog, 'aPos');
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+    const makeTex = (unit) => {
+      const tex = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      return tex;
+    };
+    const videoTex = makeTex(0);
+    const lutTex = makeTex(1);
+
+    state.lutRenderer = {
+      unavailable: false,
+      canvas,
+      gl,
+      prog,
+      videoTex,
+      lutTex,
+      uploadedLutKey: null,
+      uVideo: gl.getUniformLocation(prog, 'uVideo'),
+      uLut: gl.getUniformLocation(prog, 'uLut'),
+      uSize: gl.getUniformLocation(prog, 'uSize'),
+      uIs3d: gl.getUniformLocation(prog, 'uIs3d'),
+      uIntensity: gl.getUniformLocation(prog, 'uIntensity'),
+      uDomainMin: gl.getUniformLocation(prog, 'uDomainMin'),
+      uDomainMax: gl.getUniformLocation(prog, 'uDomainMax'),
+    };
+    gl.uniform1i(state.lutRenderer.uVideo, 0);
+    gl.uniform1i(state.lutRenderer.uLut, 1);
+    return state.lutRenderer;
+  }
+
+  function hideLutPreviewCanvas() {
+    if (el.previewLutCanvas && !el.previewLutCanvas.classList.contains('hidden')) {
+      el.previewLutCanvas.classList.add('hidden');
+    }
+  }
+
+  function ensureLutLoaded(lutFile) {
+    const safe = normalizeLutFile(lutFile);
+    if (!safe) return null;
+    const cached = state.parsedLutCache.get(safe);
+    if (cached) {
+      return cached.status === 'ready' ? cached.lut : null;
+    }
+    state.parsedLutCache.set(safe, { status: 'loading', lut: null });
+    fetch(`/api/luts/file/${encodeURIComponent(safe)}`)
+      .then((res) => {
+        if (!res.ok) throw new Error('LUT fetch failed');
+        return res.text();
+      })
+      .then((text) => {
+        const parsed = parseCubeLutText(text);
+        if (!parsed) throw new Error('Invalid LUT file');
+        state.parsedLutCache.set(safe, { status: 'ready', lut: parsed });
+        const target = getColorGradeTargetClip();
+        if (target && target.clip && normalizeLutFile(target.clip.lutFile) === safe) {
+          applyLiveColorFilterToActiveSlots(target.clip);
+        }
+        renderActiveLutPreviewFrame();
+      })
+      .catch(() => {
+        state.parsedLutCache.set(safe, { status: 'error', lut: null });
+      });
+    return null;
+  }
+
+  function getActiveClipForLutPreview() {
+    if (!state.project || state.previewSourceId) return null;
+    const t1 = state.project.tracks?.track1 || [];
+    if (t1.length === 0) return null;
+    const activeSlot = state.activeVideoSlot;
+    const clipId = state.slotState[activeSlot]?.clipId;
+    if (!clipId) return null;
+    return t1.find((c) => c.id === clipId) || null;
+  }
+
+  function renderActiveLutPreviewFrame(explicitClip = null) {
+    const canvas = el.previewLutCanvas;
+    if (!canvas) return false;
+    if (state.previewSourceId || !state.project) {
+      hideLutPreviewCanvas();
+      return false;
+    }
+    if (el.previewBridgeCanvas && !el.previewBridgeCanvas.classList.contains('hidden')) {
+      hideLutPreviewCanvas();
+      return false;
+    }
+    if (el.videoPlayerA.classList.contains('blending') || el.videoPlayerB.classList.contains('blending') ||
+        el.videoPlayerA.classList.contains('sliding') || el.videoPlayerB.classList.contains('sliding')) {
+      hideLutPreviewCanvas();
+      return false;
+    }
+    const activeSlot = state.activeVideoSlot;
+    const player = activeSlot === 'A' ? el.videoPlayerA : el.videoPlayerB;
+    const clip = explicitClip || getActiveClipForLutPreview();
+    if (!clip || !player || player.readyState < 2 || player.videoWidth <= 0 || player.videoHeight <= 0) {
+      hideLutPreviewCanvas();
+      return false;
+    }
+    const lutFile = normalizeLutFile(clip.lutFile);
+    const intensity = clampColorGrade0100(clip.lutIntensity, 100);
+    if (!lutFile || intensity <= 0) {
+      hideLutPreviewCanvas();
+      return false;
+    }
+    const lut = ensureLutLoaded(lutFile);
+    if (!lut) {
+      hideLutPreviewCanvas();
+      return false;
+    }
+    const renderer = getOrCreateLutRenderer();
+    if (!renderer || renderer.unavailable) {
+      hideLutPreviewCanvas();
+      return false;
+    }
+    const { gl } = renderer;
+    if (canvas.width !== player.videoWidth || canvas.height !== player.videoHeight) {
+      canvas.width = player.videoWidth;
+      canvas.height = player.videoHeight;
+      gl.viewport(0, 0, canvas.width, canvas.height);
+    }
+    try {
+      gl.useProgram(renderer.prog);
+      if (renderer.uploadedLutKey !== lutFile) {
+        const atlas = buildLutAtlasBytes(lut);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, renderer.lutTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, atlas.width, atlas.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, atlas.bytes);
+        renderer.uploadedLutKey = lutFile;
+      }
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, renderer.videoTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, player);
+
+      gl.uniform1f(renderer.uSize, lut.size);
+      gl.uniform1f(renderer.uIs3d, lut.is3D ? 1.0 : 0.0);
+      gl.uniform1f(renderer.uIntensity, intensity / 100.0);
+      gl.uniform3f(renderer.uDomainMin, lut.domainMin[0], lut.domainMin[1], lut.domainMin[2]);
+      gl.uniform3f(renderer.uDomainMax, lut.domainMax[0], lut.domainMax[1], lut.domainMax[2]);
+
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      canvas.style.filter = player.style.filter || '';
+      canvas.style.transform = player.style.transform || '';
+      canvas.classList.remove('hidden');
+      return true;
+    } catch {
+      hideLutPreviewCanvas();
+      return false;
+    }
+  }
+
+  function populateLutSelect() {
+    if (!el.cgLutSelect) return;
+    const target = getColorGradeTargetClip();
+    const activeLut = target && target.clip ? normalizeLutFile(target.clip.lutFile) : null;
+    const prevList = Array.isArray(state.customLuts) ? state.customLuts : [];
+    el.cgLutSelect.innerHTML = '';
+    const noneOpt = document.createElement('option');
+    noneOpt.value = '';
+    noneOpt.textContent = 'No LUT (.cube)';
+    el.cgLutSelect.appendChild(noneOpt);
+
+    const seen = new Set();
+    for (const item of prevList) {
+      if (!item || !item.filename) continue;
+      seen.add(item.filename);
+      const opt = document.createElement('option');
+      opt.value = item.filename;
+      opt.textContent = item.label || item.filename;
+      el.cgLutSelect.appendChild(opt);
+    }
+    if (activeLut && !seen.has(activeLut)) {
+      const missOpt = document.createElement('option');
+      missOpt.value = activeLut;
+      missOpt.textContent = `${activeLut} (missing)`;
+      el.cgLutSelect.appendChild(missOpt);
+    }
+    el.cgLutSelect.value = activeLut || '';
+    if (el.cgLutDeleteBtn) {
+      el.cgLutDeleteBtn.disabled = !activeLut || !seen.has(activeLut);
+    }
+  }
+
+  async function loadCustomLuts() {
+    try {
+      const res = await apiJson('/api/luts');
+      state.customLuts = Array.isArray(res?.luts) ? res.luts : [];
+      populateLutSelect();
+    } catch {
+      // Non-fatal if server lacks LUT endpoint
+    }
+  }
+
+  function closeLutDeleteConfirmPopover() {
+    state.pendingLutDelete = null;
+    if (el.lutDeleteConfirmPopover) el.lutDeleteConfirmPopover.classList.add('hidden');
+  }
+
+  function openLutDeleteConfirmPopover(lutItem, triggerBtn, clickEvent = null) {
+    if (!el.lutDeleteConfirmPopover || !lutItem) return;
+    closeSourceDeleteConfirmPopover();
+    state.pendingLutDelete = { filename: lutItem.filename, label: lutItem.label || lutItem.filename };
+    if (el.lutDeleteConfirmFile) el.lutDeleteConfirmFile.textContent = lutItem.filename;
+    el.lutDeleteConfirmPopover.classList.remove('hidden');
+    const popRect = el.lutDeleteConfirmPopover.getBoundingClientRect();
+    let x = clickEvent && clickEvent.clientX ? clickEvent.clientX : 0;
+    let y = clickEvent && clickEvent.clientY ? clickEvent.clientY : 0;
+    if ((!x && !y) && triggerBtn) {
+      const r = triggerBtn.getBoundingClientRect();
+      x = r.left;
+      y = r.bottom + 6;
+    }
+    const left = Math.max(8, Math.min(window.innerWidth - popRect.width - 8, x - popRect.width + 20));
+    const top = Math.max(8, Math.min(window.innerHeight - popRect.height - 8, y + 8));
+    el.lutDeleteConfirmPopover.style.left = `${left}px`;
+    el.lutDeleteConfirmPopover.style.top = `${top}px`;
+  }
+
   async function loadCustomFonts() {
     try {
       const res = await apiJson('/api/fonts');
@@ -12382,49 +13062,58 @@
   }
 
   function renderColorGradingPanel() {
-    const sliders = [
-      el.cgExposureSlider,
-      el.cgSaturationSlider,
-      el.cgContrastSlider,
-      el.cgHueSlider,
-      el.cgRedSlider,
-      el.cgGreenSlider,
-      el.cgBlueSlider,
-    ];
+    applyCgGroupsOpenUI();
     if (!el.cgExposureSlider || !el.cgSaturationSlider || !el.cgContrastSlider) return;
     const signBtns = Array.from(document.querySelectorAll('#colorGradingPanel .cg-sign-btn'));
+    const splitSliders = [el.cgSplitRSlider, el.cgSplitGSlider, el.cgSplitBSlider];
+    const allStaticSliders = COLOR_GRADE_FIELDS
+      .filter((f) => f.group !== 'split')
+      .map((f) => ({ meta: f, slider: document.getElementById(`cg${f.key.charAt(0).toUpperCase()}${f.key.slice(1)}Slider`), badge: document.getElementById(`cg${f.key.charAt(0).toUpperCase()}${f.key.slice(1)}Val`) }));
 
     const target = getColorGradeTargetClip();
+    const hasCopied = Boolean(state.copiedColorGrade);
     if (!target || !target.clip) {
       state.lastRenderedColorClipId = null;
       if (el.cgClipTargetLabel) el.cgClipTargetLabel.textContent = 'No video clip';
-      for (const s of sliders) {
+      for (const { meta, slider, badge } of allStaticSliders) {
+        if (slider) {
+          slider.value = String(meta.def);
+          slider.disabled = true;
+        }
+        if (badge) badge.textContent = '';
+      }
+      for (const s of splitSliders) {
         if (s) {
           s.value = '0';
           s.disabled = true;
         }
       }
+      if (el.cgSplitRVal) el.cgSplitRVal.textContent = '';
+      if (el.cgSplitGVal) el.cgSplitGVal.textContent = '';
+      if (el.cgSplitBVal) el.cgSplitBVal.textContent = '';
+      if (el.cgLutSelect) {
+        el.cgLutSelect.value = '';
+        el.cgLutSelect.disabled = true;
+      }
+      if (el.cgLutDeleteBtn) el.cgLutDeleteBtn.disabled = true;
+      if (el.cgLutIntensitySlider) {
+        el.cgLutIntensitySlider.value = '100';
+        el.cgLutIntensitySlider.disabled = true;
+      }
+      if (el.cgLutIntensityVal) el.cgLutIntensityVal.textContent = '';
       for (const btn of signBtns) btn.disabled = true;
       if (el.cgResetAllBtn) el.cgResetAllBtn.disabled = true;
-      if (el.cgExposureVal) el.cgExposureVal.textContent = '';
-      if (el.cgSaturationVal) el.cgSaturationVal.textContent = '';
-      if (el.cgContrastVal) el.cgContrastVal.textContent = '';
-      if (el.cgHueVal) el.cgHueVal.textContent = '';
-      if (el.cgRedVal) el.cgRedVal.textContent = '';
-      if (el.cgGreenVal) el.cgGreenVal.textContent = '';
-      if (el.cgBlueVal) el.cgBlueVal.textContent = '';
+      if (el.cgCopyBtn) el.cgCopyBtn.disabled = true;
+      if (el.cgPasteBtn) el.cgPasteBtn.disabled = true;
+      if (el.cgAutoMatchBtn) el.cgAutoMatchBtn.disabled = true;
+      document.querySelectorAll('#colorGradingPanel [data-cg-group-dot]').forEach((d) => d.classList.add('hidden'));
+      document.querySelectorAll('#colorGradingPanel [data-cg-group-reset]').forEach((b) => b.classList.add('hidden'));
+      document.querySelectorAll('#colorGradingPanel [data-split-dot]').forEach((d) => d.classList.add('hidden'));
       return;
     }
 
     const { clip, clips = [clip], source, lockGroupId } = target;
     state.lastRenderedColorClipId = lockGroupId || clip.id;
-    const exp = clampColorGrade(clip.exposure);
-    const sat = clampColorGrade(clip.saturation);
-    const con = clampColorGrade(clip.contrast);
-    const hue = clampHueGrade(clip.hue);
-    const red = clampColorGrade(clip.red);
-    const green = clampColorGrade(clip.green);
-    const blue = clampColorGrade(clip.blue);
 
     if (el.cgClipTargetLabel) {
       el.cgClipTargetLabel.textContent = lockGroupId
@@ -12435,27 +13124,72 @@
       el.cgClipTargetLabel.title = el.cgClipTargetLabel.textContent;
     }
 
-    for (const s of sliders) {
-      if (s) s.disabled = false;
+    for (const { meta, slider, badge } of allStaticSliders) {
+      const val = meta.clamp(clip[meta.key]);
+      if (slider) {
+        slider.disabled = false;
+        slider.value = String(val);
+      }
+      if (badge) badge.textContent = meta.fmt(val);
     }
-    for (const btn of signBtns) btn.disabled = false;
-    el.cgExposureSlider.value = String(exp);
-    el.cgSaturationSlider.value = String(sat);
-    el.cgContrastSlider.value = String(con);
-    if (el.cgHueSlider) el.cgHueSlider.value = String(hue);
-    if (el.cgRedSlider) el.cgRedSlider.value = String(red);
-    if (el.cgGreenSlider) el.cgGreenSlider.value = String(green);
-    if (el.cgBlueSlider) el.cgBlueSlider.value = String(blue);
 
-    if (el.cgExposureVal) el.cgExposureVal.textContent = formatSignedGrade(exp);
-    if (el.cgSaturationVal) el.cgSaturationVal.textContent = formatSignedGrade(sat);
-    if (el.cgContrastVal) el.cgContrastVal.textContent = formatSignedGrade(con);
-    if (el.cgHueVal) el.cgHueVal.textContent = formatSignedHue(hue);
-    if (el.cgRedVal) el.cgRedVal.textContent = formatSignedGrade(red);
-    if (el.cgGreenVal) el.cgGreenVal.textContent = formatSignedGrade(green);
-    if (el.cgBlueVal) el.cgBlueVal.textContent = formatSignedGrade(blue);
+    const zone = state.activeSplitZone || 'shad';
+    document.querySelectorAll('#colorGradingPanel .cg-split-tab').forEach((tab) => {
+      const active = tab.dataset.splitZone === zone;
+      tab.classList.toggle('active', active);
+      tab.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    for (const z of ['shad', 'mid', 'high']) {
+      const dot = document.querySelector(`#colorGradingPanel [data-split-dot="${z}"]`);
+      if (dot) dot.classList.toggle('hidden', clips.every((c) => !isSplitZoneActive(c, z)));
+    }
+    const rKey = getSplitZoneFieldKey(zone, 'R');
+    const gKey = getSplitZoneFieldKey(zone, 'G');
+    const bKey = getSplitZoneFieldKey(zone, 'B');
+    const sr = clampColorGrade(clip[rKey]);
+    const sg = clampColorGrade(clip[gKey]);
+    const sb = clampColorGrade(clip[bKey]);
+    if (el.cgSplitRSlider) { el.cgSplitRSlider.disabled = false; el.cgSplitRSlider.value = String(sr); }
+    if (el.cgSplitGSlider) { el.cgSplitGSlider.disabled = false; el.cgSplitGSlider.value = String(sg); }
+    if (el.cgSplitBSlider) { el.cgSplitBSlider.disabled = false; el.cgSplitBSlider.value = String(sb); }
+    if (el.cgSplitRVal) el.cgSplitRVal.textContent = formatSignedGrade(sr);
+    if (el.cgSplitGVal) el.cgSplitGVal.textContent = formatSignedGrade(sg);
+    if (el.cgSplitBVal) el.cgSplitBVal.textContent = formatSignedGrade(sb);
+
+    const activeLut = normalizeLutFile(clip.lutFile);
+    const lutInt = clampColorGrade0100(clip.lutIntensity, 100);
+    if (el.cgLutSelect) {
+      el.cgLutSelect.disabled = false;
+      populateLutSelect();
+    }
+    if (el.cgLutIntensitySlider) {
+      el.cgLutIntensitySlider.disabled = !activeLut;
+      el.cgLutIntensitySlider.value = String(lutInt);
+    }
+    if (el.cgLutIntensityVal) {
+      el.cgLutIntensityVal.textContent = activeLut ? formatLutStrength(lutInt) : '';
+    }
+
+    for (const btn of signBtns) {
+      if (btn.dataset.cgField === 'lutIntensity') {
+        btn.disabled = !activeLut;
+      } else {
+        btn.disabled = false;
+      }
+    }
+    if (el.cgCopyBtn) el.cgCopyBtn.disabled = false;
+    if (el.cgPasteBtn) el.cgPasteBtn.disabled = !hasCopied;
+    if (el.cgAutoMatchBtn) el.cgAutoMatchBtn.disabled = state.autoMatchBusy || (state.project?.tracks?.track1?.length || 0) < 2;
     if (el.cgResetAllBtn) {
       el.cgResetAllBtn.disabled = clips.every((c) => isClipColorDefault(c));
+    }
+
+    for (const gk of Object.keys(COLOR_GRADE_GROUP_FIELDS)) {
+      const isDefault = clips.every((c) => isClipColorGroupDefault(c, gk));
+      const dot = document.querySelector(`#colorGradingPanel [data-cg-group-dot="${gk}"]`);
+      const resetBtn = document.querySelector(`#colorGradingPanel [data-cg-group-reset="${gk}"]`);
+      if (dot) dot.classList.toggle('hidden', isDefault);
+      if (resetBtn) resetBtn.classList.toggle('hidden', isDefault);
     }
   }
 
@@ -13118,6 +13852,8 @@
   function clearBlendAndOverlay() {
     el.videoPlayerA.classList.remove('blending', 'sliding', 'preloading');
     el.videoPlayerB.classList.remove('blending', 'sliding', 'preloading');
+    hideLutPreviewCanvas();
+    updateClipVignetteOverlay(null);
     hideBridgePreviewCanvas();
     hideTextOverlayCanvases();
     state.lastFadeOverlayKey = null;
@@ -13127,40 +13863,170 @@
     applyVideoFiltersOverlay(null);
   }
 
+  function updateClipVignetteOverlay(clip) {
+    const ov = el.previewClipVignetteOverlay;
+    if (!ov) return;
+    const vig = clip ? clampColorGrade(clip.vignette) : 0;
+    const key = vig === 0 ? '0' : String(vig);
+    if (state.lastVignetteKey === key) return;
+    state.lastVignetteKey = key;
+    if (vig === 0) {
+      ov.style.opacity = '0';
+      ov.style.background = 'none';
+    } else if (vig > 0) {
+      const inner = Math.max(12, 68 - vig * 0.42).toFixed(1);
+      const alpha = Math.min(0.92, 0.18 + vig * 0.0074).toFixed(3);
+      ov.style.background = `radial-gradient(ellipse at center, rgba(0,0,0,0) ${inner}%, rgba(0,0,0,${alpha}) 100%)`;
+      ov.style.opacity = '1';
+    } else {
+      const av = Math.abs(vig);
+      const inner = Math.max(12, 68 - av * 0.42).toFixed(1);
+      const alpha = Math.min(0.92, 0.18 + av * 0.0074).toFixed(3);
+      ov.style.background = `radial-gradient(ellipse at center, rgba(255,255,255,0) ${inner}%, rgba(255,255,255,${alpha}) 100%)`;
+      ov.style.opacity = '1';
+    }
+  }
+
   function updateSlotSvgMatrix(slot, clip) {
     const playerKey = String(slot || 'A').toLowerCase() === 'b' ? 'b' : 'a';
     const slotKey = playerKey === 'b' ? 'B' : 'A';
+    const st = state.slotState[slotKey];
     const matrixEl = playerKey === 'b' ? el.clipRgbMatrixB : el.clipRgbMatrixA;
-    if (!matrixEl) return;
-    const red = clip ? clampColorGrade(clip.red) : 0;
-    const green = clip ? clampColorGrade(clip.green) : 0;
-    const blue = clip ? clampColorGrade(clip.blue) : 0;
-    const rGain = Math.max(0, 1 + red / 100);
-    const gGain = Math.max(0, 1 + green / 100);
-    const bGain = Math.max(0, 1 + blue / 100);
-    const valuesStr = `${rGain} 0 0 0 0  0 ${gGain} 0 0 0  0 0 ${bGain} 0 0  0 0 0 1 0`;
-    if (state.slotState[slotKey].svgValuesStr !== valuesStr) {
-      state.slotState[slotKey].svgValuesStr = valuesStr;
+    const funcR = playerKey === 'b' ? el.clipToneFuncRB : el.clipToneFuncRA;
+    const funcG = playerKey === 'b' ? el.clipToneFuncGB : el.clipToneFuncGA;
+    const funcB = playerKey === 'b' ? el.clipToneFuncBB : el.clipToneFuncBA;
+    const sharpEl = playerKey === 'b' ? el.clipSharpenMatrixB : el.clipSharpenMatrixA;
+    if (!matrixEl || !st) return;
+
+    const g = normalizeClipColorFields(clip);
+    // 1. Combined WB + RGB + Vibrance 3x3 matrix
+    const temp = g.temperature / 100;
+    const tn = g.tint / 100;
+    const wbR = Math.max(0.2, Math.min(2.0, 1 + temp * 0.25 + tn * 0.12));
+    const wbG = Math.max(0.2, Math.min(2.0, 1 - tn * 0.22));
+    const wbB = Math.max(0.2, Math.min(2.0, 1 - temp * 0.25 + tn * 0.12));
+    const rGain = Math.max(0, (1 + g.red / 100) * wbR);
+    const gGain = Math.max(0, (1 + g.green / 100) * wbG);
+    const bGain = Math.max(0, (1 + g.blue / 100) * wbB);
+    const vSat = 1 + (g.vibrance / 100) * 0.48;
+    const lr = 0.2126 * (1 - vSat);
+    const lg = 0.7152 * (1 - vSat);
+    const lb = 0.0722 * (1 - vSat);
+    const m00 = (rGain * (lr + vSat)).toFixed(4);
+    const m01 = (rGain * lg).toFixed(4);
+    const m02 = (rGain * lb).toFixed(4);
+    const m10 = (gGain * lr).toFixed(4);
+    const m11 = (gGain * (lg + vSat)).toFixed(4);
+    const m12 = (gGain * lb).toFixed(4);
+    const m20 = (bGain * lr).toFixed(4);
+    const m21 = (bGain * lg).toFixed(4);
+    const m22 = (bGain * (lb + vSat)).toFixed(4);
+    const valuesStr = `${m00} ${m01} ${m02} 0 0  ${m10} ${m11} ${m12} 0 0  ${m20} ${m21} ${m22} 0 0  0 0 0 1 0`;
+    if (st.svgValuesStr !== valuesStr) {
+      st.svgValuesStr = valuesStr;
       matrixEl.setAttribute('values', valuesStr);
+    }
+
+    // 2. 65-step per-channel Tone + Brightness + Gamma + Split Tone (+ 1D LUT fallback when WebGL unavailable)
+    const fallbackLut =
+      clip && g.lutFile && g.lutIntensity > 0 && state.lutRenderer && state.lutRenderer.unavailable
+        ? ensureLutLoaded(g.lutFile)
+        : null;
+    const lutMix = fallbackLut ? g.lutIntensity / 100 : 0;
+    const needsTone =
+      g.brightness !== 0 || g.gamma !== 0 || g.highlights !== 0 || g.shadows !== 0 || g.whites !== 0 || g.blacks !== 0 || g.fade > 0 ||
+      g.splitShadR !== 0 || g.splitShadG !== 0 || g.splitShadB !== 0 ||
+      g.splitMidR !== 0 || g.splitMidG !== 0 || g.splitMidB !== 0 ||
+      g.splitHighR !== 0 || g.splitHighG !== 0 || g.splitHighB !== 0 ||
+      Boolean(fallbackLut);
+
+    if (funcR && funcG && funcB) {
+      if (!needsTone) {
+        if (st.toneRStr !== '0 1') { st.toneRStr = '0 1'; funcR.setAttribute('tableValues', '0 1'); }
+        if (st.toneGStr !== '0 1') { st.toneGStr = '0 1'; funcG.setAttribute('tableValues', '0 1'); }
+        if (st.toneBStr !== '0 1') { st.toneBStr = '0 1'; funcB.setAttribute('tableValues', '0 1'); }
+      } else {
+        const bOff = (g.brightness / 100) * 0.35;
+        const gammaExp = 1 / Math.pow(2, g.gamma / 100);
+        const sc = 0.55 / 100;
+        const rsArr = [];
+        const gsArr = [];
+        const bsArr = [];
+        for (let i = 0; i < 65; i += 1) {
+          const t = i / 64;
+          let base = Math.max(0, Math.min(1, t + bOff));
+          if (g.gamma !== 0) base = Math.pow(base, gammaExp);
+          base = evalToneCurve(base, g.highlights, g.shadows, g.whites, g.blacks, g.fade);
+          const wS = (1 - base) * (1 - base);
+          const wM = 4 * base * (1 - base);
+          const wH = base * base;
+          let vr = Math.max(0, Math.min(1, base + (g.splitShadR * wS + g.splitMidR * wM + g.splitHighR * wH) * sc));
+          let vg = Math.max(0, Math.min(1, base + (g.splitShadG * wS + g.splitMidG * wM + g.splitHighG * wH) * sc));
+          let vb = Math.max(0, Math.min(1, base + (g.splitShadB * wS + g.splitMidB * wM + g.splitHighB * wH) * sc));
+          if (fallbackLut && lutMix > 0) {
+            const sample1d = (arr, v) => {
+              const fi = v * 64;
+              const i0 = Math.floor(fi);
+              const i1 = Math.min(64, i0 + 1);
+              const f = fi - i0;
+              return arr[i0] * (1 - f) + arr[i1] * f;
+            };
+            vr = vr * (1 - lutMix) + sample1d(fallbackLut.diagR, vr) * lutMix;
+            vg = vg * (1 - lutMix) + sample1d(fallbackLut.diagG, vg) * lutMix;
+            vb = vb * (1 - lutMix) + sample1d(fallbackLut.diagB, vb) * lutMix;
+          }
+          rsArr.push(vr.toFixed(4));
+          gsArr.push(vg.toFixed(4));
+          bsArr.push(vb.toFixed(4));
+        }
+        const rStr = rsArr.join(' ');
+        const gStr = gsArr.join(' ');
+        const bStr = bsArr.join(' ');
+        if (st.toneRStr !== rStr) { st.toneRStr = rStr; funcR.setAttribute('tableValues', rStr); }
+        if (st.toneGStr !== gStr) { st.toneGStr = gStr; funcG.setAttribute('tableValues', gStr); }
+        if (st.toneBStr !== bStr) { st.toneBStr = bStr; funcB.setAttribute('tableValues', bStr); }
+      }
+    }
+
+    // 3. Sharpen convolve kernel
+    if (sharpEl) {
+      const k = g.sharpen > 0 ? (g.sharpen / 100) * 0.65 : 0;
+      const ks = k > 0
+        ? `0 ${(-k).toFixed(4)} 0 ${(-k).toFixed(4)} ${(1 + 4 * k).toFixed(4)} ${(-k).toFixed(4)} 0 ${(-k).toFixed(4)} 0`
+        : '0 0 0 0 1 0 0 0 0';
+      if (st.sharpenStr !== ks) {
+        st.sharpenStr = ks;
+        sharpEl.setAttribute('kernelMatrix', ks);
+      }
     }
   }
 
   function buildClipCssFilter(clip, slot = 'A') {
     const playerKey = String(slot || 'A').toLowerCase() === 'b' ? 'b' : 'a';
     if (!clip || isClipColorDefault(clip)) return '';
-    const exposure = clampColorGrade(clip.exposure);
-    const saturation = clampColorGrade(clip.saturation);
-    const contrast = clampColorGrade(clip.contrast);
-    const hue = clampHueGrade(clip.hue);
-    const expGain = Math.max(0.05, 1 + exposure / 100);
-    const satGain = Math.max(0, 1 + saturation / 100);
-    const conGain = Math.max(0, 1 + contrast / 100);
-    const needsRgbSvg =
-      clampColorGrade(clip.red) !== 0 || clampColorGrade(clip.green) !== 0 || clampColorGrade(clip.blue) !== 0;
-    let cssFilter = `brightness(${expGain}) contrast(${conGain}) saturate(${satGain}) hue-rotate(${hue}deg)`;
-    if (needsRgbSvg) {
+    const g = normalizeClipColorFields(clip);
+    const expGain = Math.max(0.05, 1 + g.exposure / 100);
+    const satGain = Math.max(0, 1 + g.saturation / 100);
+    const conGain = Math.max(0, 1 + g.contrast / 100);
+    const fallbackLutActive = Boolean(g.lutFile && g.lutIntensity > 0 && state.lutRenderer && state.lutRenderer.unavailable);
+    const needsSvgGrade =
+      g.brightness !== 0 || g.gamma !== 0 || g.highlights !== 0 || g.shadows !== 0 || g.whites !== 0 || g.blacks !== 0 || g.fade > 0 ||
+      g.temperature !== 0 || g.tint !== 0 || g.vibrance !== 0 ||
+      g.red !== 0 || g.green !== 0 || g.blue !== 0 ||
+      g.splitShadR !== 0 || g.splitShadG !== 0 || g.splitShadB !== 0 ||
+      g.splitMidR !== 0 || g.splitMidG !== 0 || g.splitMidB !== 0 ||
+      g.splitHighR !== 0 || g.splitHighG !== 0 || g.splitHighB !== 0 ||
+      fallbackLutActive;
+    const needsSharpen = g.sharpen > 0;
+    let cssFilter = `brightness(${expGain}) contrast(${conGain}) saturate(${satGain}) hue-rotate(${g.hue}deg)`;
+    if (needsSvgGrade || needsSharpen) {
       updateSlotSvgMatrix(slot, clip);
+    }
+    if (needsSvgGrade) {
       cssFilter += ` url(#clip-rgb-filter-${playerKey})`;
+    }
+    if (needsSharpen) {
+      cssFilter += ` url(#clip-sharpen-filter-${playerKey})`;
     }
     return cssFilter;
   }
@@ -13173,12 +14039,20 @@
         state.slotState.A.filterStr = nextFilter;
         el.videoPlayerA.style.filter = nextFilter;
       }
+      if (state.activeVideoSlot === 'A') {
+        updateClipVignetteOverlay(clip);
+        renderActiveLutPreviewFrame(clip);
+      }
     }
     if (state.slotState.B.clipId === clip.id) {
       const nextFilter = buildClipCssFilter(clip, 'B');
       if (state.slotState.B.filterStr !== nextFilter) {
         state.slotState.B.filterStr = nextFilter;
         el.videoPlayerB.style.filter = nextFilter;
+      }
+      if (state.activeVideoSlot === 'B') {
+        updateClipVignetteOverlay(clip);
+        renderActiveLutPreviewFrame(clip);
       }
     }
   }
@@ -13201,6 +14075,9 @@
     if (st.filterStr !== nextFilter) {
       st.filterStr = nextFilter;
       player.style.filter = nextFilter;
+    }
+    if (slot === state.activeVideoSlot) {
+      updateClipVignetteOverlay(clip);
     }
   }
 
@@ -13783,13 +14660,9 @@
         Number(Number(c.speed) > 0 ? c.speed : 1).toFixed(4),
         c.reversed ? 1 : 0,
         c.mirrored ? 1 : 0,
-        clampColorGrade(c.exposure),
-        clampColorGrade(c.saturation),
-        clampColorGrade(c.contrast),
-        clampHueGrade(c.hue),
-        clampColorGrade(c.red),
-        clampColorGrade(c.green),
-        clampColorGrade(c.blue),
+        ...COLOR_GRADE_FIELDS.map((f) => f.clamp(c[f.key])),
+        normalizeLutFile(c.lutFile) || '',
+        clampColorGrade0100(c.lutIntensity, 100),
         getClipForced48Engine(c) || '',
       ].join(',');
     return [
@@ -14542,6 +15415,7 @@
 
     setPreviewClipBadge(formatClipBadgeText(clip, src));
     if (state.lastRenderedColorClipId !== clip.id) renderColorGradingPanel();
+    renderActiveLutPreviewFrame(clip);
   }
 
   function syncSlotDuringPlayback(
@@ -14959,6 +15833,7 @@
         if (state.lastRenderedColorClipId !== clip.id) {
           renderColorGradingPanel();
         }
+        renderActiveLutPreviewFrame(clip);
       } else {
         showBlackScreenPreview();
       }
@@ -17680,6 +18555,7 @@
           st.frameReady = true;
         }
         completePausedSwap();
+        if (slot === state.activeVideoSlot) renderActiveLutPreviewFrame();
       };
       player.addEventListener('loadeddata', onFrameReadyEvent);
       player.addEventListener('canplay', onFrameReadyEvent);
@@ -18733,6 +19609,14 @@
       ) {
         closeSourceDeleteConfirmPopover();
       }
+      if (
+        state.pendingLutDelete &&
+        el.lutDeleteConfirmPopover &&
+        !el.lutDeleteConfirmPopover.contains(e.target) &&
+        !(e.target.closest && e.target.closest('#cgLutDeleteBtn'))
+      ) {
+        closeLutDeleteConfirmPopover();
+      }
     });
 
     let volumeUndoPending = false;
@@ -19612,16 +20496,74 @@
     el.startExportBtn.onclick = startExport;
 
     // Color Grading Sliders (live preview drag + push Undo only on release)
+    // Collapsible Color Panel Group Headers & Per-Group Reset
+    document.querySelectorAll('#colorGradingPanel .cg-section-header[data-cg-group]').forEach((hdr) => {
+      hdr.addEventListener('click', () => {
+        const gk = hdr.dataset.cgGroup;
+        const map = loadCgGroupsOpenState();
+        map[gk] = !map[gk];
+        saveCgGroupsOpenState();
+        applyCgGroupsOpenUI();
+      });
+    });
+    document.querySelectorAll('#colorGradingPanel .cg-section-reset-btn[data-cg-group-reset]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const gk = btn.dataset.cgGroupReset;
+        const keys = COLOR_GRADE_GROUP_FIELDS[gk];
+        if (!keys) return;
+        const target = getColorGradeTargetClip();
+        if (!target || !target.clip) return;
+        const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
+        if (targetClips.every((c) => isClipColorGroupDefault(c, gk))) return;
+        state.cgPreDragSnapshot = null;
+        pushUndoState();
+        for (const c of targetClips) {
+          for (const k of keys) {
+            if (k === 'lutFile') c.lutFile = null;
+            else if (k === 'lutIntensity') c.lutIntensity = 100;
+            else c[k] = 0;
+          }
+        }
+        renderColorGradingPanel();
+        for (const c of targetClips) applyLiveColorFilterToActiveSlots(c);
+        syncPreviewAtCurrentFrame();
+        scheduleAutoSave();
+      });
+    });
+
+    // Split Tone Range Tabs (Shadows / Midtones / Highlights)
+    document.querySelectorAll('#colorGradingPanel .cg-split-tab[data-split-zone]').forEach((tab) => {
+      tab.addEventListener('click', () => {
+        const z = tab.dataset.splitZone;
+        if (z !== 'shad' && z !== 'mid' && z !== 'high') return;
+        state.activeSplitZone = z;
+        renderColorGradingPanel();
+      });
+    });
+
+    // Static Color Sliders (Tone, Color & WB, RGB, Sharpen, Vignette, LUT Strength)
     const colorSliderSpecs = [
-      { field: 'exposure', slider: el.cgExposureSlider, badge: el.cgExposureVal, clamp: clampColorGrade, fmt: formatSignedGrade },
-      { field: 'saturation', slider: el.cgSaturationSlider, badge: el.cgSaturationVal, clamp: clampColorGrade, fmt: formatSignedGrade },
-      { field: 'contrast', slider: el.cgContrastSlider, badge: el.cgContrastVal, clamp: clampColorGrade, fmt: formatSignedGrade },
-      { field: 'hue', slider: el.cgHueSlider, badge: el.cgHueVal, clamp: clampHueGrade, fmt: formatSignedHue },
-      { field: 'red', slider: el.cgRedSlider, badge: el.cgRedVal, clamp: clampColorGrade, fmt: formatSignedGrade },
-      { field: 'green', slider: el.cgGreenSlider, badge: el.cgGreenVal, clamp: clampColorGrade, fmt: formatSignedGrade },
-      { field: 'blue', slider: el.cgBlueSlider, badge: el.cgBlueVal, clamp: clampColorGrade, fmt: formatSignedGrade },
+      ...COLOR_GRADE_FIELDS
+        .filter((f) => f.group !== 'split')
+        .map((f) => ({
+          field: f.key,
+          def: f.def,
+          slider: document.getElementById(`cg${f.key.charAt(0).toUpperCase()}${f.key.slice(1)}Slider`),
+          badge: document.getElementById(`cg${f.key.charAt(0).toUpperCase()}${f.key.slice(1)}Val`),
+          clamp: f.clamp,
+          fmt: f.fmt,
+        })),
+      {
+        field: 'lutIntensity',
+        def: 100,
+        slider: el.cgLutIntensitySlider,
+        badge: el.cgLutIntensityVal,
+        clamp: (v) => clampColorGrade0100(v, 100),
+        fmt: formatLutStrength,
+      },
     ];
-    for (const { field, slider, badge, clamp, fmt } of colorSliderSpecs) {
+    for (const { field, def, slider, badge, clamp, fmt } of colorSliderSpecs) {
       if (!slider) continue;
       const beginBaseline = () => {
         const target = getColorGradeTargetClip();
@@ -19651,6 +20593,7 @@
             scheduleAutoSave();
           }
         }
+        renderColorGradingPanel();
       };
 
       slider.addEventListener('pointerdown', beginBaseline);
@@ -19681,10 +20624,10 @@
         if (!target || !target.clip) return;
         const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
         state.cgPreDragSnapshot = null;
-        if (targetClips.every((c) => clamp(c[field]) === 0)) return;
+        if (targetClips.every((c) => clamp(c[field]) === def)) return;
         pushUndoState();
         for (const c of targetClips) {
-          c[field] = 0;
+          c[field] = def;
         }
         renderColorGradingPanel();
         for (const c of targetClips) {
@@ -19694,40 +20637,450 @@
         scheduleAutoSave();
       });
     }
+
+    // Dynamic Split Tone R/G/B Sliders
+    const splitSpecs = [
+      { ch: 'R', slider: el.cgSplitRSlider, badge: el.cgSplitRVal },
+      { ch: 'G', slider: el.cgSplitGSlider, badge: el.cgSplitGVal },
+      { ch: 'B', slider: el.cgSplitBSlider, badge: el.cgSplitBVal },
+    ];
+    for (const { ch, slider, badge } of splitSpecs) {
+      if (!slider) continue;
+      const getField = () => getSplitZoneFieldKey(state.activeSplitZone || 'shad', ch);
+      const beginBaseline = () => {
+        const target = getColorGradeTargetClip();
+        if (!target || !target.clip || state.cgPreDragSnapshot) return;
+        const fKey = getField();
+        const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
+        state.cgPreDragSnapshot = {
+          field: fKey,
+          clipId: target.clip.id,
+          snapshot: captureSnapshot(),
+          startVals: new Map(targetClips.map((c) => [c.id, clampColorGrade(c[fKey])])),
+        };
+      };
+      const commitChange = () => {
+        const fKey = getField();
+        if (!state.cgPreDragSnapshot || state.cgPreDragSnapshot.field !== fKey) return;
+        const target = getColorGradeTargetClip();
+        const baseline = state.cgPreDragSnapshot;
+        state.cgPreDragSnapshot = null;
+        if (target && target.clip && target.clip.id === baseline.clipId) {
+          const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
+          const changed = targetClips.some((c) => clampColorGrade(c[fKey]) !== baseline.startVals.get(c.id));
+          if (changed) {
+            const hist = getProjectHistory();
+            hist.undo.push(baseline.snapshot);
+            if (hist.undo.length > 80) hist.undo.shift();
+            hist.redo = [];
+            updateUndoRedoButtons();
+            scheduleAutoSave();
+          }
+        }
+        renderColorGradingPanel();
+      };
+      slider.addEventListener('pointerdown', beginBaseline);
+      slider.addEventListener('keydown', () => beginBaseline());
+      slider.addEventListener('input', () => {
+        if (state.previewSourceId) exitSourcePreview({ restorePreview: true });
+        const target = getColorGradeTargetClip();
+        if (!target || !target.clip) return;
+        const fKey = getField();
+        if (!state.cgPreDragSnapshot) beginBaseline();
+        const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
+        const nextVal = clampColorGrade(slider.value);
+        if (badge) badge.textContent = formatSignedGrade(nextVal);
+        for (const c of targetClips) {
+          c[fKey] = nextVal;
+          applyLiveColorFilterToActiveSlots(c);
+        }
+        if (el.cgResetAllBtn) el.cgResetAllBtn.disabled = targetClips.every((c) => isClipColorDefault(c));
+      });
+      slider.addEventListener('change', commitChange);
+      slider.addEventListener('pointerup', commitChange);
+      slider.addEventListener('keyup', commitChange);
+      slider.addEventListener('dblclick', () => {
+        const target = getColorGradeTargetClip();
+        if (!target || !target.clip) return;
+        const fKey = getField();
+        const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
+        state.cgPreDragSnapshot = null;
+        if (targetClips.every((c) => clampColorGrade(c[fKey]) === 0)) return;
+        pushUndoState();
+        for (const c of targetClips) c[fKey] = 0;
+        renderColorGradingPanel();
+        for (const c of targetClips) applyLiveColorFilterToActiveSlots(c);
+        syncPreviewAtCurrentFrame();
+        scheduleAutoSave();
+      });
+    }
+
+    // +/- Step Buttons for Static & Split Tone Sliders
     const colorSpecMap = new Map(colorSliderSpecs.map((spec) => [spec.field, spec]));
     document.querySelectorAll('#colorGradingPanel .cg-sign-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const field = btn.dataset.cgField;
-        const step = Number(btn.dataset.cgStep);
-        const spec = colorSpecMap.get(field);
-        if (!spec || !Number.isFinite(step) || step === 0) return;
-
-        if (state.previewSourceId) {
-          exitSourcePreview({ restorePreview: true });
-        }
+        if (state.previewSourceId) exitSourcePreview({ restorePreview: true });
         const target = getColorGradeTargetClip();
         if (!target || !target.clip) return;
         const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
         state.cgPreDragSnapshot = null;
 
-        const curPrimaryVal = spec.clamp(target.clip[field]);
-        const nextVal = spec.clamp(curPrimaryVal + step);
-        if (targetClips.every((c) => spec.clamp(c[field]) === nextVal)) {
+        if (btn.classList.contains('cg-split-sign-btn')) {
+          const ch = btn.dataset.cgSplitChannel;
+          const step = Number(btn.dataset.cgSplitStep);
+          if (!ch || !Number.isFinite(step) || step === 0) return;
+          const fKey = getSplitZoneFieldKey(state.activeSplitZone || 'shad', ch);
+          const nextVal = clampColorGrade(clampColorGrade(target.clip[fKey]) + step);
+          if (targetClips.every((c) => clampColorGrade(c[fKey]) === nextVal)) return;
+          pushUndoState();
+          for (const c of targetClips) c[fKey] = nextVal;
+          renderColorGradingPanel();
+          for (const c of targetClips) applyLiveColorFilterToActiveSlots(c);
+          syncPreviewAtCurrentFrame();
+          scheduleAutoSave();
           return;
         }
 
+        const field = btn.dataset.cgField;
+        const step = Number(btn.dataset.cgStep);
+        const spec = colorSpecMap.get(field);
+        if (!spec || !Number.isFinite(step) || step === 0) return;
+        const curPrimaryVal = spec.clamp(target.clip[field]);
+        const nextVal = spec.clamp(curPrimaryVal + step);
+        if (targetClips.every((c) => spec.clamp(c[field]) === nextVal)) return;
         pushUndoState();
-        for (const c of targetClips) {
-          c[field] = nextVal;
-        }
+        for (const c of targetClips) c[field] = nextVal;
         renderColorGradingPanel();
-        for (const c of targetClips) {
-          applyLiveColorFilterToActiveSlots(c);
-        }
+        for (const c of targetClips) applyLiveColorFilterToActiveSlots(c);
         syncPreviewAtCurrentFrame();
         scheduleAutoSave();
       });
     });
+
+    // .cube LUT Select, Upload & Cursor-Anchored Delete
+    if (el.cgLutSelect) {
+      el.cgLutSelect.addEventListener('change', () => {
+        const target = getColorGradeTargetClip();
+        if (!target || !target.clip) return;
+        const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
+        const nextLut = normalizeLutFile(el.cgLutSelect.value);
+        if (targetClips.every((c) => normalizeLutFile(c.lutFile) === nextLut)) return;
+        pushUndoState();
+        for (const c of targetClips) {
+          c.lutFile = nextLut;
+          if (nextLut && clampColorGrade0100(c.lutIntensity, 100) === 0) c.lutIntensity = 100;
+        }
+        if (nextLut) ensureLutLoaded(nextLut);
+        renderColorGradingPanel();
+        for (const c of targetClips) applyLiveColorFilterToActiveSlots(c);
+        syncPreviewAtCurrentFrame();
+        scheduleAutoSave();
+      });
+    }
+    if (el.cgLutUploadBtn && el.cgLutFileInput) {
+      el.cgLutUploadBtn.addEventListener('click', () => el.cgLutFileInput.click());
+      el.cgLutFileInput.addEventListener('change', async () => {
+        const file = el.cgLutFileInput.files?.[0];
+        el.cgLutFileInput.value = '';
+        if (!file) return;
+        if (!/\.cube$/i.test(file.name)) {
+          showToast('Please select a .cube LUT file.', 'error');
+          return;
+        }
+        if (file.size > 16 * 1024 * 1024) {
+          showToast('LUT file exceeds 16 MB limit.', 'error');
+          return;
+        }
+        try {
+          const contentText = await file.text();
+          const res = await apiJson('/api/luts/upload', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ filename: file.name, contentText }),
+          });
+          await loadCustomLuts();
+          const uploaded = res?.lut;
+          if (uploaded?.filename) {
+            state.parsedLutCache.delete(uploaded.filename);
+            ensureLutLoaded(uploaded.filename);
+            const target = getColorGradeTargetClip();
+            if (target && target.clip) {
+              const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
+              pushUndoState();
+              for (const c of targetClips) {
+                c.lutFile = uploaded.filename;
+                c.lutIntensity = 100;
+              }
+              renderColorGradingPanel();
+              for (const c of targetClips) applyLiveColorFilterToActiveSlots(c);
+              syncPreviewAtCurrentFrame();
+              scheduleAutoSave();
+            }
+            showToast(`Uploaded LUT: ${uploaded.label || uploaded.filename}`, 'success');
+          }
+        } catch (err) {
+          showToast(`LUT upload failed: ${err.message}`, 'error');
+        }
+      });
+    }
+    if (el.cgLutDeleteBtn) {
+      el.cgLutDeleteBtn.addEventListener('click', (e) => {
+        const target = getColorGradeTargetClip();
+        const activeLut = target && target.clip ? normalizeLutFile(target.clip.lutFile) : null;
+        if (!activeLut) return;
+        const match = (state.customLuts || []).find((it) => it.filename === activeLut);
+        if (!match) return;
+        openLutDeleteConfirmPopover(match, el.cgLutDeleteBtn, e);
+      });
+    }
+    if (el.lutDeleteCancelBtn) {
+      el.lutDeleteCancelBtn.addEventListener('click', closeLutDeleteConfirmPopover);
+    }
+    if (el.lutDeleteConfirmBtn) {
+      el.lutDeleteConfirmBtn.addEventListener('click', async () => {
+        const pending = state.pendingLutDelete;
+        closeLutDeleteConfirmPopover();
+        if (!pending) return;
+        try {
+          await apiJson(`/api/luts/${encodeURIComponent(pending.filename)}`, { method: 'DELETE' });
+          state.parsedLutCache.delete(pending.filename);
+          const t1 = state.project?.tracks?.track1 || [];
+          const affected = t1.filter((c) => normalizeLutFile(c.lutFile) === pending.filename);
+          if (affected.length > 0) {
+            pushUndoState();
+            for (const c of affected) {
+              c.lutFile = null;
+              applyLiveColorFilterToActiveSlots(c);
+            }
+            scheduleAutoSave();
+          }
+          await loadCustomLuts();
+          renderColorGradingPanel();
+          syncPreviewAtCurrentFrame();
+          showToast(`Deleted LUT: ${pending.label}`, 'info');
+        } catch (err) {
+          showToast(`Could not delete LUT: ${err.message}`, 'error');
+        }
+      });
+    }
+
+    // Copy / Paste Color Grade
+    if (el.cgCopyBtn) {
+      el.cgCopyBtn.addEventListener('click', () => {
+        const target = getColorGradeTargetClip();
+        if (!target || !target.clip) return;
+        state.copiedColorGrade = extractClipColorGrade(target.clip);
+        renderColorGradingPanel();
+        showToast('Copied color grade', 'success');
+      });
+    }
+    if (el.cgPasteBtn) {
+      el.cgPasteBtn.addEventListener('click', () => {
+        if (!state.copiedColorGrade) return;
+        const target = getColorGradeTargetClip();
+        if (!target || !target.clip) return;
+        const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
+        pushUndoState();
+        for (const c of targetClips) {
+          applyClipColorGrade(c, state.copiedColorGrade);
+          applyLiveColorFilterToActiveSlots(c);
+        }
+        renderColorGradingPanel();
+        syncPreviewAtCurrentFrame();
+        scheduleAutoSave();
+        showToast(`Pasted color grade to ${targetClips.length > 1 ? `${targetClips.length} clips` : 'clip'}`, 'success');
+      });
+    }
+
+    // Auto Color Match to Adjacent Neighbor Clip
+    const sampleClipFrameStats = async (clip, whichBoundary, applyGrade = false) => {
+      const url = buildVideoClipStreamUrl(clip);
+      const vid = document.createElement('video');
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.preload = 'auto';
+      vid.src = url;
+      const inSec = (Number(clip.inFrame) || 0) / FPS;
+      const outSec = Math.max(inSec + 1 / FPS, ((Number(clip.outFrame) || (Number(clip.inFrame) || 0) + 1) - 1) / FPS);
+      let seekSec = inSec;
+      if (whichBoundary === 'end') seekSec = clip.reversed ? inSec : outSec;
+      else if (whichBoundary === 'start') seekSec = clip.reversed ? outSec : inSec;
+      else seekSec = Math.max(inSec, Math.min(outSec, (inSec + outSec) * 0.5));
+      try {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('Frame load timed out')), 7000);
+          vid.onloadedmetadata = () => {
+            const clamped = Math.max(0, Math.min(Math.max(0, (vid.duration || seekSec) - 0.02), seekSec));
+            vid.onseeked = () => { clearTimeout(timer); resolve(); };
+            vid.onerror = () => { clearTimeout(timer); reject(new Error('Video decode failed')); };
+            if (Math.abs(vid.currentTime - clamped) < 0.005) {
+              if (vid.readyState >= 2) {
+                clearTimeout(timer);
+                resolve();
+              } else {
+                vid.onloadeddata = () => { clearTimeout(timer); resolve(); };
+              }
+            } else {
+              vid.currentTime = clamped;
+            }
+          };
+          vid.onerror = () => { clearTimeout(timer); reject(new Error('Video load failed')); };
+        });
+        const w = 160;
+        const h = 90;
+        const cvs = document.createElement('canvas');
+        cvs.width = w;
+        cvs.height = h;
+        const ctx = cvs.getContext('2d');
+        ctx.drawImage(vid, 0, 0, w, h);
+        const img = ctx.getImageData(0, 0, w, h).data;
+        const g = applyGrade ? normalizeClipColorFields(clip) : COLOR_GRADE_DEFAULTS;
+        const expGain = Math.max(0.05, 1 + g.exposure / 100);
+        const conGain = Math.max(0, 1 + g.contrast / 100);
+        const satGain = Math.max(0, 1 + g.saturation / 100);
+        const temp = g.temperature / 100;
+        const tn = g.tint / 100;
+        const wbR = Math.max(0.2, Math.min(2.0, 1 + temp * 0.25 + tn * 0.12));
+        const wbG = Math.max(0.2, Math.min(2.0, 1 - tn * 0.22));
+        const wbB = Math.max(0.2, Math.min(2.0, 1 - temp * 0.25 + tn * 0.12));
+        const rGain = Math.max(0, (1 + g.red / 100) * wbR);
+        const gGain = Math.max(0, (1 + g.green / 100) * wbG);
+        const bGain = Math.max(0, (1 + g.blue / 100) * wbB);
+        const x0 = Math.floor(w * 0.08);
+        const x1 = Math.ceil(w * 0.92);
+        const y0 = Math.floor(h * 0.08);
+        const y1 = Math.ceil(h * 0.92);
+        let sumR = 0; let sumG = 0; let sumB = 0;
+        let sumY = 0; let sumY2 = 0; let sumSat = 0; let count = 0;
+        for (let y = y0; y < y1; y += 1) {
+          for (let x = x0; x < x1; x += 1) {
+            const p = (y * w + x) * 4;
+            let r = img[p] / 255;
+            let gr = img[p + 1] / 255;
+            let b = img[p + 2] / 255;
+            if (applyGrade) {
+              r = Math.max(0, Math.min(1, ((r * expGain - 0.5) * conGain + 0.5) * rGain));
+              gr = Math.max(0, Math.min(1, ((gr * expGain - 0.5) * conGain + 0.5) * gGain));
+              b = Math.max(0, Math.min(1, ((b * expGain - 0.5) * conGain + 0.5) * bGain));
+              const lm0 = 0.2126 * r + 0.7152 * gr + 0.0722 * b;
+              r = Math.max(0, Math.min(1, lm0 + (r - lm0) * satGain));
+              gr = Math.max(0, Math.min(1, lm0 + (gr - lm0) * satGain));
+              b = Math.max(0, Math.min(1, lm0 + (b - lm0) * satGain));
+            }
+            const luma = 0.2126 * r + 0.7152 * gr + 0.0722 * b;
+            if (luma <= 0.015) continue;
+            const mx = Math.max(r, gr, b);
+            const mn = Math.min(r, gr, b);
+            const sat = mx > 0.001 ? (mx - mn) / mx : 0;
+            sumR += r; sumG += gr; sumB += b;
+            sumY += luma; sumY2 += luma * luma; sumSat += sat;
+            count += 1;
+          }
+        }
+        if (count === 0) return { meanR: 0.5, meanG: 0.5, meanB: 0.5, meanY: 0.5, stdY: 0.2, meanSat: 0 };
+        const meanY = sumY / count;
+        return {
+          meanR: sumR / count,
+          meanG: sumG / count,
+          meanB: sumB / count,
+          meanY,
+          stdY: Math.sqrt(Math.max(0.0001, sumY2 / count - meanY * meanY)),
+          meanSat: sumSat / count,
+        };
+      } finally {
+        vid.pause();
+        vid.removeAttribute('src');
+        vid.load();
+      }
+    };
+
+    if (el.cgAutoMatchBtn) {
+      el.cgAutoMatchBtn.addEventListener('click', async () => {
+        if (state.autoMatchBusy || !state.project) return;
+        const target = getColorGradeTargetClip();
+        if (!target || !target.clip) return;
+        const t1 = state.project.tracks?.track1 || [];
+        const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
+        const targetIds = new Set(targetClips.map((c) => c.id));
+        const firstIdx = t1.findIndex((c) => targetIds.has(c.id));
+        const lastIdx = (() => {
+          let idx = firstIdx;
+          for (let i = firstIdx; i < t1.length; i += 1) if (targetIds.has(t1[i].id)) idx = i;
+          return idx;
+        })();
+        let refClip = null;
+        let refLabel = 'previous clip';
+        let refBoundary = 'end';
+        let curBoundary = 'start';
+        if (firstIdx > 0) {
+          refClip = t1[firstIdx - 1];
+          refLabel = 'previous clip';
+          refBoundary = 'end';
+          curBoundary = 'start';
+        } else if (lastIdx >= 0 && lastIdx < t1.length - 1) {
+          refClip = t1[lastIdx + 1];
+          refLabel = 'next clip';
+          refBoundary = 'start';
+          curBoundary = 'end';
+        }
+        if (!refClip) {
+          showToast('Add at least 2 video clips to auto-match color.', 'warn');
+          return;
+        }
+        state.autoMatchBusy = true;
+        renderColorGradingPanel();
+        try {
+          const [refStats, curStats] = await Promise.all([
+            sampleClipFrameStats(refClip, refBoundary, true),
+            sampleClipFrameStats(target.clip, curBoundary, false),
+          ]);
+          const expRaw = ((refStats.meanY / Math.max(0.05, curStats.meanY)) - 1) * 100;
+          const nextExp = Math.max(-55, Math.min(55, Math.round(expRaw)));
+          const conRaw = ((refStats.stdY / Math.max(0.04, curStats.stdY)) - 1) * 70;
+          const nextCon = Math.max(-45, Math.min(45, Math.round(conRaw)));
+          const satRaw = curStats.meanSat > 0.03
+            ? ((refStats.meanSat / curStats.meanSat) - 1) * 65
+            : 0;
+          const nextSat = Math.max(-45, Math.min(45, Math.round(satRaw)));
+          const refR = refStats.meanR / Math.max(0.04, refStats.meanY);
+          const refG = refStats.meanG / Math.max(0.04, refStats.meanY);
+          const refB = refStats.meanB / Math.max(0.04, refStats.meanY);
+          const curR = curStats.meanR / Math.max(0.04, curStats.meanY);
+          const curG = curStats.meanG / Math.max(0.04, curStats.meanY);
+          const curB = curStats.meanB / Math.max(0.04, curStats.meanY);
+          const rRatio = Math.max(0.5, Math.min(2.0, refR / Math.max(0.08, curR)));
+          const gRatio = Math.max(0.5, Math.min(2.0, refG / Math.max(0.08, curG)));
+          const bRatio = Math.max(0.5, Math.min(2.0, refB / Math.max(0.08, curB)));
+          const nextTemp = Math.max(-65, Math.min(65, Math.round(((rRatio - bRatio) / 0.5) * 100)));
+          const nextTint = Math.max(-55, Math.min(55, Math.round(((1 - gRatio) / 0.22) * 100)));
+
+          pushUndoState();
+          for (const c of targetClips) {
+            c.exposure = nextExp;
+            c.brightness = 0;
+            c.contrast = nextCon;
+            c.saturation = nextSat;
+            c.temperature = nextTemp;
+            c.tint = nextTint;
+            c.red = 0;
+            c.green = 0;
+            c.blue = 0;
+            applyLiveColorFilterToActiveSlots(c);
+          }
+          renderColorGradingPanel();
+          syncPreviewAtCurrentFrame();
+          scheduleAutoSave();
+          const refSrc = getSourceById(refClip.sourceId);
+          showToast(`Auto-matched color to ${refLabel}${refSrc ? ` (${refSrc.name})` : ''}`, 'success');
+        } catch (err) {
+          showToast(`Auto-match failed: ${err.message}`, 'error');
+        } finally {
+          state.autoMatchBusy = false;
+          renderColorGradingPanel();
+        }
+      });
+    }
+
     if (el.cgResetAllBtn) {
       el.cgResetAllBtn.onclick = () => {
         const target = getColorGradeTargetClip();
@@ -19739,13 +21092,7 @@
         state.cgPreDragSnapshot = null;
         pushUndoState();
         for (const c of targetClips) {
-          c.exposure = 0;
-          c.saturation = 0;
-          c.contrast = 0;
-          c.hue = 0;
-          c.red = 0;
-          c.green = 0;
-          c.blue = 0;
+          applyClipColorGrade(c, COLOR_GRADE_DEFAULTS);
         }
         renderColorGradingPanel();
         for (const c of targetClips) {
@@ -20233,6 +21580,10 @@
         closeSourceDeleteConfirmPopover();
         return;
       }
+      if (e.key === 'Escape' && state.pendingLutDelete) {
+        closeLutDeleteConfirmPopover();
+        return;
+      }
       if (e.key === 'Escape' && (state.a0MenuOpen || state.fxMenuOpen || state.textMenuOpen || state.interpQueueOpen || state.tagPopoverProjectId || state.videoContextClipId || state.audioContextClipId || state.fxContextFilterId || state.activeTextContextId)) {
         closeA0MenuPopover();
         closeFxMenuPopover();
@@ -20362,7 +21713,9 @@
       } catch {}
     }
     wireEvents();
+    applyCgGroupsOpenUI();
     loadCustomFonts();
+    loadCustomLuts();
 
     try {
       state.systemStatus = await apiJson('/api/system/status');

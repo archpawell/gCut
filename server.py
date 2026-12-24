@@ -218,6 +218,10 @@ MONTAGE_ROOT = os.path.join(HOME_DIR, 'Documents', 'MontageStudio')
 PROJECTS_ROOT = os.path.join(MONTAGE_ROOT, 'projects')
 PROJECT_TAGS_FILE = os.path.join(MONTAGE_ROOT, 'project_tags.json')
 CUSTOM_FONTS_DIR = os.path.join(MONTAGE_ROOT, 'fonts')
+CUSTOM_LUTS_DIR = os.path.join(MONTAGE_ROOT, 'luts')
+CUSTOM_LUTS_BLENDED_DIR = os.path.join(CUSTOM_LUTS_DIR, '.blended')
+MAX_CUSTOM_LUT_BYTES = 16 * 1024 * 1024
+RE_SAFE_LUT_FILENAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._() +-]{0,95}\.cube$', re.IGNORECASE)
 DOWNLOADS_DIR = os.path.join(HOME_DIR, 'Downloads')
 PNG_TMP_UPLOAD_DIR = os.path.join(tempfile.gettempdir(), 'gcut_png_uploads')
 TOOL_TMP_UPLOAD_DIR = os.path.join(tempfile.gettempdir(), 'gcut_tool_uploads')
@@ -2256,9 +2260,86 @@ def clamp_color_grade(val):
     return max(-100, min(100, n))
 
 
+def clamp_color_grade_0_100(val, default=0):
+    if val is None or val == '' or isinstance(val, bool):
+        return max(0, min(100, int(default)))
+    n = js_round(to_number(val, default))
+    return max(0, min(100, n))
+
+
 def clamp_hue_grade(val):
     n = js_round(to_number(val, 0))
     return max(-180, min(180, n))
+
+
+def normalize_lut_file(val):
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s or '..' in s or '/' in s or '\\' in s:
+        return None
+    if os.path.basename(s) != s:
+        return None
+    if not RE_SAFE_LUT_FILENAME.match(s):
+        return None
+    return s
+
+
+def normalize_clip_color_fields(clip):
+    c = clip if isinstance(clip, dict) else {}
+    return {
+        'exposure': clamp_color_grade(c.get('exposure')),
+        'brightness': clamp_color_grade(c.get('brightness')),
+        'contrast': clamp_color_grade(c.get('contrast')),
+        'gamma': clamp_color_grade(c.get('gamma')),
+        'highlights': clamp_color_grade(c.get('highlights')),
+        'shadows': clamp_color_grade(c.get('shadows')),
+        'whites': clamp_color_grade(c.get('whites')),
+        'blacks': clamp_color_grade(c.get('blacks')),
+        'fade': clamp_color_grade_0_100(c.get('fade'), 0),
+        'temperature': clamp_color_grade(c.get('temperature')),
+        'tint': clamp_color_grade(c.get('tint')),
+        'saturation': clamp_color_grade(c.get('saturation')),
+        'vibrance': clamp_color_grade(c.get('vibrance')),
+        'hue': clamp_hue_grade(c.get('hue')),
+        'red': clamp_color_grade(c.get('red')),
+        'green': clamp_color_grade(c.get('green')),
+        'blue': clamp_color_grade(c.get('blue')),
+        'splitShadR': clamp_color_grade(c.get('splitShadR')),
+        'splitShadG': clamp_color_grade(c.get('splitShadG')),
+        'splitShadB': clamp_color_grade(c.get('splitShadB')),
+        'splitMidR': clamp_color_grade(c.get('splitMidR')),
+        'splitMidG': clamp_color_grade(c.get('splitMidG')),
+        'splitMidB': clamp_color_grade(c.get('splitMidB')),
+        'splitHighR': clamp_color_grade(c.get('splitHighR')),
+        'splitHighG': clamp_color_grade(c.get('splitHighG')),
+        'splitHighB': clamp_color_grade(c.get('splitHighB')),
+        'sharpen': clamp_color_grade_0_100(c.get('sharpen'), 0),
+        'vignette': clamp_color_grade(c.get('vignette')),
+        'lutFile': normalize_lut_file(c.get('lutFile')),
+        'lutIntensity': clamp_color_grade_0_100(c.get('lutIntensity'), 100),
+    }
+
+
+def _eval_tone_curve(t, highlights, shadows, whites, blacks, fade):
+    y = float(t)
+    if blacks != 0:
+        y += (blacks / 100.0) * 0.22 * ((1.0 - t) ** 4)
+    if shadows != 0:
+        y += (shadows / 100.0) * 0.24 * math.exp(-(((t - 0.25) / 0.22) ** 2)) * (1.0 - math.exp(-t * 14.0))
+    if highlights != 0:
+        y += (highlights / 100.0) * 0.24 * math.exp(-(((t - 0.75) / 0.22) ** 2)) * (1.0 - math.exp(-(1.0 - t) * 14.0))
+    if whites != 0:
+        y += (whites / 100.0) * 0.22 * (t ** 4)
+    y = max(0.0, min(1.0, y))
+    if fade > 0:
+        fade_lift = (fade / 100.0) * 0.22
+        y = fade_lift + y * (1.0 - fade_lift * 0.65)
+    return max(0.0, min(1.0, y))
+
+
+def _escape_ffmpeg_filter_path(p):
+    return str(p).replace('\\', '/').replace(':', '\\:').replace("'", "\\'")
 
 
 def get_transition_net_delta(trans):
@@ -2304,13 +2385,7 @@ def resolve_track1_layout_and_transitions(track1, raw_transitions):
             'outFrame': out_frame,
             'reversed': bool(clip.get('reversed')),
             'mirrored': bool(clip.get('mirrored')),
-            'exposure': clamp_color_grade(clip.get('exposure')),
-            'saturation': clamp_color_grade(clip.get('saturation')),
-            'contrast': clamp_color_grade(clip.get('contrast')),
-            'hue': clamp_hue_grade(clip.get('hue')),
-            'red': clamp_color_grade(clip.get('red')),
-            'green': clamp_color_grade(clip.get('green')),
-            'blue': clamp_color_grade(clip.get('blue')),
+            **normalize_clip_color_fields(clip),
             'durationFrames': duration_frames,
             'leftTransitionFrames': 0,
             'rightTransitionFrames': 0,
@@ -2717,13 +2792,7 @@ def normalize_project_data(project):
             clip = dict(c) if isinstance(c, dict) else {}
             clip.update({
                 'mirrored': bool(clip.get('mirrored')),
-                'exposure': clamp_color_grade(clip.get('exposure')),
-                'saturation': clamp_color_grade(clip.get('saturation')),
-                'contrast': clamp_color_grade(clip.get('contrast')),
-                'hue': clamp_hue_grade(clip.get('hue')),
-                'red': clamp_color_grade(clip.get('red')),
-                'green': clamp_color_grade(clip.get('green')),
-                'blue': clamp_color_grade(clip.get('blue')),
+                **normalize_clip_color_fields(clip),
             })
             gid = clip.get('lockGroupId')
             if isinstance(gid, str) and gid.strip():
@@ -3112,6 +3181,245 @@ def _list_custom_fonts():
             'sizeBytes': os.path.getsize(full),
         })
     return items
+
+
+def _parse_cube_lut_text(text, include_data=False):
+    if not isinstance(text, str) or '\x00' in text:
+        return None
+    is_1d = None
+    size = 0
+    title = None
+    domain_min = [0.0, 0.0, 0.0]
+    domain_max = [1.0, 1.0, 1.0]
+    triplets = [] if include_data else None
+    triplet_count = 0
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#'):
+            continue
+        upper = line.upper()
+        if upper.startswith('TITLE'):
+            parts = line.split(None, 1)
+            if len(parts) > 1:
+                title = parts[1].strip().strip('"')[:120]
+            continue
+        if upper.startswith('LUT_3D_SIZE'):
+            if is_1d is not None:
+                return None
+            parts = line.split()
+            if len(parts) != 2:
+                return None
+            try:
+                n = int(parts[1])
+            except ValueError:
+                return None
+            if n < 2 or n > 65:
+                return None
+            is_1d = False
+            size = n
+            continue
+        if upper.startswith('LUT_1D_SIZE'):
+            if is_1d is not None:
+                return None
+            parts = line.split()
+            if len(parts) != 2:
+                return None
+            try:
+                n = int(parts[1])
+            except ValueError:
+                return None
+            if n < 2 or n > 65536:
+                return None
+            is_1d = True
+            size = n
+            continue
+        if upper.startswith('DOMAIN_MIN'):
+            parts = line.split()
+            if len(parts) != 4:
+                return None
+            try:
+                vals = [float(parts[1]), float(parts[2]), float(parts[3])]
+            except ValueError:
+                return None
+            if not all(math.isfinite(v) for v in vals):
+                return None
+            domain_min = vals
+            continue
+        if upper.startswith('DOMAIN_MAX'):
+            parts = line.split()
+            if len(parts) != 4:
+                return None
+            try:
+                vals = [float(parts[1]), float(parts[2]), float(parts[3])]
+            except ValueError:
+                return None
+            if not all(math.isfinite(v) for v in vals):
+                return None
+            domain_max = vals
+            continue
+        if upper.startswith('LUT_3D_INPUT_RANGE') or upper.startswith('LUT_1D_INPUT_RANGE'):
+            parts = line.split()
+            if len(parts) != 3:
+                return None
+            try:
+                r0, r1 = float(parts[1]), float(parts[2])
+            except ValueError:
+                return None
+            if not (math.isfinite(r0) and math.isfinite(r1)):
+                return None
+            domain_min = [r0, r0, r0]
+            domain_max = [r1, r1, r1]
+            continue
+        parts = line.split()
+        if len(parts) != 3:
+            return None
+        try:
+            r, g, b = float(parts[0]), float(parts[1]), float(parts[2])
+        except ValueError:
+            return None
+        if not (math.isfinite(r) and math.isfinite(g) and math.isfinite(b)):
+            return None
+        triplet_count += 1
+        if include_data:
+            triplets.append((r, g, b))
+    if is_1d is None or size < 2:
+        return None
+    expected = size if is_1d else (size * size * size)
+    if triplet_count < expected:
+        return None
+    return {
+        'is1d': bool(is_1d),
+        'size': size,
+        'title': title,
+        'domainMin': domain_min,
+        'domainMax': domain_max,
+        'expected': expected,
+        'triplets': triplets[:expected] if include_data else None,
+    }
+
+
+def _validate_cube_lut_bytes(blob):
+    if not isinstance(blob, (bytes, bytearray)) or len(blob) == 0 or len(blob) > MAX_CUSTOM_LUT_BYTES:
+        return None
+    if b'\x00' in blob:
+        return None
+    try:
+        text = bytes(blob).decode('utf-8', errors='strict')
+    except UnicodeDecodeError:
+        return None
+    parsed = _parse_cube_lut_text(text, include_data=False)
+    if not parsed:
+        return None
+    return {
+        'is1d': parsed['is1d'],
+        'size': parsed['size'],
+        'title': parsed['title'],
+    }
+
+
+def _list_custom_luts():
+    os.makedirs(CUSTOM_LUTS_DIR, exist_ok=True)
+    items = []
+    for entry in sorted(os.listdir(CUSTOM_LUTS_DIR)):
+        if entry.startswith('.'):
+            continue
+        if not normalize_lut_file(entry):
+            continue
+        full = os.path.join(CUSTOM_LUTS_DIR, entry)
+        if not os.path.isfile(full):
+            continue
+        stem = os.path.splitext(entry)[0]
+        label = re.sub(r'[_-]+', ' ', stem).strip() or stem
+        items.append({
+            'filename': entry,
+            'label': label,
+            'url': '/api/luts/file/' + urllib.parse.quote(entry),
+            'sizeBytes': os.path.getsize(full),
+        })
+    return items
+
+
+def _resolve_custom_lut_path(lut_file):
+    safe_name = normalize_lut_file(lut_file)
+    if not safe_name:
+        return None
+    luts_real = os.path.realpath(CUSTOM_LUTS_DIR)
+    full = os.path.realpath(os.path.join(luts_real, safe_name))
+    if not full.startswith(luts_real + os.sep) or not os.path.isfile(full):
+        return None
+    return full
+
+
+def _get_blended_lut_path(lut_path, intensity):
+    inten = clamp_color_grade_0_100(intensity, 100)
+    if inten <= 0 or not lut_path or not os.path.isfile(lut_path):
+        return None, False
+    try:
+        st = os.stat(lut_path)
+        with open(lut_path, 'r', encoding='utf-8', errors='strict') as f:
+            text = f.read()
+    except Exception:
+        return None, False
+    if inten >= 100:
+        meta = _parse_cube_lut_text(text, include_data=False)
+        if not meta:
+            return None, False
+        return lut_path, meta['is1d']
+    sig_raw = '{}|{}|{}|{}'.format(os.path.abspath(lut_path), getattr(st, 'st_mtime_ns', int(st.st_mtime * 1e9)), st.st_size, inten)
+    digest = hashlib.sha256(sig_raw.encode('utf-8')).hexdigest()[:20]
+    cache_path = os.path.join(CUSTOM_LUTS_BLENDED_DIR, '{}_{}.cube'.format(digest, inten))
+    if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
+        meta = _parse_cube_lut_text(text, include_data=False)
+        if not meta:
+            return None, False
+        return cache_path, meta['is1d']
+    parsed = _parse_cube_lut_text(text, include_data=True)
+    if not parsed:
+        return None, False
+    n = parsed['size']
+    is_1d = parsed['is1d']
+    dmin = parsed['domainMin']
+    dmax = parsed['domainMax']
+    triplets = parsed['triplets']
+    p = inten / 100.0
+    inv_p = 1.0 - p
+    lines = []
+    if parsed['title']:
+        lines.append('TITLE "{}"'.format(parsed['title'].replace('"', '')))
+    lines.append(('LUT_1D_SIZE {}' if is_1d else 'LUT_3D_SIZE {}').format(n))
+    if dmin != [0.0, 0.0, 0.0]:
+        lines.append('DOMAIN_MIN {:.6f} {:.6f} {:.6f}'.format(dmin[0], dmin[1], dmin[2]))
+    if dmax != [1.0, 1.0, 1.0]:
+        lines.append('DOMAIN_MAX {:.6f} {:.6f} {:.6f}'.format(dmax[0], dmax[1], dmax[2]))
+    denom = float(max(1, n - 1))
+    span_r = dmax[0] - dmin[0]
+    span_g = dmax[1] - dmin[1]
+    span_b = dmax[2] - dmin[2]
+    if is_1d:
+        for i in range(n):
+            t = i / denom
+            id_r = dmin[0] + span_r * t
+            id_g = dmin[1] + span_g * t
+            id_b = dmin[2] + span_b * t
+            vr, vg, vb = triplets[i]
+            lines.append('{:.6f} {:.6f} {:.6f}'.format(id_r * inv_p + vr * p, id_g * inv_p + vg * p, id_b * inv_p + vb * p))
+    else:
+        idx = 0
+        for bi in range(n):
+            id_b = dmin[2] + span_b * (bi / denom)
+            for gi in range(n):
+                id_g = dmin[1] + span_g * (gi / denom)
+                for ri in range(n):
+                    id_r = dmin[0] + span_r * (ri / denom)
+                    vr, vg, vb = triplets[idx]
+                    idx += 1
+                    lines.append('{:.6f} {:.6f} {:.6f}'.format(id_r * inv_p + vr * p, id_g * inv_p + vg * p, id_b * inv_p + vb * p))
+    os.makedirs(CUSTOM_LUTS_BLENDED_DIR, exist_ok=True)
+    tmp_path = cache_path + '.tmp'
+    with open(tmp_path, 'w', encoding='utf-8', newline='\n') as f:
+        f.write('\n'.join(lines) + '\n')
+    os.replace(tmp_path, cache_path)
+    return cache_path, is_1d
 
 
 def _resolve_text_asset_path(tc, text_assets_dir):
@@ -4676,13 +4984,8 @@ def _compute_export_chunk_hash(encoding_sig, chunk_duration_frames, chunk_clips,
             'speed': round(float(c['speed']), 6),
             'reversed': bool(c.get('reversed')),
             'mirrored': bool(c.get('mirrored')),
-            'exposure': clamp_color_grade(c.get('exposure')),
-            'saturation': clamp_color_grade(c.get('saturation')),
-            'contrast': clamp_color_grade(c.get('contrast')),
-            'hue': clamp_hue_grade(c.get('hue')),
-            'red': clamp_color_grade(c.get('red')),
-            'green': clamp_color_grade(c.get('green')),
-            'blue': clamp_color_grade(c.get('blue')),
+            **normalize_clip_color_fields(c),
+            'lutStat': _get_file_stat_sig(_resolve_custom_lut_path(c.get('lutFile'))),
             'durationFrames': c['durationFrames'],
             'origDurationFrames': c.get('origDurationFrames'),
             'postTrimStart': c.get('postTrimStart'),
@@ -4900,34 +5203,7 @@ def _build_segment_ffmpeg_spec(
                 'minterpolate=fps=48:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff:scd_threshold=10'
             )
 
-        exposure = clamp_color_grade(clip.get('exposure'))
-        saturation = clamp_color_grade(clip.get('saturation'))
-        contrast = clamp_color_grade(clip.get('contrast'))
-        hue = clamp_hue_grade(clip.get('hue'))
-        red = clamp_color_grade(clip.get('red'))
-        green = clamp_color_grade(clip.get('green'))
-        blue = clamp_color_grade(clip.get('blue'))
-
-        if exposure != 0:
-            exp_factor = '{:.3f}'.format(1.0 + exposure / 100.0)
-            parts.extend([
-                'format=yuv420p',
-                "lutyuv=y='clip(16+(val-16)*{},16,235)'".format(exp_factor),
-            ])
-        if contrast != 0 or saturation != 0:
-            con_factor = '{:.3f}'.format(1.0 + contrast / 100.0)
-            sat_factor = '{:.3f}'.format(1.0 + saturation / 100.0)
-            parts.append('eq=contrast={}:saturation={}'.format(con_factor, sat_factor))
-        if hue != 0:
-            parts.append('hue=h={}'.format(hue))
-        if red != 0 or green != 0 or blue != 0:
-            r_gain = max(0.0, 1.0 + red / 100.0)
-            g_gain = max(0.0, 1.0 + green / 100.0)
-            b_gain = max(0.0, 1.0 + blue / 100.0)
-            parts.extend([
-                'colorchannelmixer=rr={:.3f}:gg={:.3f}:bb={:.3f}'.format(r_gain, g_gain, b_gain),
-                'format=yuv420p',
-            ])
+        parts.extend(_build_clip_grade_vf_parts(clip, include_mirror=False))
 
         dur_out = clip['durationFrames'] * fps_mult
         orig_dur = clip.get('origDurationFrames') or clip['durationFrames']
@@ -6482,37 +6758,108 @@ def _resolve_effective_morph_engine(requested):
     return 'ffmpeg'
 
 
-def _build_clip_grade_vf_parts(clip):
+def _build_clip_grade_vf_parts(clip, include_mirror=True):
     parts = []
-    if bool(clip.get('mirrored')):
+    if include_mirror and bool(clip.get('mirrored')):
         parts.append('hflip')
-    exposure = clamp_color_grade(clip.get('exposure'))
-    saturation = clamp_color_grade(clip.get('saturation'))
-    contrast = clamp_color_grade(clip.get('contrast'))
-    hue = clamp_hue_grade(clip.get('hue'))
-    red = clamp_color_grade(clip.get('red'))
-    green = clamp_color_grade(clip.get('green'))
-    blue = clamp_color_grade(clip.get('blue'))
+    g = normalize_clip_color_fields(clip)
+    exposure = g['exposure']
+    brightness = g['brightness']
+    contrast = g['contrast']
+    gamma = g['gamma']
+    highlights = g['highlights']
+    shadows = g['shadows']
+    whites = g['whites']
+    blacks = g['blacks']
+    fade = g['fade']
+    temperature = g['temperature']
+    tint = g['tint']
+    saturation = g['saturation']
+    vibrance = g['vibrance']
+    hue = g['hue']
+    red = g['red']
+    green = g['green']
+    blue = g['blue']
+    split_sr, split_sg, split_sb = g['splitShadR'], g['splitShadG'], g['splitShadB']
+    split_mr, split_mg, split_mb = g['splitMidR'], g['splitMidG'], g['splitMidB']
+    split_hr, split_hg, split_hb = g['splitHighR'], g['splitHighG'], g['splitHighB']
+    sharpen = g['sharpen']
+    vignette = g['vignette']
+    lut_file = g['lutFile']
+    lut_intensity = g['lutIntensity']
+
     if exposure != 0:
         exp_factor = '{:.3f}'.format(1.0 + exposure / 100.0)
         parts.extend([
             'format=yuv420p',
             "lutyuv=y='clip(16+(val-16)*{},16,235)'".format(exp_factor),
         ])
-    if contrast != 0 or saturation != 0:
-        con_factor = '{:.3f}'.format(1.0 + contrast / 100.0)
-        sat_factor = '{:.3f}'.format(1.0 + saturation / 100.0)
-        parts.append('eq=contrast={}:saturation={}'.format(con_factor, sat_factor))
+    if brightness != 0 or contrast != 0 or gamma != 0 or saturation != 0:
+        eq_args = []
+        if contrast != 0 or saturation != 0:
+            eq_args.append('contrast={:.3f}'.format(1.0 + contrast / 100.0))
+            eq_args.append('saturation={:.3f}'.format(1.0 + saturation / 100.0))
+        if brightness != 0:
+            eq_args.append('brightness={:.3f}'.format((brightness / 100.0) * 0.35))
+        if gamma != 0:
+            eq_args.append('gamma={:.3f}'.format(2.0 ** (gamma / 100.0)))
+        parts.append('eq=' + ':'.join(eq_args))
+    if highlights != 0 or shadows != 0 or whites != 0 or blacks != 0 or fade > 0:
+        ts = [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0]
+        pts = []
+        prev_y = 0.0
+        for t in ts:
+            y = _eval_tone_curve(t, highlights, shadows, whites, blacks, fade)
+            if y < prev_y:
+                y = prev_y
+            prev_y = y
+            pts.append('{:g}/{:.4f}'.format(t, y))
+        parts.append("curves=all='{}':interp=pchip".format(' '.join(pts)))
+    if vibrance != 0:
+        parts.append('vibrance=intensity={:.3f}'.format(vibrance / 100.0))
     if hue != 0:
         parts.append('hue=h={}'.format(hue))
-    if red != 0 or green != 0 or blue != 0:
-        r_gain = max(0.0, 1.0 + red / 100.0)
-        g_gain = max(0.0, 1.0 + green / 100.0)
-        b_gain = max(0.0, 1.0 + blue / 100.0)
+    if temperature != 0 or tint != 0 or red != 0 or green != 0 or blue != 0:
+        temp = temperature / 100.0
+        tn = tint / 100.0
+        wb_r = max(0.2, min(2.0, 1.0 + temp * 0.25 + tn * 0.12))
+        wb_g = max(0.2, min(2.0, 1.0 - tn * 0.22))
+        wb_b = max(0.2, min(2.0, 1.0 - temp * 0.25 + tn * 0.12))
+        r_gain = max(0.0, (1.0 + red / 100.0) * wb_r)
+        g_gain = max(0.0, (1.0 + green / 100.0) * wb_g)
+        b_gain = max(0.0, (1.0 + blue / 100.0) * wb_b)
         parts.extend([
             'colorchannelmixer=rr={:.3f}:gg={:.3f}:bb={:.3f}'.format(r_gain, g_gain, b_gain),
             'format=yuv420p',
         ])
+    if any(v != 0 for v in (split_sr, split_sg, split_sb, split_mr, split_mg, split_mb, split_hr, split_hg, split_hb)):
+        sc = 0.55 / 100.0
+        parts.extend([
+            'colorbalance=rs={:.3f}:gs={:.3f}:bs={:.3f}:rm={:.3f}:gm={:.3f}:bm={:.3f}:rh={:.3f}:gh={:.3f}:bh={:.3f}:pl=1'.format(
+                split_sr * sc, split_sg * sc, split_sb * sc,
+                split_mr * sc, split_mg * sc, split_mb * sc,
+                split_hr * sc, split_hg * sc, split_hb * sc,
+            ),
+            'format=yuv420p',
+        ])
+    if lut_file and lut_intensity > 0:
+        resolved_lut = _resolve_custom_lut_path(lut_file)
+        if resolved_lut:
+            eff_lut, is_1d = _get_blended_lut_path(resolved_lut, lut_intensity)
+            if eff_lut:
+                esc_lut = _escape_ffmpeg_filter_path(eff_lut)
+                if is_1d:
+                    parts.extend(['format=rgb24', "lut1d=file='{}'".format(esc_lut), 'format=yuv420p'])
+                else:
+                    parts.extend(['format=rgb24', "lut3d=file='{}':interp=tetrahedral".format(esc_lut), 'format=yuv420p'])
+    if sharpen > 0:
+        parts.append('cas=strength={:.3f}'.format(sharpen / 100.0))
+    if vignette > 0:
+        angle = 0.25 + (vignette / 100.0) * 1.15
+        parts.append('vignette=angle={:.4f}:mode=forward'.format(angle))
+    elif vignette < 0:
+        angle = 0.25 + (abs(vignette) / 100.0) * 0.95
+        parts.append('vignette=angle={:.4f}:mode=backward'.format(angle))
     return parts
 
 
@@ -6583,13 +6930,8 @@ def _compute_ai_morph_hash(
             'speed': round(float(speed), 6),
             'reversed': bool(clip.get('reversed')),
             'mirrored': bool(clip.get('mirrored')),
-            'exposure': clamp_color_grade(clip.get('exposure')),
-            'saturation': clamp_color_grade(clip.get('saturation')),
-            'contrast': clamp_color_grade(clip.get('contrast')),
-            'hue': clamp_hue_grade(clip.get('hue')),
-            'red': clamp_color_grade(clip.get('red')),
-            'green': clamp_color_grade(clip.get('green')),
-            'blue': clamp_color_grade(clip.get('blue')),
+            **normalize_clip_color_fields(clip),
+            'lutStat': _get_file_stat_sig(_resolve_custom_lut_path(clip.get('lutFile'))),
         }
 
     payload = {
@@ -8605,6 +8947,8 @@ RE_PROJECT_TEXT_ASSETS_CHECK = re.compile(r'^/api/projects/([^/]+)/text-assets/c
 RE_PROJECT_TEXT_ASSETS = re.compile(r'^/api/projects/([^/]+)/text-assets$')
 RE_CUSTOM_FONT_FILE = re.compile(r'^/api/fonts/file/([^/]+)$')
 RE_CUSTOM_FONT_ITEM = re.compile(r'^/api/fonts/([^/]+)$')
+RE_CUSTOM_LUT_FILE = re.compile(r'^/api/luts/file/([^/]+)$')
+RE_CUSTOM_LUT_ITEM = re.compile(r'^/api/luts/([^/]+)$')
 RE_TOOL_REGISTRY_ITEM = re.compile(r'^/api/tools/registry/([^/]+)$')
 RE_PROJECT_MASTER_START = re.compile(r'^/api/projects/([^/]+)/master/start$')
 RE_PROJECT_MASTER_UPLOAD = re.compile(r'^/api/projects/([^/]+)/master/upload$')
@@ -8845,6 +9189,13 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         m = RE_CUSTOM_FONT_FILE.match(req_path)
         if m:
             return self._handle_get_custom_font_file(urllib.parse.unquote(m.group(1)), head_only=head_only)
+
+        if req_path == '/api/luts':
+            return self._handle_list_custom_luts(head_only=head_only)
+
+        m = RE_CUSTOM_LUT_FILE.match(req_path)
+        if m:
+            return self._handle_get_custom_lut_file(urllib.parse.unquote(m.group(1)), head_only=head_only)
 
         if req_path == '/api/system/status':
             ver_info = load_local_version_info()
@@ -9112,6 +9463,88 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         except OSError as exc:
             return self.send_json(500, {'error': str(exc)})
 
+    def _handle_list_custom_luts(self, head_only=False):
+        try:
+            return self.send_json(200, {'luts': _list_custom_luts()}, head_only=head_only)
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)}, head_only=head_only)
+
+    def _handle_get_custom_lut_file(self, filename, head_only=False):
+        safe_name = normalize_lut_file(filename)
+        if not safe_name or safe_name != filename:
+            return self.send_text(400, 'Invalid LUT filename', head_only=head_only)
+        full = _resolve_custom_lut_path(safe_name)
+        if not full:
+            return self.send_text(404, 'LUT not found', head_only=head_only)
+        return self.send_file_response(
+            full,
+            content_type='text/plain; charset=utf-8',
+            no_store=False,
+            cache_control='public, max-age=31536000, immutable',
+            head_only=head_only,
+        )
+
+    def _handle_upload_custom_lut(self):
+        try:
+            payload = self.read_json_body()
+            raw_name = str(payload.get('filename') or '').strip()
+            raw_text = payload.get('contentText')
+            raw_b64 = str(payload.get('dataBase64') or '').strip()
+            if not raw_name or (raw_text is None and not raw_b64):
+                return self.send_json(400, {'error': 'filename and contentText (or dataBase64) are required'})
+            base = os.path.basename(raw_name)
+            stem, ext = os.path.splitext(base)
+            if ext.lower() != '.cube':
+                return self.send_json(400, {'error': 'Unsupported LUT extension. Please upload a .cube file'})
+            safe_stem = re.sub(r'[^a-zA-Z0-9_-]+', '_', stem).strip('_')[:64] or 'custom_lut'
+            safe_name = safe_stem + '.cube'
+            if isinstance(raw_text, str) and len(raw_text) > 0:
+                blob = raw_text.encode('utf-8')
+            else:
+                if ',' in raw_b64 and raw_b64.startswith('data:'):
+                    raw_b64 = raw_b64.split(',', 1)[1]
+                try:
+                    blob = base64.b64decode(raw_b64, validate=False)
+                except Exception:
+                    return self.send_json(400, {'error': 'Invalid base64 LUT payload'})
+            meta = _validate_cube_lut_bytes(blob)
+            if not meta:
+                return self.send_json(400, {'error': 'Invalid .cube LUT file or exceeds 16 MB limit'})
+            os.makedirs(CUSTOM_LUTS_DIR, exist_ok=True)
+            dest = os.path.join(CUSTOM_LUTS_DIR, safe_name)
+            tmp = dest + '.tmp'
+            with open(tmp, 'wb') as f:
+                f.write(blob)
+            os.replace(tmp, dest)
+            label = re.sub(r'[_-]+', ' ', safe_stem).strip() or safe_stem
+            return self.send_json(200, {
+                'lut': {
+                    'filename': safe_name,
+                    'label': label,
+                    'url': '/api/luts/file/' + urllib.parse.quote(safe_name),
+                    'sizeBytes': len(blob),
+                    'size': meta['size'],
+                    'is1d': meta['is1d'],
+                }
+            })
+        except ValueError as exc:
+            return self.send_json(413, {'error': str(exc)})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_delete_custom_lut(self, filename):
+        safe_name = normalize_lut_file(filename)
+        if not safe_name or safe_name != filename:
+            return self.send_json(400, {'error': 'Invalid LUT filename'})
+        full = _resolve_custom_lut_path(safe_name)
+        if not full:
+            return self.send_json(404, {'error': 'LUT not found'})
+        try:
+            os.remove(full)
+            return self.send_json(200, {'deleted': safe_name})
+        except OSError as exc:
+            return self.send_json(500, {'error': str(exc)})
+
     def _handle_check_text_assets(self, proj_id):
         paths_obj = get_project_paths(proj_id)
         if not paths_obj or not os.path.isfile(paths_obj['jsonFile']):
@@ -9251,6 +9684,9 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
         if req_path == '/api/fonts/upload':
             return self._handle_upload_custom_font()
+
+        if req_path == '/api/luts/upload':
+            return self._handle_upload_custom_lut()
 
         if req_path == '/api/system/update':
             return self._handle_system_update()
@@ -9407,6 +9843,9 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         m = RE_CUSTOM_FONT_ITEM.match(req_path)
         if m:
             return self._handle_delete_custom_font(urllib.parse.unquote(m.group(1)))
+        m = RE_CUSTOM_LUT_ITEM.match(req_path)
+        if m:
+            return self._handle_delete_custom_lut(urllib.parse.unquote(m.group(1)))
         m = RE_TOOL_REGISTRY_ITEM.match(req_path)
         if m:
             return self._handle_tool_registry_delete(urllib.parse.unquote(m.group(1)), query)

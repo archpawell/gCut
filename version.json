@@ -1,11 +1,24 @@
 {
-  "version": "1.9.4",
+  "version": "1.10.0",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.10.0",
+      "type": "minor",
+      "date": "2026-12-24",
+      "title": "Upgraded Color Grading Panel: Collapsible Groups, .cube 3D LUTs, Copy/Paste & Auto Match",
+      "changes": [
+        "Rebuilt the Color panel into 5 collapsible groups (Tone, Color & WB, RGB Channels, Split Tone, Detail & LUT) that remember open/closed state across refreshes, show a blue active dot when a collapsed group has adjustments, and offer per-group reset buttons while hiding zero value badges",
+        "Added Tone controls (Exposure, Brightness, Contrast, Gamma, Highlights, Shadows, Whites, Blacks, Fade), White Balance & Color controls (Temperature, Tint, Saturation, Vibrance, Hue), RGB Channels (Red, Green, Blue), 3-way Split Tone (Shadows / Midtones / Highlights tabs with R/G/B), and Detail controls (Sharpen, dark/white Vignette)",
+        "Added native .cube 3D/1D LUT support using built-in FFmpeg lut3d/lut1d (zero extra tools required): upload/delete .cube files stored in ~/Documents/MontageStudio/luts/, Strength slider (0–100%) with cached blended LUTs for export, live WebGL 3D LUT preview with 1D table fallback, and cursor-anchored delete confirmation popover",
+        "Added Copy, Paste, and Auto Color Match actions with full Undo/Redo and Locked Video Group batch grading support, sampling adjacent clip boundary frames to automatically match exposure, contrast, saturation, temperature, and tint",
+        "Achieved live-preview and FFmpeg export parity across both server.py and server.js, including chunked-export hash invalidation and AI Morph Bridge grading hash updates"
+      ]
+    },
     {
       "version": "1.9.4",
       "type": "tiny",

@@ -80,6 +80,10 @@ const MONTAGE_ROOT = path.join(os.homedir(), 'Documents', 'MontageStudio');
 const PROJECTS_ROOT = path.join(MONTAGE_ROOT, 'projects');
 const PROJECT_TAGS_FILE = path.join(MONTAGE_ROOT, 'project_tags.json');
 const CUSTOM_FONTS_DIR = path.join(MONTAGE_ROOT, 'fonts');
+const CUSTOM_LUTS_DIR = path.join(MONTAGE_ROOT, 'luts');
+const CUSTOM_LUTS_BLENDED_DIR = path.join(CUSTOM_LUTS_DIR, '.blended');
+const MAX_CUSTOM_LUT_BYTES = 16 * 1024 * 1024;
+const RE_SAFE_LUT_FILENAME = /^[a-zA-Z0-9][a-zA-Z0-9._() +-]{0,95}\.cube$/i;
 const RESERVED_PROJECT_TAGS = new Set(['all', 'no tag']);
 const MAX_PROJECT_TAG_LEN = 32;
 const MAX_TAGS_PER_PROJECT = 20;
@@ -1954,9 +1958,81 @@ function clampColorGrade(val) {
   return Math.max(-100, Math.min(100, n));
 }
 
+function clampColorGrade0100(val, defaultVal = 0) {
+  if (val === undefined || val === null || val === '' || typeof val === 'boolean') {
+    return Math.max(0, Math.min(100, Math.round(defaultVal)));
+  }
+  const num = Number(val);
+  const n = Math.round(Number.isFinite(num) ? num : defaultVal);
+  return Math.max(0, Math.min(100, n));
+}
+
 function clampHueGrade(val) {
   const n = Math.round(Number(val) || 0);
   return Math.max(-180, Math.min(180, n));
+}
+
+function normalizeLutFile(val) {
+  if (typeof val !== 'string') return null;
+  const s = val.trim();
+  if (!s || s.includes('..') || s.includes('/') || s.includes('\\')) return null;
+  if (path.basename(s) !== s) return null;
+  if (!RE_SAFE_LUT_FILENAME.test(s)) return null;
+  return s;
+}
+
+function normalizeClipColorFields(clip) {
+  const c = clip && typeof clip === 'object' ? clip : {};
+  return {
+    exposure: clampColorGrade(c.exposure),
+    brightness: clampColorGrade(c.brightness),
+    contrast: clampColorGrade(c.contrast),
+    gamma: clampColorGrade(c.gamma),
+    highlights: clampColorGrade(c.highlights),
+    shadows: clampColorGrade(c.shadows),
+    whites: clampColorGrade(c.whites),
+    blacks: clampColorGrade(c.blacks),
+    fade: clampColorGrade0100(c.fade, 0),
+    temperature: clampColorGrade(c.temperature),
+    tint: clampColorGrade(c.tint),
+    saturation: clampColorGrade(c.saturation),
+    vibrance: clampColorGrade(c.vibrance),
+    hue: clampHueGrade(c.hue),
+    red: clampColorGrade(c.red),
+    green: clampColorGrade(c.green),
+    blue: clampColorGrade(c.blue),
+    splitShadR: clampColorGrade(c.splitShadR),
+    splitShadG: clampColorGrade(c.splitShadG),
+    splitShadB: clampColorGrade(c.splitShadB),
+    splitMidR: clampColorGrade(c.splitMidR),
+    splitMidG: clampColorGrade(c.splitMidG),
+    splitMidB: clampColorGrade(c.splitMidB),
+    splitHighR: clampColorGrade(c.splitHighR),
+    splitHighG: clampColorGrade(c.splitHighG),
+    splitHighB: clampColorGrade(c.splitHighB),
+    sharpen: clampColorGrade0100(c.sharpen, 0),
+    vignette: clampColorGrade(c.vignette),
+    lutFile: normalizeLutFile(c.lutFile),
+    lutIntensity: clampColorGrade0100(c.lutIntensity, 100),
+  };
+}
+
+function evalToneCurve(t, highlights, shadows, whites, blacks, fade) {
+  let y = Number(t);
+  if (blacks !== 0) y += (blacks / 100) * 0.22 * Math.pow(1 - t, 4);
+  if (shadows !== 0) y += (shadows / 100) * 0.24 * Math.exp(-Math.pow((t - 0.25) / 0.22, 2)) * (1 - Math.exp(-t * 14));
+  if (highlights !== 0) y += (highlights / 100) * 0.24 * Math.exp(-Math.pow((t - 0.75) / 0.22, 2)) * (1 - Math.exp(-(1 - t) * 14));
+  if (whites !== 0) y += (whites / 100) * 0.22 * Math.pow(t, 4);
+  y = Math.max(0, Math.min(1, y));
+  if (fade > 0) {
+    const fadeLift = (fade / 100) * 0.22;
+    y = fadeLift + y * (1 - fadeLift * 0.65);
+  }
+  return Math.max(0, Math.min(1, y));
+}
+
+function escapeFfmpegFilterPath(p) {
+  return String(p).replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
 }
 
 function getTransitionNetDelta(trans) {
@@ -1988,13 +2064,7 @@ function resolveTrack1LayoutAndTransitions(track1, rawTransitions) {
       outFrame,
       reversed: Boolean(clip.reversed),
       mirrored: Boolean(clip.mirrored),
-      exposure: clampColorGrade(clip.exposure),
-      saturation: clampColorGrade(clip.saturation),
-      contrast: clampColorGrade(clip.contrast),
-      hue: clampHueGrade(clip.hue),
-      red: clampColorGrade(clip.red),
-      green: clampColorGrade(clip.green),
-      blue: clampColorGrade(clip.blue),
+      ...normalizeClipColorFields(clip),
       durationFrames,
       leftTransitionFrames: 0,
       rightTransitionFrames: 0,
@@ -2435,13 +2505,7 @@ function normalizeProjectData(project) {
         const next = {
           ...c,
           mirrored: Boolean(c.mirrored),
-          exposure: clampColorGrade(c.exposure),
-          saturation: clampColorGrade(c.saturation),
-          contrast: clampColorGrade(c.contrast),
-          hue: clampHueGrade(c.hue),
-          red: clampColorGrade(c.red),
-          green: clampColorGrade(c.green),
-          blue: clampColorGrade(c.blue),
+          ...normalizeClipColorFields(c),
         };
         const gid = typeof c?.lockGroupId === 'string' ? c.lockGroupId.trim() : '';
         if (gid) next.lockGroupId = gid;
@@ -2796,6 +2860,224 @@ function listCustomFonts() {
     });
   }
   return out;
+}
+
+function parseCubeLutText(text, includeData = false) {
+  if (typeof text !== 'string' || text.includes('\0')) return null;
+  let is1d = null;
+  let size = 0;
+  let title = null;
+  let domainMin = [0, 0, 0];
+  let domainMax = [1, 1, 1];
+  const triplets = includeData ? [] : null;
+  let tripletCount = 0;
+  const lines = text.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const upper = line.toUpperCase();
+    if (upper.startsWith('TITLE')) {
+      const m = line.match(/^TITLE\s+(.*)$/i);
+      if (m) title = m[1].trim().replace(/^"|"$/g, '').slice(0, 120);
+      continue;
+    }
+    if (upper.startsWith('LUT_3D_SIZE')) {
+      if (is1d !== null) return null;
+      const parts = line.split(/\s+/);
+      if (parts.length !== 2) return null;
+      const n = Number(parts[1]);
+      if (!Number.isInteger(n) || n < 2 || n > 65) return null;
+      is1d = false;
+      size = n;
+      continue;
+    }
+    if (upper.startsWith('LUT_1D_SIZE')) {
+      if (is1d !== null) return null;
+      const parts = line.split(/\s+/);
+      if (parts.length !== 2) return null;
+      const n = Number(parts[1]);
+      if (!Number.isInteger(n) || n < 2 || n > 65536) return null;
+      is1d = true;
+      size = n;
+      continue;
+    }
+    if (upper.startsWith('DOMAIN_MIN')) {
+      const parts = line.split(/\s+/);
+      if (parts.length !== 4) return null;
+      const vals = [Number(parts[1]), Number(parts[2]), Number(parts[3])];
+      if (!vals.every(Number.isFinite)) return null;
+      domainMin = vals;
+      continue;
+    }
+    if (upper.startsWith('DOMAIN_MAX')) {
+      const parts = line.split(/\s+/);
+      if (parts.length !== 4) return null;
+      const vals = [Number(parts[1]), Number(parts[2]), Number(parts[3])];
+      if (!vals.every(Number.isFinite)) return null;
+      domainMax = vals;
+      continue;
+    }
+    if (upper.startsWith('LUT_3D_INPUT_RANGE') || upper.startsWith('LUT_1D_INPUT_RANGE')) {
+      const parts = line.split(/\s+/);
+      if (parts.length !== 3) return null;
+      const r0 = Number(parts[1]);
+      const r1 = Number(parts[2]);
+      if (!Number.isFinite(r0) || !Number.isFinite(r1)) return null;
+      domainMin = [r0, r0, r0];
+      domainMax = [r1, r1, r1];
+      continue;
+    }
+    const parts = line.split(/\s+/);
+    if (parts.length !== 3) return null;
+    const r = Number(parts[0]);
+    const g = Number(parts[1]);
+    const b = Number(parts[2]);
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
+    tripletCount += 1;
+    if (includeData) triplets.push([r, g, b]);
+  }
+  if (is1d === null || size < 2) return null;
+  const expected = is1d ? size : size * size * size;
+  if (tripletCount < expected) return null;
+  return {
+    is1d: Boolean(is1d),
+    size,
+    title,
+    domainMin,
+    domainMax,
+    expected,
+    triplets: includeData ? triplets.slice(0, expected) : null,
+  };
+}
+
+function validateCubeLutBytes(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > MAX_CUSTOM_LUT_BYTES) return null;
+  if (buf.includes(0)) return null;
+  let text = '';
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch {
+    return null;
+  }
+  const parsed = parseCubeLutText(text, false);
+  if (!parsed) return null;
+  return { is1d: parsed.is1d, size: parsed.size, title: parsed.title };
+}
+
+function listCustomLuts() {
+  fs.mkdirSync(CUSTOM_LUTS_DIR, { recursive: true });
+  const entries = fs.readdirSync(CUSTOM_LUTS_DIR).sort();
+  const out = [];
+  for (const entry of entries) {
+    if (entry.startsWith('.')) continue;
+    if (!normalizeLutFile(entry)) continue;
+    const full = path.join(CUSTOM_LUTS_DIR, entry);
+    let st;
+    try { st = fs.statSync(full); } catch { continue; }
+    if (!st.isFile()) continue;
+    const stem = path.basename(entry, path.extname(entry));
+    const label = stem.replace(/[_-]+/g, ' ').trim() || stem;
+    out.push({
+      filename: entry,
+      label,
+      url: '/api/luts/file/' + encodeURIComponent(entry),
+      sizeBytes: st.size,
+    });
+  }
+  return out;
+}
+
+function resolveCustomLutPath(lutFile) {
+  const safeName = normalizeLutFile(lutFile);
+  if (!safeName) return null;
+  let lutsReal = '';
+  try { lutsReal = fs.realpathSync(CUSTOM_LUTS_DIR); } catch { return null; }
+  const candidate = path.join(lutsReal, safeName);
+  try {
+    const full = fs.realpathSync(candidate);
+    if (!full.startsWith(lutsReal + path.sep)) return null;
+    if (!fs.statSync(full).isFile()) return null;
+    return full;
+  } catch {
+    return null;
+  }
+}
+
+function getBlendedLutPath(lutPath, intensity) {
+  const inten = clampColorGrade0100(intensity, 100);
+  if (inten <= 0 || !lutPath || !fs.existsSync(lutPath)) return { path: null, is1d: false };
+  let st;
+  let text = '';
+  try {
+    st = fs.statSync(lutPath);
+    text = fs.readFileSync(lutPath, 'utf8');
+  } catch {
+    return { path: null, is1d: false };
+  }
+  if (inten >= 100) {
+    const meta = parseCubeLutText(text, false);
+    if (!meta) return { path: null, is1d: false };
+    return { path: lutPath, is1d: meta.is1d };
+  }
+  const sigRaw = `${path.resolve(lutPath)}|${Math.trunc(st.mtimeMs * 1e6)}|${st.size}|${inten}`;
+  const digest = crypto.createHash('sha256').update(sigRaw, 'utf8').digest('hex').slice(0, 20);
+  const cachePath = path.join(CUSTOM_LUTS_BLENDED_DIR, `${digest}_${inten}.cube`);
+  if (fs.existsSync(cachePath)) {
+    try {
+      if (fs.statSync(cachePath).size > 0) {
+        const meta = parseCubeLutText(text, false);
+        if (!meta) return { path: null, is1d: false };
+        return { path: cachePath, is1d: meta.is1d };
+      }
+    } catch {}
+  }
+  const parsed = parseCubeLutText(text, true);
+  if (!parsed) return { path: null, is1d: false };
+  const { size: n, is1d, domainMin: dmin, domainMax: dmax, triplets } = parsed;
+  const p = inten / 100;
+  const invP = 1 - p;
+  const lines = [];
+  if (parsed.title) lines.push(`TITLE "${parsed.title.replace(/"/g, '')}"`);
+  lines.push(`${is1d ? 'LUT_1D_SIZE' : 'LUT_3D_SIZE'} ${n}`);
+  if (dmin[0] !== 0 || dmin[1] !== 0 || dmin[2] !== 0) {
+    lines.push(`DOMAIN_MIN ${dmin[0].toFixed(6)} ${dmin[1].toFixed(6)} ${dmin[2].toFixed(6)}`);
+  }
+  if (dmax[0] !== 1 || dmax[1] !== 1 || dmax[2] !== 1) {
+    lines.push(`DOMAIN_MAX ${dmax[0].toFixed(6)} ${dmax[1].toFixed(6)} ${dmax[2].toFixed(6)}`);
+  }
+  const denom = Math.max(1, n - 1);
+  const spanR = dmax[0] - dmin[0];
+  const spanG = dmax[1] - dmin[1];
+  const spanB = dmax[2] - dmin[2];
+  if (is1d) {
+    for (let i = 0; i < n; i += 1) {
+      const t = i / denom;
+      const idR = dmin[0] + spanR * t;
+      const idG = dmin[1] + spanG * t;
+      const idB = dmin[2] + spanB * t;
+      const [vr, vg, vb] = triplets[i];
+      lines.push(`${(idR * invP + vr * p).toFixed(6)} ${(idG * invP + vg * p).toFixed(6)} ${(idB * invP + vb * p).toFixed(6)}`);
+    }
+  } else {
+    let idx = 0;
+    for (let bi = 0; bi < n; bi += 1) {
+      const idB = dmin[2] + spanB * (bi / denom);
+      for (let gi = 0; gi < n; gi += 1) {
+        const idG = dmin[1] + spanG * (gi / denom);
+        for (let ri = 0; ri < n; ri += 1) {
+          const idR = dmin[0] + spanR * (ri / denom);
+          const [vr, vg, vb] = triplets[idx];
+          idx += 1;
+          lines.push(`${(idR * invP + vr * p).toFixed(6)} ${(idG * invP + vg * p).toFixed(6)} ${(idB * invP + vb * p).toFixed(6)}`);
+        }
+      }
+    }
+  }
+  fs.mkdirSync(CUSTOM_LUTS_BLENDED_DIR, { recursive: true });
+  const tmpPath = `${cachePath}.tmp`;
+  fs.writeFileSync(tmpPath, lines.join('\n') + '\n', 'utf8');
+  fs.renameSync(tmpPath, cachePath);
+  return { path: cachePath, is1d };
 }
 
 function resolveTextAssetPath(tc, textAssetsDir) {
@@ -6252,29 +6534,82 @@ function resolveEffectiveMorphEngine(requested) {
   return 'ffmpeg';
 }
 
-function buildClipGradeVfParts(clip) {
+function buildClipGradeVfParts(clip, includeMirror = true) {
   const parts = [];
-  if (clip?.mirrored) parts.push('hflip');
-  const exposure = clampColorGrade(clip?.exposure);
-  const saturation = clampColorGrade(clip?.saturation);
-  const contrast = clampColorGrade(clip?.contrast);
-  const hue = clampHueGrade(clip?.hue);
-  const red = clampColorGrade(clip?.red);
-  const green = clampColorGrade(clip?.green);
-  const blue = clampColorGrade(clip?.blue);
-  if (exposure !== 0) {
-    const expFactor = (1 + exposure / 100).toFixed(3);
+  if (includeMirror && clip?.mirrored) parts.push('hflip');
+  const g = normalizeClipColorFields(clip);
+  if (g.exposure !== 0) {
+    const expFactor = (1 + g.exposure / 100).toFixed(3);
     parts.push('format=yuv420p', `lutyuv=y='clip(16+(val-16)*${expFactor},16,235)'`);
   }
-  if (contrast !== 0 || saturation !== 0) {
-    parts.push(`eq=contrast=${(1 + contrast / 100).toFixed(3)}:saturation=${(1 + saturation / 100).toFixed(3)}`);
+  if (g.brightness !== 0 || g.contrast !== 0 || g.gamma !== 0 || g.saturation !== 0) {
+    const eqArgs = [];
+    if (g.contrast !== 0 || g.saturation !== 0) {
+      eqArgs.push(`contrast=${(1 + g.contrast / 100).toFixed(3)}`);
+      eqArgs.push(`saturation=${(1 + g.saturation / 100).toFixed(3)}`);
+    }
+    if (g.brightness !== 0) eqArgs.push(`brightness=${((g.brightness / 100) * 0.35).toFixed(3)}`);
+    if (g.gamma !== 0) eqArgs.push(`gamma=${Math.pow(2, g.gamma / 100).toFixed(3)}`);
+    parts.push(`eq=${eqArgs.join(':')}`);
   }
-  if (hue !== 0) parts.push(`hue=h=${hue}`);
-  if (red !== 0 || green !== 0 || blue !== 0) {
-    const rG = Math.max(0, 1 + red / 100).toFixed(3);
-    const gG = Math.max(0, 1 + green / 100).toFixed(3);
-    const bG = Math.max(0, 1 + blue / 100).toFixed(3);
+  if (g.highlights !== 0 || g.shadows !== 0 || g.whites !== 0 || g.blacks !== 0 || g.fade > 0) {
+    const ts = [0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1];
+    const pts = [];
+    let prevY = 0;
+    for (const t of ts) {
+      let y = evalToneCurve(t, g.highlights, g.shadows, g.whites, g.blacks, g.fade);
+      if (y < prevY) y = prevY;
+      prevY = y;
+      pts.push(`${t}/${y.toFixed(4)}`);
+    }
+    parts.push(`curves=all='${pts.join(' ')}':interp=pchip`);
+  }
+  if (g.vibrance !== 0) {
+    parts.push(`vibrance=intensity=${(g.vibrance / 100).toFixed(3)}`);
+  }
+  if (g.hue !== 0) parts.push(`hue=h=${g.hue}`);
+  if (g.temperature !== 0 || g.tint !== 0 || g.red !== 0 || g.green !== 0 || g.blue !== 0) {
+    const temp = g.temperature / 100;
+    const tn = g.tint / 100;
+    const wbR = Math.max(0.2, Math.min(2.0, 1 + temp * 0.25 + tn * 0.12));
+    const wbG = Math.max(0.2, Math.min(2.0, 1 - tn * 0.22));
+    const wbB = Math.max(0.2, Math.min(2.0, 1 - temp * 0.25 + tn * 0.12));
+    const rG = Math.max(0, (1 + g.red / 100) * wbR).toFixed(3);
+    const gG = Math.max(0, (1 + g.green / 100) * wbG).toFixed(3);
+    const bG = Math.max(0, (1 + g.blue / 100) * wbB).toFixed(3);
     parts.push(`colorchannelmixer=rr=${rG}:gg=${gG}:bb=${bG}`, 'format=yuv420p');
+  }
+  if (
+    g.splitShadR !== 0 || g.splitShadG !== 0 || g.splitShadB !== 0 ||
+    g.splitMidR !== 0 || g.splitMidG !== 0 || g.splitMidB !== 0 ||
+    g.splitHighR !== 0 || g.splitHighG !== 0 || g.splitHighB !== 0
+  ) {
+    const sc = 0.55 / 100;
+    parts.push(
+      `colorbalance=rs=${(g.splitShadR * sc).toFixed(3)}:gs=${(g.splitShadG * sc).toFixed(3)}:bs=${(g.splitShadB * sc).toFixed(3)}:rm=${(g.splitMidR * sc).toFixed(3)}:gm=${(g.splitMidG * sc).toFixed(3)}:bm=${(g.splitMidB * sc).toFixed(3)}:rh=${(g.splitHighR * sc).toFixed(3)}:gh=${(g.splitHighG * sc).toFixed(3)}:bh=${(g.splitHighB * sc).toFixed(3)}:pl=1`,
+      'format=yuv420p'
+    );
+  }
+  if (g.lutFile && g.lutIntensity > 0) {
+    const resolvedLut = resolveCustomLutPath(g.lutFile);
+    if (resolvedLut) {
+      const { path: effLut, is1d } = getBlendedLutPath(resolvedLut, g.lutIntensity);
+      if (effLut) {
+        const escLut = escapeFfmpegFilterPath(effLut);
+        if (is1d) parts.push('format=rgb24', `lut1d=file='${escLut}'`, 'format=yuv420p');
+        else parts.push('format=rgb24', `lut3d=file='${escLut}':interp=tetrahedral`, 'format=yuv420p');
+      }
+    }
+  }
+  if (g.sharpen > 0) {
+    parts.push(`cas=strength=${(g.sharpen / 100).toFixed(3)}`);
+  }
+  if (g.vignette > 0) {
+    const angle = 0.25 + (g.vignette / 100) * 1.15;
+    parts.push(`vignette=angle=${angle.toFixed(4)}:mode=forward`);
+  } else if (g.vignette < 0) {
+    const angle = 0.25 + (Math.abs(g.vignette) / 100) * 0.95;
+    parts.push(`vignette=angle=${angle.toFixed(4)}:mode=backward`);
   }
   return parts;
 }
@@ -6349,13 +6684,8 @@ function computeAiMorphHash({
       speed: Number(speed.toFixed(6)),
       reversed: Boolean(clip?.reversed),
       mirrored: Boolean(clip?.mirrored),
-      exposure: clampColorGrade(clip?.exposure),
-      saturation: clampColorGrade(clip?.saturation),
-      contrast: clampColorGrade(clip?.contrast),
-      hue: clampHueGrade(clip?.hue),
-      red: clampColorGrade(clip?.red),
-      green: clampColorGrade(clip?.green),
-      blue: clampColorGrade(clip?.blue),
+      ...normalizeClipColorFields(clip),
+      lutStat: getFileStatSig(resolveCustomLutPath(clip?.lutFile)),
     };
   };
   const payload = {
@@ -6881,6 +7211,85 @@ app.delete('/api/fonts/:filename', (req, res) => {
   const fontsReal = path.resolve(CUSTOM_FONTS_DIR);
   const full = path.resolve(fontsReal, safeName);
   if (!full.startsWith(fontsReal + path.sep) || !fs.existsSync(full)) return res.status(404).json({ error: 'Font not found' });
+  try {
+    fs.unlinkSync(full);
+    res.json({ deleted: safeName });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/luts', (req, res) => {
+  try {
+    res.json({ luts: listCustomLuts() });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/luts/file/:filename', (req, res) => {
+  const filename = String(req.params.filename || '');
+  const safeName = normalizeLutFile(filename);
+  if (!safeName || safeName !== filename) return res.status(400).send('Invalid LUT filename');
+  const full = resolveCustomLutPath(safeName);
+  if (!full) return res.status(404).send('LUT not found');
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.sendFile(full);
+});
+
+app.post('/api/luts/upload', (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawName = String(body.filename || '').trim();
+    const rawText = body.contentText;
+    let rawB64 = String(body.dataBase64 || '').trim();
+    if (!rawName || (rawText === undefined && !rawB64)) {
+      return res.status(400).json({ error: 'filename and contentText (or dataBase64) are required' });
+    }
+    const base = path.basename(rawName);
+    const ext = path.extname(base).toLowerCase();
+    if (ext !== '.cube') {
+      return res.status(400).json({ error: 'Unsupported LUT extension. Please upload a .cube file' });
+    }
+    const stem = path.basename(base, path.extname(base)).replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 64) || 'custom_lut';
+    const safeName = stem + '.cube';
+    let buf;
+    if (typeof rawText === 'string' && rawText.length > 0) {
+      buf = Buffer.from(rawText, 'utf8');
+    } else {
+      if (rawB64.startsWith('data:') && rawB64.includes(',')) rawB64 = rawB64.split(',', 2)[1];
+      buf = Buffer.from(rawB64, 'base64');
+    }
+    const meta = validateCubeLutBytes(buf);
+    if (!meta) return res.status(400).json({ error: 'Invalid .cube LUT file or exceeds 16 MB limit' });
+    fs.mkdirSync(CUSTOM_LUTS_DIR, { recursive: true });
+    const dest = path.join(CUSTOM_LUTS_DIR, safeName);
+    const tmp = dest + '.tmp';
+    fs.writeFileSync(tmp, buf);
+    fs.renameSync(tmp, dest);
+    const label = stem.replace(/[_-]+/g, ' ').trim() || stem;
+    res.json({
+      lut: {
+        filename: safeName,
+        label,
+        url: '/api/luts/file/' + encodeURIComponent(safeName),
+        sizeBytes: buf.length,
+        size: meta.size,
+        is1d: meta.is1d,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/luts/:filename', (req, res) => {
+  const filename = String(req.params.filename || '');
+  const safeName = normalizeLutFile(filename);
+  if (!safeName || safeName !== filename) return res.status(400).json({ error: 'Invalid LUT filename' });
+  const full = resolveCustomLutPath(safeName);
+  if (!full) return res.status(404).json({ error: 'LUT not found' });
   try {
     fs.unlinkSync(full);
     res.json({ deleted: safeName });
@@ -7744,13 +8153,8 @@ function computeExportChunkHash(encodingSig, chunkDurationFrames, chunkClips, ch
       speed: Number(Number(c.speed).toFixed(6)),
       reversed: Boolean(c.reversed),
       mirrored: Boolean(c.mirrored),
-      exposure: clampColorGrade(c.exposure),
-      saturation: clampColorGrade(c.saturation),
-      contrast: clampColorGrade(c.contrast),
-      hue: clampHueGrade(c.hue),
-      red: clampColorGrade(c.red),
-      green: clampColorGrade(c.green),
-      blue: clampColorGrade(c.blue),
+      ...normalizeClipColorFields(c),
+      lutStat: getFileStatSig(resolveCustomLutPath(c.lutFile)),
       durationFrames: c.durationFrames,
       origDurationFrames: c.origDurationFrames ?? null,
       postTrimStart: c.postTrimStart ?? null,
@@ -7968,37 +8372,7 @@ function buildSegmentFfmpegSpec({
         'minterpolate=fps=48:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff:scd_threshold=10'
       );
     }
-    const exposure = clampColorGrade(clip.exposure);
-    const saturation = clampColorGrade(clip.saturation);
-    const contrast = clampColorGrade(clip.contrast);
-    const hue = clampHueGrade(clip.hue);
-    const red = clampColorGrade(clip.red);
-    const green = clampColorGrade(clip.green);
-    const blue = clampColorGrade(clip.blue);
-    if (exposure !== 0) {
-      const expFactor = (1 + exposure / 100).toFixed(3);
-      parts.push(
-        'format=yuv420p',
-        `lutyuv=y='clip(16+(val-16)*${expFactor},16,235)'`
-      );
-    }
-    if (contrast !== 0 || saturation !== 0) {
-      const conFactor = (1 + contrast / 100).toFixed(3);
-      const satFactor = (1 + saturation / 100).toFixed(3);
-      parts.push(`eq=contrast=${conFactor}:saturation=${satFactor}`);
-    }
-    if (hue !== 0) {
-      parts.push(`hue=h=${hue}`);
-    }
-    if (red !== 0 || green !== 0 || blue !== 0) {
-      const rGain = Math.max(0, 1 + red / 100);
-      const gGain = Math.max(0, 1 + green / 100);
-      const bGain = Math.max(0, 1 + blue / 100);
-      parts.push(
-        `colorchannelmixer=rr=${rGain.toFixed(3)}:gg=${gGain.toFixed(3)}:bb=${bGain.toFixed(3)}`,
-        'format=yuv420p'
-      );
-    }
+    parts.push(...buildClipGradeVfParts(clip, false));
     const durOut = clip.durationFrames * fpsMult;
     const origDur = clip.origDurationFrames || clip.durationFrames;
     const fullDurOut = origDur * fpsMult;
