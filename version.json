@@ -1,11 +1,24 @@
 {
-  "version": "1.10.0",
+  "version": "1.11.0",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.11.0",
+      "type": "minor",
+      "date": "2026-12-25",
+      "title": "Animated Waiting Loader Emblem & Freeze-Free Cached Reversed Video",
+      "changes": [
+        "Added optimized local animated gCut loader emblem (public/gcut_loader.webp, 192×192 transparent WebP cropped from the spinning logo animation) with reduced-motion static PNG fallback (public/gcut_loader_still.png)",
+        "Wired the animated loader into the Update & Restart overlay, Export MP4 rendering progress header, Project ZIP import/export bar, Master Audio pipeline progress, AI Morph Bridge mini status, 48 fps conversion pill & active queue items, Reversing status pill, and Startup loading splash (leaving PNG 1080p converter and general Sources actions unchanged)",
+        "Added linked visually-lossless reversed video caching (cache/<sourceId>_rev_orig.mp4 and cache/<sourceId>_rev_48_<engine>.mp4 encoded at CRF 10, GOP 12, 320k AAC reversed audio, with chunked safe-RAM fallback for large/4K clips) in both server.py and server.js",
+        "Switched reversed timeline clips to native forward HTML5 video playback from their linked reversed cache to eliminate playback freezes, reusing cached files instantly when Reverse is toggled off and back on while continuing to export directly from the original source for zero quality degradation",
+        "Auto-cleaned linked reversed cache files when deleting a source and included them in Full Export ZIP bundles while keeping normal ZIP exports lightweight"
+      ]
+    },
     {
       "version": "1.10.0",
       "type": "minor",

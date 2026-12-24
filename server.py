@@ -116,6 +116,10 @@ interp_jobs_lock = threading.Lock()
 interp_jobs = {}
 interp_queue = queue.Queue()
 interp_worker_started = False
+reverse_jobs_lock = threading.Lock()
+reverse_jobs = {}
+reverse_queue = queue.Queue()
+reverse_worker_started = False
 tool_registry_lock = threading.Lock()
 master_jobs_lock = threading.Lock()
 master_jobs = {}
@@ -2169,6 +2173,83 @@ def get_source_48_cache_path(paths_obj, source_id, engine):
     return os.path.join(paths_obj['cacheDir'], get_source_48_cache_filename(source_id, engine))
 
 
+def get_source_rev_cache_key(variant='orig', engine=None):
+    if str(variant or '').strip().lower() == '48':
+        return '48_' + normalize_interpolation_engine(engine)
+    return 'orig'
+
+
+def get_source_rev_cache_filename(source_id, variant='orig', engine=None):
+    if str(variant or '').strip().lower() == '48':
+        return '{}_rev_48_{}.mp4'.format(source_id, normalize_interpolation_engine(engine))
+    return '{}_rev_orig.mp4'.format(source_id)
+
+
+def get_source_rev_cache_path(paths_obj, source_id, variant='orig', engine=None):
+    return os.path.join(paths_obj['cacheDir'], get_source_rev_cache_filename(source_id, variant, engine))
+
+
+def normalize_source_reversed_cache(source, paths_obj=None, proj_id=None):
+    if not isinstance(source, dict):
+        return source
+    sid = str(source.get('id') or '').strip()
+    pid = proj_id or (paths_obj['id'] if paths_obj else '')
+    raw_map = source.get('reversedCache') if isinstance(source.get('reversedCache'), dict) else {}
+    rev_map = {}
+    specs = (
+        ('orig', 'orig', None),
+        ('48_ffmpeg', '48', 'ffmpeg'),
+        ('48_rife', '48', 'rife'),
+    )
+    for cache_key, variant, eng in specs:
+        entry = raw_map.get(cache_key) if isinstance(raw_map.get(cache_key), dict) else None
+        cache_file = ''
+        if entry and entry.get('cacheFile'):
+            cache_file = os.path.basename(str(entry.get('cacheFile')).strip())
+        if not cache_file and sid:
+            cache_file = get_source_rev_cache_filename(sid, variant, eng)
+        valid = False
+        if paths_obj and cache_file:
+            full_path = os.path.join(paths_obj['cacheDir'], cache_file)
+            if not (os.path.isfile(full_path) and os.path.getsize(full_path) > 0) and sid:
+                std_cf = get_source_rev_cache_filename(sid, variant, eng)
+                std_path = os.path.join(paths_obj['cacheDir'], std_cf)
+                if os.path.isfile(std_path) and os.path.getsize(std_path) > 0:
+                    cache_file = std_cf
+                    full_path = std_path
+            valid = os.path.isfile(full_path) and os.path.getsize(full_path) > 0
+        elif entry and cache_file:
+            valid = True
+        if valid:
+            created_at = (entry.get('createdAt') if entry else None) or iso_now()
+            if pid and sid:
+                if variant == '48' and eng:
+                    stream_url = '/api/projects/{}/stream/{}?variant=rev48&engine={}&r={}'.format(
+                        urllib.parse.quote(pid), urllib.parse.quote(sid), eng, urllib.parse.quote(str(created_at))
+                    )
+                else:
+                    stream_url = '/api/projects/{}/stream/{}?variant=rev&r={}'.format(
+                        urllib.parse.quote(pid), urllib.parse.quote(sid), urllib.parse.quote(str(created_at))
+                    )
+            else:
+                stream_url = entry.get('streamUrl') if entry else None
+            rec = {
+                'variant': variant,
+                'engine': eng,
+                'cacheKey': cache_key,
+                'cacheFile': cache_file,
+                'streamUrl': stream_url,
+                'createdAt': created_at,
+            }
+            if entry:
+                for opt_k in ('durationSec', 'totalFrames', 'hasAudio', 'sourceMtimeMs', 'sourceSize'):
+                    if opt_k in entry and entry[opt_k] is not None:
+                        rec[opt_k] = entry[opt_k]
+            rev_map[cache_key] = rec
+    source['reversedCache'] = rev_map
+    return source
+
+
 def is_source_natively_48fps(source):
     return isinstance(source, dict) and to_number(source.get('sourceFps'), 0.0) >= 47.5
 
@@ -2240,6 +2321,7 @@ def verify_project_sources(project, paths_obj=None):
             src['missing'] = not bool(src_path) or not os.path.exists(str(src_path))
             if paths_obj:
                 normalize_source_interpolated48(src, paths_obj, proj_id)
+                normalize_source_reversed_cache(src, paths_obj, proj_id)
     return project
 
 
@@ -3640,6 +3722,7 @@ def build_project_export_zip(paths_obj, project, tmp_zip_path, full_export=False
                 src_copy['path'] = 'sources/' + candidate
                 src_copy.pop('interpolated48', None)
                 src_copy.pop('interpolated48Engines', None)
+                src_copy.pop('reversedCache', None)
 
                 cache_names = set()
                 for url_key in ('thumbnailUrl', 'peaksUrl'):
@@ -3652,7 +3735,7 @@ def build_project_export_zip(paths_obj, project, tmp_zip_path, full_export=False
                 if src_id and os.path.isdir(paths_obj['cacheDir']):
                     try:
                         for entry in os.listdir(paths_obj['cacheDir']):
-                            if '_48fps_' in entry:
+                            if '_48fps_' in entry or '_rev_' in entry:
                                 continue
                             if entry.startswith(src_id + '.') or entry.startswith(src_id + '_'):
                                 cache_names.add(entry)
@@ -8358,6 +8441,393 @@ def _enqueue_source_interpolation(paths_obj, source, engine):
 
 
 # ---------------------------------------------------------------------------
+# Linked Visually-Lossless Reversed Video Cache Worker (Freeze-Free Playback)
+# ---------------------------------------------------------------------------
+
+def _probe_reverse_input_info(file_path):
+    info = {'width': 1920, 'height': 1080, 'fps': 24.0, 'durationSec': 0.0, 'totalFrames': 0, 'hasAudio': False}
+    if not ffprobe_path or not file_path or not os.path.isfile(file_path):
+        return info
+    try:
+        res = subprocess.run(
+            [ffprobe_path, '-v', 'error', '-show_format', '-show_streams', '-of', 'json', file_path],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=False,
+        )
+        if res.returncode != 0:
+            return info
+        data = json.loads(res.stdout.decode('utf-8', errors='replace') or '{}')
+        streams = data.get('streams') if isinstance(data.get('streams'), list) else []
+        fmt = data.get('format') if isinstance(data.get('format'), dict) else {}
+        vs = next((s for s in streams if s.get('codec_type') == 'video'), None)
+        aus = next((s for s in streams if s.get('codec_type') == 'audio'), None)
+        info['hasAudio'] = bool(aus)
+        dur = to_number(fmt.get('duration'), 0.0)
+        if vs:
+            w = max(2, js_round(to_number(vs.get('width'), 1920)))
+            h = max(2, js_round(to_number(vs.get('height'), 1080)))
+            info['width'] = w
+            info['height'] = h
+            fps_val = 24.0
+            rfr = str(vs.get('r_frame_rate') or vs.get('avg_frame_rate') or '').strip()
+            if '/' in rfr:
+                num_s, den_s = rfr.split('/', 1)
+                num_f, den_f = to_number(num_s, 0.0), to_number(den_s, 1.0)
+                if num_f > 0 and den_f > 0:
+                    fps_val = num_f / den_f
+            elif to_number(rfr, 0.0) > 0:
+                fps_val = to_number(rfr, 24.0)
+            info['fps'] = max(1.0, fps_val)
+            if dur <= 0:
+                dur = to_number(vs.get('duration'), 0.0)
+            nb = js_round(to_number(vs.get('nb_frames'), 0))
+            if nb > 0:
+                info['totalFrames'] = nb
+            elif dur > 0:
+                info['totalFrames'] = max(1, js_round(dur * info['fps']))
+        info['durationSec'] = max(0.0, dur)
+    except Exception:
+        pass
+    return info
+
+
+def _run_ffmpeg_with_progress(cmd_args, total_duration_sec, progress_cb):
+    proc = subprocess.Popen(
+        cmd_args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+    )
+    stderr_lines = []
+
+    def _drain_stderr():
+        try:
+            for line in proc.stderr:
+                if len(stderr_lines) < 200:
+                    stderr_lines.append(line)
+        except Exception:
+            pass
+
+    t_err = threading.Thread(target=_drain_stderr, daemon=True)
+    t_err.start()
+    try:
+        for line in proc.stdout:
+            s = line.strip()
+            if s.startswith('out_time_us=') and total_duration_sec > 0:
+                us = to_number(s.split('=', 1)[1], 0.0)
+                if us > 0:
+                    pct = int(max(1, min(98, round((us / 1000000.0) / total_duration_sec * 98.0))))
+                    progress_cb(pct)
+    except Exception:
+        pass
+    rc = proc.wait()
+    t_err.join(timeout=2)
+    return rc, ''.join(stderr_lines).strip()
+
+
+def _generate_reversed_video_file(input_path, out_path, progress_cb):
+    if not ffmpeg_path:
+        raise RuntimeError('FFmpeg not found. Install via: brew install ffmpeg')
+    meta = _probe_reverse_input_info(input_path)
+    w = meta['width']
+    h = meta['height']
+    fps_val = meta['fps'] if meta['fps'] > 0 else 24.0
+    dur = meta['durationSec']
+    total_frames = meta['totalFrames'] if meta['totalFrames'] > 0 else max(1, js_round(dur * fps_val))
+    has_audio = meta['hasAudio']
+
+    est_mb = (total_frames * w * h * 1.5) / (1024.0 * 1024.0)
+    tmp_out = out_path + '.tmp.mp4'
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    if os.path.exists(tmp_out):
+        try:
+            os.unlink(tmp_out)
+        except OSError:
+            pass
+
+    if est_mb <= 1500.0 or total_frames <= 30:
+        cmd = [
+            ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+            '-i', input_path,
+            '-map', '0:v:0',
+            '-vf', 'reverse',
+        ]
+        if has_audio:
+            cmd.extend(['-map', '0:a:0?', '-af', 'areverse', '-c:a', 'aac', '-b:a', '320k', '-ar', '48000', '-ac', '2'])
+        else:
+            cmd.append('-an')
+        cmd.extend([
+            '-c:v', 'libx264', '-crf', '10', '-preset', 'veryfast',
+            '-g', '12', '-keyint_min', '12', '-sc_threshold', '0',
+            '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+            '-progress', 'pipe:1', '-nostats',
+            tmp_out,
+        ])
+        rc, err_txt = _run_ffmpeg_with_progress(cmd, max(0.1, dur), progress_cb)
+        if rc != 0 or not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) == 0:
+            try:
+                if os.path.exists(tmp_out):
+                    os.unlink(tmp_out)
+            except OSError:
+                pass
+            raise RuntimeError(err_txt[-400:] if err_txt else 'FFmpeg reverse encoding failed')
+    else:
+        chunk_frames = max(24, int((1000.0 * 1024.0 * 1024.0) / max(1.0, w * h * 1.5)))
+        ranges = []
+        s_f = 0
+        while s_f < total_frames:
+            e_f = min(total_frames, s_f + chunk_frames)
+            ranges.append((s_f, e_f))
+            s_f = e_f
+        ranges.reverse()
+        tmp_dir = tempfile.mkdtemp(prefix='gcut_rev_')
+        try:
+            chunk_files = []
+            for idx, (sf, ef) in enumerate(ranges):
+                c_out = os.path.join(tmp_dir, 'c_{:04d}.mp4'.format(idx))
+                t_start = sf / fps_val
+                t_end = ef / fps_val
+                cmd = [
+                    ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+                    '-i', input_path,
+                    '-map', '0:v:0',
+                    '-vf', 'trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS,reverse'.format(sf, ef),
+                ]
+                if has_audio:
+                    cmd.extend([
+                        '-map', '0:a:0?',
+                        '-af', 'atrim=start={:.6f}:end={:.6f},asetpts=PTS-STARTPTS,areverse'.format(t_start, t_end),
+                        '-c:a', 'aac', '-b:a', '320k', '-ar', '48000', '-ac', '2',
+                    ])
+                else:
+                    cmd.append('-an')
+                cmd.extend([
+                    '-c:v', 'libx264', '-crf', '10', '-preset', 'veryfast',
+                    '-g', '12', '-keyint_min', '12', '-sc_threshold', '0',
+                    '-pix_fmt', 'yuv420p',
+                    c_out,
+                ])
+                res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+                if res.returncode != 0 or not os.path.isfile(c_out) or os.path.getsize(c_out) == 0:
+                    err_txt = res.stderr.decode('utf-8', errors='replace').strip()
+                    raise RuntimeError(err_txt[-400:] if err_txt else 'FFmpeg chunked reverse failed')
+                chunk_files.append(c_out)
+                pct = int(max(1, min(94, round(((idx + 1) / float(len(ranges))) * 94.0))))
+                progress_cb(pct)
+            list_file = os.path.join(tmp_dir, 'concat.txt')
+            with open(list_file, 'w', encoding='utf-8', newline='\n') as lf:
+                for cf in chunk_files:
+                    lf.write("file '{}'\n".format(cf.replace("'", "'\\''")))
+            cat_cmd = [
+                ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+                '-f', 'concat', '-safe', '0', '-i', list_file,
+                '-c', 'copy', '-movflags', '+faststart', tmp_out,
+            ]
+            res_cat = subprocess.run(cat_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+            if res_cat.returncode != 0 or not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) == 0:
+                err_txt = res_cat.stderr.decode('utf-8', errors='replace').strip()
+                raise RuntimeError(err_txt[-400:] if err_txt else 'FFmpeg reverse concat failed')
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    os.replace(tmp_out, out_path)
+    out_meta = _probe_reverse_input_info(out_path)
+    return out_meta
+
+
+def _persist_source_reversed_entry(paths_obj, source_id, cache_key, variant, eng, cache_file, input_path, out_meta):
+    try:
+        st_in = os.stat(input_path)
+        src_mtime_ms = int(st_in.st_mtime * 1000)
+        src_size = int(st_in.st_size)
+    except OSError:
+        src_mtime_ms = None
+        src_size = None
+    created_at = iso_now()
+    pid = paths_obj['id']
+    if variant == '48' and eng:
+        stream_url = '/api/projects/{}/stream/{}?variant=rev48&engine={}&r={}'.format(
+            urllib.parse.quote(pid), urllib.parse.quote(source_id), eng, urllib.parse.quote(created_at)
+        )
+    else:
+        stream_url = '/api/projects/{}/stream/{}?variant=rev&r={}'.format(
+            urllib.parse.quote(pid), urllib.parse.quote(source_id), urllib.parse.quote(created_at)
+        )
+    entry = {
+        'variant': variant,
+        'engine': eng if variant == '48' else None,
+        'cacheKey': cache_key,
+        'cacheFile': cache_file,
+        'streamUrl': stream_url,
+        'durationSec': round(float(out_meta.get('durationSec') or 0.0), 4),
+        'totalFrames': int(out_meta.get('totalFrames') or 0),
+        'hasAudio': bool(out_meta.get('hasAudio')),
+        'sourceMtimeMs': src_mtime_ms,
+        'sourceSize': src_size,
+        'createdAt': created_at,
+    }
+    with project_write_lock:
+        fresh = read_project_json(paths_obj)
+        if not fresh:
+            return entry, None
+        target = next((s for s in (fresh.get('sources') or []) if isinstance(s, dict) and s.get('id') == source_id), None)
+        if not target:
+            return entry, None
+        rmap = target.get('reversedCache') if isinstance(target.get('reversedCache'), dict) else {}
+        rmap[cache_key] = entry
+        target['reversedCache'] = rmap
+        fresh['updatedAt'] = iso_now()
+        write_project_json_atomic(paths_obj, fresh)
+        return entry, copy.deepcopy(target)
+
+
+def _reverse_worker_loop():
+    while True:
+        job_id = reverse_queue.get()
+        try:
+            with reverse_jobs_lock:
+                job = reverse_jobs.get(job_id)
+                if not job or job.get('status') in ('completed', 'failed'):
+                    continue
+                job['status'] = 'running'
+                job['startedAt'] = iso_now()
+                job['percent'] = 1
+                proj_id = job['projectId']
+                source_id = job['sourceId']
+                variant = job['variant']
+                eng = job['engine']
+                cache_key = job['cacheKey']
+                input_path = job['inputPath']
+                cache_path = job['cachePath']
+                cache_file = job['cacheFile']
+
+            paths_obj = get_project_paths(proj_id)
+            if not paths_obj:
+                raise RuntimeError('Invalid project id')
+            ensure_project_dirs(paths_obj)
+
+            def _on_pct(p):
+                with reverse_jobs_lock:
+                    jj = reverse_jobs.get(job_id)
+                    if jj:
+                        jj['percent'] = max(jj.get('percent', 0), min(99, int(p)))
+
+            out_meta = _generate_reversed_video_file(input_path, cache_path, _on_pct)
+            entry, updated_src = _persist_source_reversed_entry(
+                paths_obj, source_id, cache_key, variant, eng, cache_file, input_path, out_meta
+            )
+            with reverse_jobs_lock:
+                jj = reverse_jobs.get(job_id)
+                if jj:
+                    jj['status'] = 'completed'
+                    jj['percent'] = 100
+                    jj['reversedCacheEntry'] = entry
+                    jj['source'] = updated_src
+                    jj['completedAt'] = iso_now()
+        except Exception as exc:
+            with reverse_jobs_lock:
+                jj = reverse_jobs.get(job_id)
+                if jj:
+                    jj['status'] = 'failed'
+                    jj['error'] = str(exc) or 'Reverse generation failed'
+        finally:
+            reverse_queue.task_done()
+
+
+def _ensure_reverse_worker_started():
+    global reverse_worker_started
+    if not reverse_worker_started:
+        t = threading.Thread(target=_reverse_worker_loop, daemon=True)
+        t.start()
+        reverse_worker_started = True
+
+
+def _enqueue_source_reverse(paths_obj, source, variant='orig', engine=None):
+    proj_id = paths_obj['id']
+    source_id = source.get('id')
+    req_var = '48' if str(variant or '').strip().lower() == '48' else 'orig'
+    req_eng = normalize_interpolation_engine(engine) if req_var == '48' else None
+
+    input_path = source.get('path') or ''
+    if req_var == '48':
+        c48 = get_source_48_cache_path(paths_obj, source_id, req_eng)
+        if os.path.isfile(c48) and os.path.getsize(c48) > 0:
+            input_path = c48
+        else:
+            req_var = 'orig'
+            req_eng = None
+
+    cache_key = get_source_rev_cache_key(req_var, req_eng)
+    cache_file = get_source_rev_cache_filename(source_id, req_var, req_eng)
+    cache_path = get_source_rev_cache_path(paths_obj, source_id, req_var, req_eng)
+
+    rmap = source.get('reversedCache') if isinstance(source.get('reversedCache'), dict) else {}
+    existing_entry = rmap.get(cache_key) if isinstance(rmap.get(cache_key), dict) else None
+    cache_valid = False
+    if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
+        if existing_entry and existing_entry.get('sourceMtimeMs') is not None and existing_entry.get('sourceSize') is not None:
+            try:
+                st_in = os.stat(input_path)
+                cache_valid = (
+                    int(st_in.st_size) == int(existing_entry['sourceSize'])
+                    and abs(int(st_in.st_mtime * 1000) - int(existing_entry['sourceMtimeMs'])) <= 2000
+                )
+            except OSError:
+                cache_valid = True
+        else:
+            cache_valid = True
+
+    if cache_valid:
+        if not existing_entry or not existing_entry.get('durationSec'):
+            out_meta = _probe_reverse_input_info(cache_path)
+            entry, updated_src = _persist_source_reversed_entry(
+                paths_obj, source_id, cache_key, req_var, req_eng, cache_file, input_path, out_meta
+            )
+        else:
+            entry = existing_entry
+            updated_src = copy.deepcopy(source)
+        job_id = generate_id('rev', 6)
+        now = iso_now()
+        job = {
+            'id': job_id, 'projectId': proj_id, 'sourceId': source_id,
+            'variant': req_var, 'engine': req_eng, 'cacheKey': cache_key,
+            'status': 'completed', 'percent': 100, 'cached': True,
+            'reversedCacheEntry': entry, 'source': updated_src, 'error': None,
+            'createdAt': now, 'startedAt': now, 'completedAt': now,
+        }
+        with reverse_jobs_lock:
+            reverse_jobs[job_id] = job
+            return copy.deepcopy(job), False
+
+    with reverse_jobs_lock:
+        _ensure_reverse_worker_started()
+        for existing in reverse_jobs.values():
+            if (
+                existing.get('projectId') == proj_id
+                and existing.get('sourceId') == source_id
+                and existing.get('cacheKey') == cache_key
+                and existing.get('status') in ('queued', 'running')
+            ):
+                pub = {k: v for k, v in existing.items() if k not in ('inputPath', 'cachePath', 'cacheFile')}
+                return copy.deepcopy(pub), True
+        job_id = generate_id('rev', 6)
+        job = {
+            'id': job_id, 'projectId': proj_id, 'sourceId': source_id,
+            'variant': req_var, 'engine': req_eng, 'cacheKey': cache_key,
+            'inputPath': input_path, 'cachePath': cache_path, 'cacheFile': cache_file,
+            'status': 'queued', 'percent': 0, 'cached': False,
+            'reversedCacheEntry': None, 'source': None, 'error': None,
+            'createdAt': iso_now(), 'startedAt': None, 'completedAt': None,
+        }
+        reverse_jobs[job_id] = job
+        reverse_queue.put(job_id)
+        pub = {k: v for k, v in job.items() if k not in ('inputPath', 'cachePath', 'cacheFile')}
+        return copy.deepcopy(pub), True
+
+
+# ---------------------------------------------------------------------------
 # Integrated Hardware-Aware Song Mastering Pipeline (5 Stages)
 # ---------------------------------------------------------------------------
 
@@ -8941,6 +9411,9 @@ RE_PROJECT_INTERPOLATE = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/int
 RE_PROJECT_INTERPOLATE_IN_USE = re.compile(r'^/api/projects/([^/]+)/interpolate-in-use$')
 RE_PROJECT_INTERPOLATE_LIST = re.compile(r'^/api/projects/([^/]+)/interpolate$')
 RE_PROJECT_INTERPOLATE_JOB = re.compile(r'^/api/projects/([^/]+)/interpolate/([^/]+)$')
+RE_PROJECT_REVERSE = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/reverse$')
+RE_PROJECT_REVERSE_LIST = re.compile(r'^/api/projects/([^/]+)/reverse$')
+RE_PROJECT_REVERSE_JOB = re.compile(r'^/api/projects/([^/]+)/reverse/([^/]+)$')
 RE_PROJECT_AI_MORPH_PROMOTE = re.compile(r'^/api/projects/([^/]+)/transitions/ai-morph/promote$')
 RE_PROJECT_AI_MORPH = re.compile(r'^/api/projects/([^/]+)/transitions/ai-morph$')
 RE_PROJECT_TEXT_ASSETS_CHECK = re.compile(r'^/api/projects/([^/]+)/text-assets/check$')
@@ -9331,6 +9804,28 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 job = copy.deepcopy(interp_jobs.get(job_id))
             if not job or job.get('projectId') != proj_id:
                 return self.send_json(404, {'error': 'Interpolation job not found'}, head_only=head_only)
+            return self.send_json(200, {'job': job}, head_only=head_only)
+
+        m = RE_PROJECT_REVERSE_LIST.match(req_path)
+        if m:
+            proj_id = urllib.parse.unquote(m.group(1))
+            with reverse_jobs_lock:
+                jobs = [
+                    {k: v for k, v in copy.deepcopy(j).items() if k not in ('inputPath', 'cachePath', 'cacheFile')}
+                    for j in reverse_jobs.values()
+                    if j.get('projectId') == proj_id
+                ]
+            return self.send_json(200, {'jobs': jobs}, head_only=head_only)
+
+        m = RE_PROJECT_REVERSE_JOB.match(req_path)
+        if m:
+            proj_id = urllib.parse.unquote(m.group(1))
+            job_id = urllib.parse.unquote(m.group(2))
+            with reverse_jobs_lock:
+                raw_j = copy.deepcopy(reverse_jobs.get(job_id))
+            if not raw_j or raw_j.get('projectId') != proj_id:
+                return self.send_json(404, {'error': 'Reverse job not found'}, head_only=head_only)
+            job = {k: v for k, v in raw_j.items() if k not in ('inputPath', 'cachePath', 'cacheFile')}
             return self.send_json(200, {'job': job}, head_only=head_only)
 
         m = RE_PROJECT_MASTER_AUDIO.match(req_path)
@@ -9763,6 +10258,13 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         m = RE_PROJECT_INTERPOLATE.match(req_path)
         if m:
             return self._handle_interpolate_source(
+                urllib.parse.unquote(m.group(1)),
+                urllib.parse.unquote(m.group(2)),
+            )
+
+        m = RE_PROJECT_REVERSE.match(req_path)
+        if m:
+            return self._handle_reverse_source(
                 urllib.parse.unquote(m.group(1)),
                 urllib.parse.unquote(m.group(2)),
             )
@@ -10611,6 +11113,11 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     for sid, s in existing_sources_by_id.items()
                     if isinstance(s.get('interpolated48Engines'), dict)
                 }
+                existing_rev_by_id = {
+                    sid: s.get('reversedCache')
+                    for sid, s in existing_sources_by_id.items()
+                    if isinstance(s.get('reversedCache'), dict)
+                }
                 if isinstance(payload.get('sources'), list):
                     merged_sources = []
                     for s in payload['sources']:
@@ -10640,6 +11147,16 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                                             vc['cacheFile'] = os.path.basename(str(vc['cacheFile']))
                                         next_map[eng_k] = vc
                             s_copy['interpolated48Engines'] = next_map
+                        if sid in existing_rev_by_id or isinstance(s_copy.get('reversedCache'), dict):
+                            next_rev = dict(existing_rev_by_id.get(sid) or {})
+                            if isinstance(s_copy.get('reversedCache'), dict):
+                                for rk, rv in s_copy['reversedCache'].items():
+                                    if rk in ('orig', '48_ffmpeg', '48_rife') and isinstance(rv, dict):
+                                        rvc = dict(rv)
+                                        if rvc.get('cacheFile'):
+                                            rvc['cacheFile'] = os.path.basename(str(rvc['cacheFile']))
+                                        next_rev[rk] = rvc
+                            s_copy['reversedCache'] = next_rev
                         merged_sources.append(s_copy)
                     merged['sources'] = merged_sources
                 else:
@@ -11525,16 +12042,24 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             file_path = source['path']
             if not has_allowed_extension(file_path):
                 return self.send_text(403, 'Forbidden: unsupported media extension', head_only=head_only)
-            if isinstance(query, dict) and (query.get('variant') or [''])[0] == '48':
+            req_variant = (query.get('variant') or [''])[0].strip().lower() if isinstance(query, dict) else ''
+            if req_variant in ('48', 'rev', 'rev48'):
                 req_eng = (query.get('engine') or [''])[0].strip().lower()
                 cache_real = os.path.realpath(paths_obj['cacheDir'])
                 candidates = []
-                if req_eng in ALLOWED_INTERP_ENGINES:
-                    candidates.append(get_source_48_cache_path(paths_obj, source_id, req_eng))
-                meta48 = source.get('interpolated48')
-                if isinstance(meta48, dict) and meta48.get('cacheFile'):
-                    candidates.append(os.path.join(paths_obj['cacheDir'], os.path.basename(str(meta48['cacheFile']))))
-                candidates.append(get_source_48_cache_path(paths_obj, source_id, project.get('interpolationEngine')))
+                if req_variant == 'rev48':
+                    if req_eng in ALLOWED_INTERP_ENGINES:
+                        candidates.append(get_source_rev_cache_path(paths_obj, source_id, '48', req_eng))
+                    candidates.append(get_source_rev_cache_path(paths_obj, source_id, 'orig', None))
+                elif req_variant == 'rev':
+                    candidates.append(get_source_rev_cache_path(paths_obj, source_id, 'orig', None))
+                else:
+                    if req_eng in ALLOWED_INTERP_ENGINES:
+                        candidates.append(get_source_48_cache_path(paths_obj, source_id, req_eng))
+                    meta48 = source.get('interpolated48')
+                    if isinstance(meta48, dict) and meta48.get('cacheFile'):
+                        candidates.append(os.path.join(paths_obj['cacheDir'], os.path.basename(str(meta48['cacheFile']))))
+                    candidates.append(get_source_48_cache_path(paths_obj, source_id, project.get('interpolationEngine')))
                 for cand in candidates:
                     if not cand:
                         continue
@@ -12586,6 +13111,41 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     })
 
             job, queued = _enqueue_source_interpolation(paths_obj, source, eng)
+            return self.send_json(202 if queued else 200, {'job': job})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_reverse_source(self, proj_id, source_id):
+        if not ffmpeg_path:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'FFmpeg not found. Install via: brew install ffmpeg'})
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+        try:
+            body = self.read_json_body()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+            normalize_project_data(project)
+            sources_list = project.get('sources') if isinstance(project.get('sources'), list) else []
+            source = next((s for s in sources_list if s.get('id') == source_id), None)
+            if not source:
+                return self.send_json(404, {'error': 'Source not found in project'})
+            if source.get('mediaType') != 'video':
+                return self.send_json(400, {'error': 'Only video sources can be reversed'})
+            if not source.get('path') or not os.path.isfile(str(source['path'])):
+                return self.send_json(404, {'error': 'Source video file is missing on disk'})
+            normalize_source_reversed_cache(source, paths_obj, proj_id)
+            req_variant = '48' if str(body.get('variant') or 'orig').strip().lower() == '48' else 'orig'
+            req_eng = normalize_interpolation_engine(body.get('engine') or project.get('interpolationEngine')) if req_variant == '48' else None
+            job, queued = _enqueue_source_reverse(paths_obj, source, variant=req_variant, engine=req_eng)
             return self.send_json(202 if queued else 200, {'job': job})
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})

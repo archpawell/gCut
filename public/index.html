@@ -12,9 +12,19 @@
     rel="stylesheet"
   />
   <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261222f" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=20261224b" />
+  <link rel="stylesheet" href="/styles.css?v=20261225a" />
 </head>
 <body>
+  <!-- Startup Loading Splash (#8) -->
+  <div id="appStartupSplash" class="app-startup-splash" role="status" aria-live="polite" aria-label="Loading gCut">
+    <picture class="gcut-loader gcut-loader-lg" aria-hidden="true">
+      <source media="(prefers-reduced-motion: reduce)" srcset="/gcut_loader_still.png?v=20261225a" />
+      <img src="/gcut_loader.webp?v=20261225a" alt="" class="gcut-loader-img" />
+    </picture>
+    <div class="startup-splash-title">gCut</div>
+    <div class="startup-splash-sub">Loading workspace...</div>
+  </div>
+
   <!-- Missing FFmpeg Warning Banner -->
   <div id="ffmpegBanner" class="system-banner hidden" role="alert">
     <span class="material-symbols-rounded">warning</span>
@@ -30,7 +40,7 @@
           <img id="brandLogoImg" src="/LOGO_B.png?v=20261224a" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.9.4</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.11.0</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -47,9 +57,19 @@
         <span id="saveStatusIcon" class="material-symbols-rounded save-icon">cloud_done</span>
       </div>
       <button id="interpStatusBadge" type="button" class="interp-badge hidden" title="Click to view 48 fps conversion queue" aria-label="48 fps conversion queue">
-        <span class="material-symbols-rounded interp-spin">autorenew</span>
+        <picture class="gcut-loader gcut-loader-xs" aria-hidden="true">
+          <source media="(prefers-reduced-motion: reduce)" srcset="/gcut_loader_still.png?v=20261225a" />
+          <img src="/gcut_loader.webp?v=20261225a" alt="" class="gcut-loader-img" />
+        </picture>
         <span id="interpStatusText">48 fp 0%</span>
       </button>
+      <div id="reverseStatusBadge" class="interp-badge rev-badge hidden" role="status" aria-live="polite" title="Generating linked high-quality reversed video for smooth playback">
+        <picture class="gcut-loader gcut-loader-xs" aria-hidden="true">
+          <source media="(prefers-reduced-motion: reduce)" srcset="/gcut_loader_still.png?v=20261225a" />
+          <img src="/gcut_loader.webp?v=20261225a" alt="" class="gcut-loader-img" />
+        </picture>
+        <span id="reverseStatusText">Reversing 0%</span>
+      </div>
     </div>
 
     <div class="toolbar-right">
@@ -1065,7 +1085,10 @@
           <span id="projectsZipHint" class="projects-zip-hint">Project ZIP bundles only in-use timeline assets &amp; edits (excludes rendered <code>exports/*.mp4</code>)</span>
         </div>
         <div id="projectZipStatus" class="png-status-bar hidden">
-          <div class="png-status-spinner"></div>
+          <picture class="gcut-loader gcut-loader-sm" aria-hidden="true">
+            <source media="(prefers-reduced-motion: reduce)" srcset="/gcut_loader_still.png?v=20261225a" />
+            <img src="/gcut_loader.webp?v=20261225a" alt="" class="gcut-loader-img" />
+          </picture>
           <span id="projectZipStatusText">Importing project archive...</span>
         </div>
         <div class="projects-storage-note">
@@ -1244,7 +1267,13 @@
 
         <div id="exportProgressArea" class="export-progress hidden">
           <div class="progress-header">
-            <span id="exportStatusText">Rendering with FFmpeg...</span>
+            <span class="export-status-left">
+              <picture id="exportRenderingLoader" class="gcut-loader gcut-loader-md hidden" aria-hidden="true">
+                <source media="(prefers-reduced-motion: reduce)" srcset="/gcut_loader_still.png?v=20261225a" />
+                <img src="/gcut_loader.webp?v=20261225a" alt="" class="gcut-loader-img" />
+              </picture>
+              <span id="exportStatusText">Rendering with FFmpeg...</span>
+            </span>
             <strong id="exportPercentText">0%</strong>
           </div>
           <div class="progress-track">
@@ -1807,7 +1836,13 @@
           <span>Make Separate Segment</span>
         </button>
       </div>
-      <span id="transitionAiMorphStatus" class="ai-morph-status"></span>
+      <div class="ai-morph-status-row">
+        <picture id="aiMorphMiniLoader" class="gcut-loader gcut-loader-xs hidden" aria-hidden="true">
+          <source media="(prefers-reduced-motion: reduce)" srcset="/gcut_loader_still.png?v=20261225a" />
+          <img src="/gcut_loader.webp?v=20261225a" alt="" class="gcut-loader-img" />
+        </picture>
+        <span id="transitionAiMorphStatus" class="ai-morph-status"></span>
+      </div>
     </div>
   </div>
 
@@ -2477,7 +2512,13 @@
                 <div class="master-progress-track">
                   <div id="masterProgressFill" class="master-progress-fill" style="width:0%"></div>
                 </div>
-                <div id="masterStageText" class="master-stage-text">Select a song or project clip and click Run Mastering.</div>
+                <div class="master-stage-row">
+                  <picture id="masterRunningLoader" class="gcut-loader gcut-loader-md hidden" aria-hidden="true">
+                    <source media="(prefers-reduced-motion: reduce)" srcset="/gcut_loader_still.png?v=20261225a" />
+                    <img src="/gcut_loader.webp?v=20261225a" alt="" class="gcut-loader-img" />
+                  </picture>
+                  <div id="masterStageText" class="master-stage-text">Select a song or project clip and click Run Mastering.</div>
+                </div>
               </div>
               <div id="masterWarningsList" class="master-warnings-list hidden"></div>
 
@@ -2576,7 +2617,10 @@
   <!-- Update & Restart Blocking Overlay -->
   <div id="updateOverlay" class="update-overlay hidden">
     <div class="update-overlay-card">
-      <div class="update-spinner"></div>
+      <picture class="gcut-loader gcut-loader-lg update-loader-emblem" aria-hidden="true">
+        <source media="(prefers-reduced-motion: reduce)" srcset="/gcut_loader_still.png?v=20261225a" />
+        <img src="/gcut_loader.webp?v=20261225a" alt="" class="gcut-loader-img" />
+      </picture>
       <h3 id="updateOverlayTitle">Updating gCut and restarting...</h3>
       <p id="updateOverlaySub">Fetching latest changes from GitHub and waiting for server health check...</p>
     </div>
@@ -2721,6 +2765,6 @@
   </div>
 
   <script src="/text-renderer.js?v=20261224a"></script>
-  <script src="/app.js?v=20261224b"></script>
+  <script src="/app.js?v=20261225a"></script>
 </body>
 </html>

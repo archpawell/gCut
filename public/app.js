@@ -323,6 +323,7 @@
     activeAudioExtractions: new Map(),
     audioExtractionPromises: new Map(),
     activeInterpolations: new Map(), // `${sourceId}::${engine}` -> { jobId, sourceId, status, percent, engine }
+    activeReversals: new Map(), // `${sourceId}::${cacheKey}` -> { jobId, sourceId, cacheKey, status, percent }
     a0MenuOpen: false,
     fxMenuOpen: false,
     fxMenuTargetFrame: 0,
@@ -354,8 +355,11 @@
     saveStatusBadge: document.getElementById('saveStatusBadge'),
     saveStatusIcon: document.getElementById('saveStatusIcon'),
     saveStatusText: document.getElementById('saveStatusText'),
+    appStartupSplash: document.getElementById('appStartupSplash'),
     interpStatusBadge: document.getElementById('interpStatusBadge'),
     interpStatusText: document.getElementById('interpStatusText'),
+    reverseStatusBadge: document.getElementById('reverseStatusBadge'),
+    reverseStatusText: document.getElementById('reverseStatusText'),
     interpQueuePopover: document.getElementById('interpQueuePopover'),
     closeInterpQueueBtn: document.getElementById('closeInterpQueueBtn'),
     interpQueueList: document.getElementById('interpQueueList'),
@@ -752,6 +756,9 @@
     sourceDeleteCancelBtn: document.getElementById('sourceDeleteCancelBtn'),
     sourceDeleteConfirmBtn: document.getElementById('sourceDeleteConfirmBtn'),
 
+    exportRenderingLoader: document.getElementById('exportRenderingLoader'),
+    aiMorphMiniLoader: document.getElementById('aiMorphMiniLoader'),
+    masterRunningLoader: document.getElementById('masterRunningLoader'),
     updateOverlay: document.getElementById('updateOverlay'),
     updateOverlayTitle: document.getElementById('updateOverlayTitle'),
     updateOverlaySub: document.getElementById('updateOverlaySub'),
@@ -3134,11 +3141,18 @@
         const isRife = j.engine === 'rife';
         const engText = isRife ? 'RIFE' : 'FFmpeg';
         const pct = j.status === 'completed' ? 100 : Math.max(0, Math.min(99, Math.round(Number(j.percent) || 0)));
+        const isRunning = j.status === 'running';
         const statusText =
-          j.status === 'completed' ? 'Done' : j.status === 'failed' ? 'Failed' : j.status === 'running' ? `${pct}%` : 'Queued';
+          j.status === 'completed' ? 'Done' : j.status === 'failed' ? 'Failed' : isRunning ? `${pct}%` : 'Queued';
+        const miniLoaderHtml = isRunning
+          ? '<picture class="gcut-loader gcut-loader-xs" aria-hidden="true"><source media="(prefers-reduced-motion: reduce)" srcset="/gcut_loader_still.png?v=20261225a" /><img src="/gcut_loader.webp?v=20261225a" alt="" class="gcut-loader-img" /></picture>'
+          : '';
         return `<div class="interp-queue-item">
           <div class="interp-queue-row">
-            <span class="interp-queue-name" title="${name}">${name}</span>
+            <span class="interp-queue-name-wrap">
+              ${miniLoaderHtml}
+              <span class="interp-queue-name" title="${name}">${name}</span>
+            </span>
             <span class="interp-queue-meta">
               <span class="interp-queue-eng${isRife ? ' is-rife' : ''}">${engText}</span>
               <span>${statusText}</span>
@@ -3237,6 +3251,203 @@
   }
 
   const activeInterpPollers = new Map();
+  const activeReversePollers = new Map();
+
+  function getClipReverseTargetSpec(clip) {
+    if (!clip || !state.project) return { variant: 'orig', engine: '', cacheKey: 'orig' };
+    const src = getSourceById(clip.sourceId);
+    if (!src || src.missing) return { variant: 'orig', engine: '', cacheKey: 'orig' };
+    const cfg = getClipEffective48Config(clip);
+    const use48 = cfg.enabled && !cfg.keep24 && !isSourceNatively48(src) && isSourceReady48(src, cfg.engine);
+    if (use48 && cfg.engine) {
+      return { variant: '48', engine: cfg.engine, cacheKey: `48_${cfg.engine}` };
+    }
+    return { variant: 'orig', engine: '', cacheKey: 'orig' };
+  }
+
+  function getReadyReversedCacheEntry(clip) {
+    if (!clip || !clip.reversed || !state.project) return null;
+    const src = getSourceById(clip.sourceId);
+    if (!src || src.missing || !src.reversedCache || typeof src.reversedCache !== 'object') return null;
+    const spec = getClipReverseTargetSpec(clip);
+    if (src.reversedCache[spec.cacheKey] && src.reversedCache[spec.cacheKey].cacheFile) {
+      return src.reversedCache[spec.cacheKey];
+    }
+    if (spec.cacheKey !== 'orig' && src.reversedCache.orig && src.reversedCache.orig.cacheFile) {
+      return src.reversedCache.orig;
+    }
+    return null;
+  }
+
+  function isClipUsingReversedStream(clip) {
+    return Boolean(clip && clip.reversed && getReadyReversedCacheEntry(clip));
+  }
+
+  function getReversedStreamDurationSec(clip, revEntry) {
+    const d = Number(revEntry?.durationSec);
+    if (Number.isFinite(d) && d > 0) return d;
+    const src = getSourceById(clip?.sourceId);
+    const totalF = Number(src?.totalFrames) || Number(clip?.outFrame) || 1;
+    return Math.max(1 / FPS, totalF / FPS);
+  }
+
+  function mapOrigSecToStreamSec(clip, origSec) {
+    const revEntry = getReadyReversedCacheEntry(clip);
+    if (!revEntry) return origSec;
+    const revDur = getReversedStreamDurationSec(clip, revEntry);
+    return Math.max(0, Math.min(revDur, revDur - origSec));
+  }
+
+  function getClipEntrySrcSec(clip) {
+    if (!clip) return 0;
+    if (clip.reversed) {
+      const origSec = (Number(clip.outFrame) || 0) / FPS;
+      return isClipUsingReversedStream(clip) ? mapOrigSecToStreamSec(clip, origSec) : origSec;
+    }
+    return (Number(clip.inFrame) || 0) / FPS;
+  }
+
+  function syncReverseStatusBadgeUI() {
+    if (!el.reverseStatusBadge || !el.reverseStatusText) return;
+    const jobs = Array.from(state.activeReversals.values()).filter(
+      (j) => j && (j.status === 'queued' || j.status === 'running')
+    );
+    if (jobs.length === 0) {
+      el.reverseStatusBadge.classList.add('hidden');
+      return;
+    }
+    const running = jobs.find((j) => j.status === 'running') || jobs[0];
+    const pct = Math.max(0, Math.min(99, Math.round(Number(running.percent) || 0)));
+    el.reverseStatusText.textContent = jobs.length > 1 ? `Reversing (${jobs.length}) ${pct}%` : `Reversing ${pct}%`;
+    el.reverseStatusBadge.classList.remove('hidden');
+  }
+
+  function applyCompletedReverseEntry(projectId, sourceId, cacheKey, entry, updatedSrc = null) {
+    if (!state.project || state.project.id !== projectId || !sourceId || !entry) return;
+    const list = state.project.sources || [];
+    const idx = list.findIndex((s) => s.id === sourceId);
+    if (idx === -1) return;
+    const prev = list[idx];
+    const mergedRev = {
+      ...(prev.reversedCache && typeof prev.reversedCache === 'object' ? prev.reversedCache : {}),
+      ...(updatedSrc && updatedSrc.reversedCache && typeof updatedSrc.reversedCache === 'object' ? updatedSrc.reversedCache : {}),
+      [cacheKey]: entry,
+    };
+    list[idx] = { ...prev, ...(updatedSrc ? { reversedCache: mergedRev } : { reversedCache: mergedRev }) };
+    if (!state.isPlaying) {
+      syncPreviewAtCurrentFrame();
+    } else {
+      // Force active video slot to hot-swap smoothly on next tick
+      const t1 = state.project.tracks?.track1 || [];
+      const curClip = t1.find((c) => c.id === state.slotState[state.activeVideoSlot]?.clipId);
+      if (curClip && curClip.sourceId === sourceId && curClip.reversed) {
+        syncPreviewAtCurrentFrame();
+      }
+    }
+  }
+
+  function trackAndPollReverseJob(projectId, initialJob) {
+    if (!initialJob || !initialJob.id || !initialJob.sourceId) return;
+    const cacheKey = initialJob.cacheKey || 'orig';
+    const stateKey = `${initialJob.sourceId}::${cacheKey}`;
+    const pollKey = `${projectId}::${stateKey}`;
+
+    if (initialJob.status === 'completed') {
+      state.activeReversals.delete(stateKey);
+      if (initialJob.reversedCacheEntry) {
+        applyCompletedReverseEntry(projectId, initialJob.sourceId, cacheKey, initialJob.reversedCacheEntry, initialJob.source);
+      }
+      syncReverseStatusBadgeUI();
+      return;
+    }
+
+    state.activeReversals.set(stateKey, {
+      jobId: initialJob.id,
+      sourceId: initialJob.sourceId,
+      cacheKey,
+      status: initialJob.status || 'queued',
+      percent: initialJob.percent || 0,
+    });
+    syncReverseStatusBadgeUI();
+    if (activeReversePollers.has(pollKey)) return;
+
+    const poller = (async () => {
+      try {
+        while (state.project && state.project.id === projectId) {
+          await new Promise((r) => setTimeout(r, 450));
+          const res = await apiJson(
+            `/api/projects/${encodeURIComponent(projectId)}/reverse/${encodeURIComponent(initialJob.id)}`
+          );
+          const j = res?.job;
+          if (!j) break;
+          if (j.status === 'completed') {
+            state.activeReversals.delete(stateKey);
+            if (j.reversedCacheEntry) {
+              applyCompletedReverseEntry(projectId, j.sourceId, j.cacheKey || cacheKey, j.reversedCacheEntry, j.source);
+            }
+            syncReverseStatusBadgeUI();
+            if (!j.cached) {
+              showToast('Reversed video ready — smooth playback enabled', 'success');
+            }
+            break;
+          }
+          if (j.status === 'failed') {
+            state.activeReversals.delete(stateKey);
+            syncReverseStatusBadgeUI();
+            showToast(`Reverse video generation failed: ${j.error || 'Unknown error'}`, 'error');
+            break;
+          }
+          state.activeReversals.set(stateKey, {
+            jobId: j.id,
+            sourceId: j.sourceId,
+            cacheKey: j.cacheKey || cacheKey,
+            status: j.status,
+            percent: j.percent || 0,
+          });
+          syncReverseStatusBadgeUI();
+        }
+      } catch {
+        state.activeReversals.delete(stateKey);
+        syncReverseStatusBadgeUI();
+      } finally {
+        activeReversePollers.delete(pollKey);
+      }
+    })();
+    activeReversePollers.set(pollKey, poller);
+  }
+
+  async function ensureReversedVideoForClips(clips) {
+    if (!state.project || !Array.isArray(clips) || clips.length === 0) return;
+    const projectId = state.project.id;
+    const requested = new Set();
+    for (const clip of clips) {
+      if (!clip || !clip.reversed) continue;
+      const src = getSourceById(clip.sourceId);
+      if (!src || src.missing || src.mediaType !== 'video') continue;
+      const spec = getClipReverseTargetSpec(clip);
+      const stateKey = `${src.id}::${spec.cacheKey}`;
+      if (requested.has(stateKey)) continue;
+      requested.add(stateKey);
+      // Reuse cached reversed file immediately — zero API call & zero regeneration
+      if (src.reversedCache && src.reversedCache[spec.cacheKey] && src.reversedCache[spec.cacheKey].cacheFile) {
+        continue;
+      }
+      if (state.activeReversals.has(stateKey)) continue;
+      try {
+        const res = await apiJson(
+          `/api/projects/${encodeURIComponent(projectId)}/sources/${encodeURIComponent(src.id)}/reverse`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ variant: spec.variant, engine: spec.engine || undefined }),
+          }
+        );
+        if (res?.job) trackAndPollReverseJob(projectId, res.job);
+      } catch (err) {
+        showToast(`Could not prepare reversed video: ${err.message}`, 'error');
+      }
+    }
+  }
 
   function applyCompletedInterpSource(projectId, updatedSrc) {
     if (!state.project || state.project.id !== projectId || !updatedSrc) return;
@@ -3255,6 +3466,8 @@
     }
     renderSourcesList();
     renderAllTimelineClips();
+    const revClips = (state.project.tracks?.track1 || []).filter((c) => c.sourceId === updatedSrc.id && c.reversed);
+    if (revClips.length > 0) ensureReversedVideoForClips(revClips);
     if (!state.isPlaying) {
       syncPreviewAtCurrentFrame();
     }
@@ -3664,6 +3877,9 @@
     syncPreviewAtCurrentFrame();
     resumeProjectInterpolations();
     scheduleStaleAiMorphRegens();
+    state.activeReversals.clear();
+    syncReverseStatusBadgeUI();
+    ensureReversedVideoForClips((state.project.tracks?.track1 || []).filter((c) => c && c.reversed));
   }
 
   function normalizeClientTag(rawTag) {
@@ -8801,15 +9017,21 @@
     });
   }
 
-  function buildSourceStreamUrl(projectId, srcOrId, { use48 = false, engine = '' } = {}) {
+  function buildSourceStreamUrl(projectId, srcOrId, { use48 = false, engine = '', useRev = false, revToken = '' } = {}) {
     const src = srcOrId && typeof srcOrId === 'object' ? srcOrId : null;
     const sourceId = src ? src.id : srcOrId;
     const base = `/api/projects/${encodeURIComponent(projectId)}/stream/${encodeURIComponent(sourceId)}`;
     const params = [];
-    if (use48 && engine) {
+    if (useRev) {
+      if (use48 && engine) {
+        params.push('variant=rev48', `engine=${encodeURIComponent(engine)}`);
+      } else {
+        params.push('variant=rev');
+      }
+    } else if (use48 && engine) {
       params.push('variant=48', `engine=${encodeURIComponent(engine)}`);
     }
-    const rev = src ? (src.relinkedAt || src.addedAt || '') : '';
+    const rev = revToken || (src ? (src.relinkedAt || src.addedAt || '') : '');
     if (rev) {
       params.push(`r=${encodeURIComponent(rev)}`);
     }
@@ -8820,6 +9042,17 @@
     if (!clip || !state.project) return '';
     const src = getSourceById(clip.sourceId);
     if (!src || src.missing) return '';
+    if (clip.reversed) {
+      const revEntry = getReadyReversedCacheEntry(clip);
+      if (revEntry) {
+        return buildSourceStreamUrl(state.project.id, src, {
+          useRev: true,
+          use48: revEntry.variant === '48',
+          engine: revEntry.engine || '',
+          revToken: revEntry.createdAt || '',
+        });
+      }
+    }
     const cfg = getClipEffective48Config(clip);
     const use48Stream = cfg.enabled && !cfg.keep24 && !isSourceNatively48(src) && isSourceReady48(src, cfg.engine);
     return buildSourceStreamUrl(state.project.id, src, { use48: Boolean(use48Stream), engine: cfg.engine });
@@ -9958,6 +10191,7 @@
       const isFresh = activeTrans.bridgeClientKey === expectedKey && Boolean(activeTrans.bridgeMeta);
       if (el.transitionAiMorphRegenBtn) el.transitionAiMorphRegenBtn.disabled = isBusy || isPromoting;
       if (el.transitionAiMorphPromoteBtn) el.transitionAiMorphPromoteBtn.disabled = isBusy || isPromoting;
+      if (el.aiMorphMiniLoader) el.aiMorphMiniLoader.classList.toggle('hidden', !(isBusy || isPromoting));
       if (el.transitionAiMorphStatus) {
         el.transitionAiMorphStatus.classList.remove('ready', 'busy', 'error');
         if (isPromoting) {
@@ -14406,9 +14640,10 @@
     const durFrames = getClipDurationFrames(clip, 'track1');
     const clampedOffset = Math.max(0, Math.min(durFrames - 1, Number(offsetFrames) || 0));
     const elapsedInClip = clampedOffset / FPS;
-    return clip.reversed
+    const origSec = clip.reversed
       ? Math.max(clip.inFrame / FPS, clip.outFrame / FPS - elapsedInClip * speed)
       : Math.min(clip.outFrame / FPS, clip.inFrame / FPS + elapsedInClip * speed);
+    return mapOrigSecToStreamSec(clip, origSec);
   }
 
   function getSourceSecForClipFrame(clip, timelineFrame) {
@@ -14857,7 +15092,7 @@
     const { slotA, slotB } = getSlotPairForTransform(clipA);
     const playerA = setVideoSlotSource(slotA, clipA);
     const playerB = setVideoSlotSource(slotB, clipB);
-    const entrySecB = clipB.reversed ? clipB.outFrame / FPS : clipB.inFrame / FPS;
+    const entrySecB = getClipEntrySrcSec(clipB);
     const exitSecA = getSourceSecForClipOffset(clipA, Math.max(0, getClipDurationFrames(clipA, 'track1') - 1));
     playerA.pause();
     playerB.pause();
@@ -15336,7 +15571,7 @@
       const playerA = setVideoSlotSource(state.activeVideoSlot, fadeInfo.clipA);
       playerA.pause();
       const nextSlot = state.activeVideoSlot === 'A' ? 'B' : 'A';
-      preloadVideoSlot(nextSlot, fadeInfo.clipB, fadeInfo.clipB.reversed ? fadeInfo.clipB.outFrame / FPS : fadeInfo.clipB.inFrame / FPS, true);
+      preloadVideoSlot(nextSlot, fadeInfo.clipB, getClipEntrySrcSec(fadeInfo.clipB), true);
       setPreviewClipBadge(fadeInfo.color === '#FFFFFF' ? 'Fade White (Center)' : 'Fade Black (Center)');
       return;
     }
@@ -15406,7 +15641,7 @@
       const finalActiveSlot = state.activeVideoSlot;
       const finalStandbySlot = finalActiveSlot === 'A' ? 'B' : 'A';
       if (next && next.clip) {
-        const nextStartSrc = next.clip.reversed ? next.clip.outFrame / FPS : next.clip.inFrame / FPS;
+        const nextStartSrc = getClipEntrySrcSec(next.clip);
         preloadVideoSlot(finalStandbySlot, next.clip, nextStartSrc, false);
       } else {
         setVideoSlotSource(finalStandbySlot, null);
@@ -15430,7 +15665,8 @@
     const baseSpeed = Number(clip.speed) > 0 ? Number(clip.speed) : 1;
     const absRate = Math.max(0.25, Math.min(8, baseSpeed * Math.abs(rateMultiplier)));
     const durSec = getClipDurationFrames(clip, 'track1') / FPS;
-    const scrubbingReverse = clip.reversed || rateMultiplier < 0;
+    const usingRevStream = isClipUsingReversedStream(clip);
+    const scrubbingReverse = (clip.reversed && !usingRevStream) || rateMultiplier < 0;
     const now = performance.now();
 
     if (scrubbingReverse) {
@@ -15440,7 +15676,9 @@
       const rawTarget =
         explicitTargetSrcSec !== null
           ? explicitTargetSrcSec
-          : Math.max(clip.inFrame / FPS, clip.outFrame / FPS - elapsedInClip * baseSpeed);
+          : usingRevStream
+            ? mapOrigSecToStreamSec(clip, Math.max(clip.inFrame / FPS, clip.outFrame / FPS - elapsedInClip * baseSpeed))
+            : Math.max(clip.inFrame / FPS, clip.outFrame / FPS - elapsedInClip * baseSpeed);
       const targetSrcSec = clampSeekSecForPlayer(player, rawTarget);
       if (player.readyState >= 1 && !player.seeking && Math.abs(player.currentTime - targetSrcSec) >= 0.45 / FPS) {
         player.currentTime = targetSrcSec;
@@ -15456,7 +15694,12 @@
     const rawTargetSrcSec =
       explicitTargetSrcSec !== null
         ? explicitTargetSrcSec
-        : Math.min(clip.outFrame / FPS, clip.inFrame / FPS + Math.max(0, elapsedInClip) * baseSpeed);
+        : usingRevStream
+          ? Math.min(
+              mapOrigSecToStreamSec(clip, clip.inFrame / FPS),
+              mapOrigSecToStreamSec(clip, clip.outFrame / FPS) + Math.max(0, elapsedInClip) * baseSpeed
+            )
+          : Math.min(clip.outFrame / FPS, clip.inFrame / FPS + Math.max(0, elapsedInClip) * baseSpeed);
     const targetSrcSec = clampSeekSecForPlayer(player, rawTargetSrcSec);
 
     if (player.paused) {
@@ -15691,7 +15934,7 @@
       applyVideoSlotMirror(slotA, clipA, '', '');
       applyVideoSlotMirror(slotB, clipB, '', '');
 
-      const entrySecB = clipB.reversed ? clipB.outFrame / FPS : clipB.inFrame / FPS;
+      const entrySecB = getClipEntrySrcSec(clipB);
       if (!playerB.paused) playerB.pause();
       playerB.muted = true;
       if (!playerB.seeking && playerB.readyState >= 1 && Math.abs(playerB.currentTime - entrySecB) > 0.01) {
@@ -15700,7 +15943,8 @@
 
       const speedA = Number(clipA.speed) > 0 ? Number(clipA.speed) : 1;
       const targetSecA = getSourceSecForClipFrame(clipA, frame);
-      if (clipA.reversed) {
+      const clipARevStream = isClipUsingReversedStream(clipA);
+      if (clipA.reversed && !clipARevStream) {
         if (!playerA.paused) playerA.pause();
         if (!playerA.seeking && playerA.readyState >= 1 && Math.abs(playerA.currentTime - targetSecA) >= 0.5 / FPS) {
           playerA.currentTime = targetSecA;
@@ -15714,7 +15958,7 @@
 
       setSlotVideoGain(slotB, 0, 0.008);
       if (isVideoEmbeddedAudioSuppressed(clipA)) playerA.muted = true;
-      if (!srcA || !srcA.hasAudio || clipA.reversed || isVideoEmbeddedAudioSuppressed(clipA)) {
+      if (!srcA || !srcA.hasAudio || (clipA.reversed && !clipARevStream) || isVideoEmbeddedAudioSuppressed(clipA)) {
         setSlotVideoGain(slotA, 0, 0.01);
       }
 
@@ -15735,7 +15979,7 @@
 
       // Keep incoming clip pre-parked and paused for next frame
       const nextSlot = state.activeVideoSlot === 'A' ? 'B' : 'A';
-      const nextStartSrc = fadeInfo.clipB.reversed ? fadeInfo.clipB.outFrame / FPS : fadeInfo.clipB.inFrame / FPS;
+      const nextStartSrc = getClipEntrySrcSec(fadeInfo.clipB);
       preloadVideoSlot(nextSlot, fadeInfo.clipB, nextStartSrc, true);
 
       setPreviewClipBadge(fadeInfo.color === '#FFFFFF' ? 'Fade White (Center)' : 'Fade Black (Center)');
@@ -15820,7 +16064,7 @@
           const activeEl = playingSlot === 'A' ? el.videoPlayerA : el.videoPlayerB;
           const remainingToNextSec = next ? next.entrySec - timelineSec : Infinity;
           if (next && next.clip && (remainingToNextSec <= 6.0 || (elapsedInClip >= 0.4 && activeEl.readyState >= 3))) {
-            const nextStartSrc = next.clip.reversed ? next.clip.outFrame / FPS : next.clip.inFrame / FPS;
+            const nextStartSrc = getClipEntrySrcSec(next.clip);
             preloadVideoSlot(standbySlot, next.clip, nextStartSrc, remainingToNextSec <= 1.0);
           } else if (!next || !next.clip) {
             setVideoSlotSource(standbySlot, null);
@@ -17056,6 +17300,8 @@
 
   async function renderMasterJobState(job) {
     state.mastering.job = job;
+    const isMasterBusy = job && (job.status === 'queued' || job.status === 'running');
+    if (el.masterRunningLoader) el.masterRunningLoader.classList.toggle('hidden', !isMasterBusy);
     if (el.masterProgressFill) el.masterProgressFill.style.width = `${Math.max(0, Math.min(100, Number(job.percent) || 0))}%`;
     if (el.masterStageText) {
       el.masterStageText.textContent = job.status === 'failed'
@@ -17269,6 +17515,7 @@
       state.mastering.pollTimer = null;
     }
     if (el.masterAudioModal) el.masterAudioModal.classList.add('hidden');
+    if (el.masterRunningLoader) el.masterRunningLoader.classList.add('hidden');
   }
 
   function applyUpdateAvailabilityUI(info) {
@@ -18065,6 +18312,9 @@
 
   function syncExportModalRunningUI(isRunning) {
     const running = Boolean(isRunning);
+    if (el.exportRenderingLoader) {
+      el.exportRenderingLoader.classList.toggle('hidden', !running);
+    }
     if (el.abortExportBtn) {
       el.abortExportBtn.classList.toggle('hidden', !running);
       el.abortExportBtn.disabled = !running || Boolean(state.activeExportJob?.cancelling);
@@ -19265,6 +19515,10 @@
       renderTimelineAndInspector();
       syncPreviewAtCurrentFrame();
       scheduleAutoSave();
+      const newlyReversed = getActiveTrack1TargetClips(sel.clip).filter((c) => c && c.reversed);
+      if (newlyReversed.length > 0) {
+        ensureReversedVideoForClips(newlyReversed);
+      }
     };
 
     el.speedPresetSelect.onchange = () => {
@@ -19384,6 +19638,10 @@
       renderTimelineAndInspector();
       syncPreviewAtCurrentFrame();
       scheduleAutoSave();
+      const newlyReversed = getActiveTrack1TargetClips(sel.clip).filter((c) => c && c.reversed);
+      if (newlyReversed.length > 0) {
+        ensureReversedVideoForClips(newlyReversed);
+      }
     };
 
     el.mirrorToggleBtn.onclick = () => {
@@ -19400,6 +19658,10 @@
       renderTimelineAndInspector();
       syncPreviewAtCurrentFrame();
       scheduleAutoSave();
+      const newlyReversed = getActiveTrack1TargetClips(sel.clip).filter((c) => c && c.reversed);
+      if (newlyReversed.length > 0) {
+        ensureReversedVideoForClips(newlyReversed);
+      }
     };
 
     // Junction Transition Popover Wiring
@@ -20906,6 +21168,7 @@
       if (whichBoundary === 'end') seekSec = clip.reversed ? inSec : outSec;
       else if (whichBoundary === 'start') seekSec = clip.reversed ? outSec : inSec;
       else seekSec = Math.max(inSec, Math.min(outSec, (inSec + outSec) * 0.5));
+      seekSec = mapOrigSecToStreamSec(clip, seekSec);
       try {
         await new Promise((resolve, reject) => {
           const timer = setTimeout(() => reject(new Error('Frame load timed out')), 7000);
@@ -21766,6 +22029,13 @@
       }
     } catch (err) {
       showToast(`Startup error: ${err.message}`, 'error');
+    } finally {
+      if (el.appStartupSplash) {
+        el.appStartupSplash.classList.add('fade-out');
+        setTimeout(() => {
+          el.appStartupSplash?.classList.add('hidden');
+        }, 260);
+      }
     }
   }
 
