@@ -1289,6 +1289,45 @@ function getFfmpegFilterComplexFileFlag() {
   return detectedFlag;
 }
 
+const fpsModePassthroughCache = { path: null, args: null };
+
+function getFfmpegFpsModePassthroughArgs() {
+  const binPath = ffmpegPath;
+  if (binPath && fpsModePassthroughCache.path === binPath && Array.isArray(fpsModePassthroughCache.args)) {
+    return [...fpsModePassthroughCache.args];
+  }
+  if (!binPath) return [];
+
+  let detectedArgs = [];
+  for (const candidateArgs of [['-fps_mode', 'passthrough'], ['-vsync', '0']]) {
+    try {
+      execFileSync(
+        binPath,
+        [
+          '-hide_banner',
+          '-loglevel', 'error',
+          '-f', 'lavfi',
+          '-i', 'color=c=black:s=16x16:r=24:d=0.05',
+          ...candidateArgs,
+          '-f', 'null',
+          '-',
+        ],
+        { stdio: 'ignore', timeout: 8000 }
+      );
+      detectedArgs = [...candidateArgs];
+      break;
+    } catch {
+      // Try next flag candidate
+    }
+  }
+
+  if (ffmpegPath === binPath) {
+    fpsModePassthroughCache.path = binPath;
+    fpsModePassthroughCache.args = [...detectedArgs];
+  }
+  return [...detectedArgs];
+}
+
 function createManualFallbackError(msg) {
   const err = new Error(msg);
   err.needsManualFallback = true;
@@ -7598,14 +7637,14 @@ function runScale2kJobWorker() {
             const outDir = path.join(workDir, 'out');
             fs.mkdirSync(inDir, { recursive: true });
             fs.mkdirSync(outDir, { recursive: true });
-            await runChild(ffmpegPath, ['-y', '-hide_banner', '-loglevel', 'error', '-i', job.inputPath, path.join(inDir, '%08d.png')]);
+            await runChild(ffmpegPath, ['-y', '-hide_banner', '-loglevel', 'error', '-i', job.inputPath, ...getFfmpegFpsModePassthroughArgs(), path.join(inDir, '%08d.png')]);
             const isPy = snap.path.toLowerCase().endsWith('.py');
             const binCmd = isPy ? (process.platform === 'win32' ? 'py' : 'python3') : snap.path;
             const binPre = isPy ? (process.platform === 'win32' ? ['-3', snap.path] : [snap.path]) : [];
             const ncnnArgs = job.engine === 'realesrgan'
-              ? [...binPre, '-i', inDir, '-o', outDir, '-m', snap.modelDir, '-n', snap.modelName || 'realesr-animevideov3', '-s', String(snap.modelName?.includes('x4') ? 4 : 2), '-f', 'png']
+              ? [...binPre, '-i', inDir, '-o', outDir, '-m', snap.modelDir, '-n', snap.modelName || 'realesr-animevideov3', '-s', String(realesrganModelScale || (snap.modelName?.includes('x4') ? 4 : 2)), '-f', 'png']
               : job.engine === 'realcugan'
-                ? [...binPre, '-i', inDir, '-o', outDir, '-s', '2', '-n', '-1', '-m', snap.modelDir, '-f', 'png']
+                ? [...binPre, '-i', inDir, '-o', outDir, '-s', '2', '-n', snap.modelName === 'models-nose' ? '0' : '-1', '-m', snap.modelDir, '-f', 'png']
                 : [...binPre, '-i', inDir, '-o', outDir, '-s', '2', '-n', '1', '-m', snap.modelDir, '-f', 'png'];
             const nr = await runChild(binCmd, ncnnArgs);
             if (nr.code !== 0) throw new Error(nr.stderr.slice(-350) || `${job.engine} failed`);

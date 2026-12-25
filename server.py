@@ -2467,6 +2467,52 @@ def get_ffmpeg_filter_complex_file_flag():
     return detected_flag
 
 
+_fps_mode_passthrough_cache = {'path': None, 'args': None}
+
+
+def get_ffmpeg_fps_mode_passthrough_args():
+    with hw_lock:
+        bin_path = ffmpeg_path
+        if bin_path and _fps_mode_passthrough_cache['path'] == bin_path and _fps_mode_passthrough_cache['args'] is not None:
+            return list(_fps_mode_passthrough_cache['args'])
+
+    if not bin_path:
+        return []
+
+    detected_args = []
+    for candidate_args in (['-fps_mode', 'passthrough'], ['-vsync', '0']):
+        args = [
+            bin_path,
+            '-hide_banner',
+            '-loglevel', 'error',
+            '-f', 'lavfi',
+            '-i', 'color=c=black:s=16x16:r=24:d=0.05',
+        ] + candidate_args + [
+            '-f', 'null',
+            '-',
+        ]
+        try:
+            res = subprocess.run(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+                check=False,
+            )
+            if res.returncode == 0:
+                detected_args = list(candidate_args)
+                break
+        except Exception:
+            pass
+
+    with hw_lock:
+        if ffmpeg_path == bin_path:
+            _fps_mode_passthrough_cache['path'] = bin_path
+            _fps_mode_passthrough_cache['args'] = list(detected_args)
+    return list(detected_args)
+
+
 # ---------------------------------------------------------------------------
 # Helpers & Project Persistence
 # ---------------------------------------------------------------------------
@@ -10218,21 +10264,26 @@ def _run_scale2k_ncnn_video(src_path, tmp_out, tw, th, info, engine, cancel_even
             ext_cmd = [
                 ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
                 '-i', src_path,
-                '-vf', 'select=between(n\\,{}\\,{}),setpts=N/FRAME_RATE/TB'.format(a_frame, b_frame - 1),
-                '-vsync', '0',
+                '-vf', 'trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS'.format(a_frame, b_frame),
+            ] + get_ffmpeg_fps_mode_passthrough_args() + [
                 os.path.join(in_dir, '%08d.png'),
             ]
             rc, _o, e = _run_cancellable_scale2k_cmd(ext_cmd, 300, cancel_event, job_id)
             in_pngs = sorted(f for f in os.listdir(in_dir) if f.lower().endswith('.png'))
+            if rc == 0 and not in_pngs and chunk_idx > 0:
+                shutil.rmtree(in_dir, ignore_errors=True)
+                shutil.rmtree(out_dir, ignore_errors=True)
+                break
             if rc != 0 or not in_pngs:
                 raise RuntimeError('Failed extracting frames for 2K upscale: {}'.format(e[:300]))
 
             prefix = [sys.executable, bin_path] if bin_path.lower().endswith('.py') else [bin_path]
             if engine == 'realesrgan':
-                up_scale = '4' if 'x4' in str(model_name or '') else '2'
+                up_scale = str(realesrgan_model_scale or (4 if 'x4' in str(model_name or '') else 2))
                 ncnn_cmd = prefix + ['-i', in_dir, '-o', out_dir, '-m', model_dir, '-n', model_name or 'realesr-animevideov3', '-s', up_scale, '-f', 'png']
             elif engine == 'realcugan':
-                ncnn_cmd = prefix + ['-i', in_dir, '-o', out_dir, '-s', '2', '-n', '-1', '-m', model_dir, '-f', 'png']
+                denoise_arg = '0' if str(model_name or '') == 'models-nose' else '-1'
+                ncnn_cmd = prefix + ['-i', in_dir, '-o', out_dir, '-s', '2', '-n', denoise_arg, '-m', model_dir, '-f', 'png']
             else:
                 ncnn_cmd = prefix + ['-i', in_dir, '-o', out_dir, '-s', '2', '-n', '1', '-m', model_dir, '-f', 'png']
 
@@ -10313,8 +10364,8 @@ def _run_scale2k_mpv_shaders(src_path, tmp_out, tw, th, info, cancel_event, job_
         try:
             cmd = [
                 mpv_path, '--no-config', '--no-audio', '--vo=gpu',
-                '--vf=scale={}:{}'.format(tw, th),
-                '--ovc=libx264', '--ovcopts=crf=12,g=12,pix_fmt=yuv420p',
+                '--vf=scale={}:{},format=yuv420p'.format(tw, th),
+                '--ovc=libx264', '--ovcopts=crf=12,g=12',
                 '--o=' + tmp_vid, src_path,
             ]
             if shaders:

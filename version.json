@@ -1,11 +1,22 @@
 {
-  "version": "1.14.0",
+  "version": "1.14.1",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.14.1",
+      "type": "tiny",
+      "date": "2026-12-25",
+      "title": "FFmpeg 7/8 Compatibility Fix for 2K Upscalers",
+      "changes": [
+        "Replaced removed -vsync 0 flag with auto-probed -fps_mode passthrough (with automatic fallback for older FFmpeg) in Real-ESRGAN, Real-CUGAN, and Waifu2x 2K upscaling pipelines",
+        "Switched NCNN chunk frame extraction to trim=start_frame:end_frame with clean EOF handling so chunks finish reliably when estimated frame counts differ slightly from exact stream frames",
+        "Fixed Real-ESRGAN detected model scale forwarding, Real-CUGAN models-nose denoise flag (-n 0), and mpv fallback pixel format handling (--vf=...,format=yuv420p)"
+      ]
+    },
     {
       "version": "1.14.0",
       "type": "minor",
