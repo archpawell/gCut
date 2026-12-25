@@ -12,7 +12,7 @@
     rel="stylesheet"
   />
   <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261222f" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=20261225d" />
+  <link rel="stylesheet" href="/styles.css?v=20261225e" />
 </head>
 <body>
   <!-- Startup Loading Splash (#8) -->
@@ -40,7 +40,7 @@
           <img id="brandLogoImg" src="/LOGO_B.png?v=20261224a" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.12.2</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.13.0</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -1188,8 +1188,24 @@
             <span>Output File Name</span>
             <input id="exportFilenameInput" type="text" class="input-text" placeholder="my_montage_1080p_h264.mp4" />
           </label>
+          <div id="exportAudioOnlyBox" class="export-audio-only-box">
+            <div class="export-audio-only-head">
+              <label id="exportAudioOnlyLabel" class="export-audio-only-toggle is-disabled">
+                <input id="exportAudioOnlyCheckbox" type="checkbox" disabled />
+                <span>Audio only export</span>
+              </label>
+              <span id="exportAudioOnlyMatchPill" class="export-audio-only-pill">Checking history…</span>
+            </div>
+            <div id="exportAudioOnlyHint" class="export-audio-only-hint">
+              Replaces all audio on a matching History video while keeping video unchanged.
+            </div>
+            <label id="exportAudioOnlyTargetRow" class="field-group hidden">
+              <span>Base Video from History (same frame length)</span>
+              <select id="exportAudioOnlyVideoSelect" class="input-select" disabled></select>
+            </label>
+          </div>
           <div class="field-row">
-            <label class="field-group">
+            <label class="field-group export-video-only-field">
               <span>Resolution</span>
               <select id="exportResolutionSelect" class="input-select">
                 <option value="1920x1080" selected>1920×1080 (1080p Full HD - Default)</option>
@@ -1209,14 +1225,14 @@
             </label>
           </div>
           <div class="field-row">
-            <label class="field-group">
+            <label class="field-group export-video-only-field">
               <span>Video Codec</span>
               <select id="exportCodecSelect" class="input-select">
                 <option value="h264" selected>H.264 (MP4 - Standard)</option>
                 <option value="h265">H.265 / HEVC (MP4 - hvc1)</option>
               </select>
             </label>
-            <label class="field-group">
+            <label class="field-group export-video-only-field">
               <span>Encoder Acceleration</span>
               <select id="exportEncoderModeSelect" class="input-select">
                 <option value="hardware" selected>Hardware Accelerated (VideoToolbox)</option>
@@ -1232,7 +1248,7 @@
             <span class="material-symbols-rounded">auto_fix_high</span>
             <span id="exportConvert48BtnLabel">Convert In-Use Videos to 48 fps</span>
           </button>
-          <label class="field-group">
+          <label class="field-group export-video-only-field">
             <span>Rate Control Mode</span>
             <select id="exportRateControlSelect" class="input-select">
               <option value="crf" selected>Quality Mode (CRF / VideoToolbox Q)</option>
@@ -1240,7 +1256,7 @@
               <option value="preset">Quick Preset (Super / High / Medium / Low)</option>
             </select>
           </label>
-          <div id="exportCrfRow" class="rate-control-subrow">
+          <div id="exportCrfRow" class="rate-control-subrow export-video-only-field">
             <div class="field-group">
               <div class="cg-label-row">
                 <span>Quality Factor (CRF 14–32, lower = higher quality)</span>
@@ -1252,7 +1268,7 @@
               </div>
             </div>
           </div>
-          <div id="exportBitrateRow" class="rate-control-subrow hidden">
+          <div id="exportBitrateRow" class="rate-control-subrow export-video-only-field hidden">
             <div class="field-group">
               <div class="cg-label-row">
                 <span>Target Bitrate (2–80 Mbps)</span>
@@ -1265,7 +1281,7 @@
               </div>
             </div>
           </div>
-          <div id="exportPresetRow" class="rate-control-subrow hidden">
+          <div id="exportPresetRow" class="rate-control-subrow export-video-only-field hidden">
             <label class="field-group">
               <span>Compression Quality Preset</span>
               <select id="exportQualitySelect" class="input-select">
@@ -1502,8 +1518,38 @@
           <span class="material-symbols-rounded">folder_open</span>
           <span>Rendered MP4 deliverables saved in active project <code>exports/</code></span>
         </div>
+        <div class="export-history-section-head">
+          <span class="export-history-section-title">
+            <span class="material-symbols-rounded">movie</span>
+            <span>Exported Videos</span>
+          </span>
+          <span id="exportHistoryCountPill" class="count-pill">0</span>
+        </div>
         <div id="exportHistoryList" class="export-history-list">
           <div class="empty-hint">No exported MP4 files found for this project yet.</div>
+        </div>
+        <div id="exportChunksSection" class="export-chunks-section">
+          <div class="export-history-section-head">
+            <span class="export-history-section-title">
+              <span class="material-symbols-rounded">layers</span>
+              <span>Saved Export Chunks</span>
+              <span id="exportChunksSummaryPill" class="export-chunks-pill">0 chunks</span>
+            </span>
+            <button id="cleanExportChunksBtn" type="button" class="btn btn-outlined btn-sm" disabled>
+              <span class="material-symbols-rounded">layers_clear</span>
+              <span>Clean Up Chunks</span>
+            </button>
+          </div>
+          <div id="cleanExportChunksConfirmBar" class="export-chunks-confirm-bar hidden" role="alert">
+            <span>Delete all saved export chunks? This frees disk space; next long export will re-render parts.</span>
+            <div class="export-chunks-confirm-actions">
+              <button id="cancelCleanChunksBtn" type="button" class="btn btn-outlined btn-sm">Cancel</button>
+              <button id="confirmCleanChunksBtn" type="button" class="btn btn-danger btn-sm">Delete All Chunks</button>
+            </div>
+          </div>
+          <div id="exportChunksList" class="export-chunks-list">
+            <div class="empty-hint">No saved export chunks yet. Long exports store reusable parts here.</div>
+          </div>
         </div>
       </div>
       <div class="modal-footer">
@@ -2858,6 +2904,6 @@
   </div>
 
   <script src="/text-renderer.js?v=20261224a"></script>
-  <script src="/app.js?v=20261225d"></script>
+  <script src="/app.js?v=20261225e"></script>
 </body>
 </html>

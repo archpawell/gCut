@@ -5708,6 +5708,10 @@ app.post('/api/projects/:id/clean', (req, res) => {
 
     let deletedFilesCount = 0;
     let freedBytes = 0;
+    const deletedChunkNames = [];
+    const deletedExportNames = [];
+    const chunksReal = fs.existsSync(pathsObj.exportChunksDir) ? fs.realpathSync(pathsObj.exportChunksDir) : path.resolve(pathsObj.exportChunksDir);
+    const exportsReal = fs.existsSync(pathsObj.exportsDir) ? fs.realpathSync(pathsObj.exportsDir) : path.resolve(pathsObj.exportsDir);
     for (const fp of analysis.filesToDelete) {
       try {
         const lst = fs.lstatSync(fp);
@@ -5718,8 +5722,12 @@ app.post('/api/projects/:id/clean', (req, res) => {
         fs.unlinkSync(rp);
         deletedFilesCount += 1;
         freedBytes += lst.size;
+        if (rp.startsWith(chunksReal + path.sep)) deletedChunkNames.push(path.basename(rp));
+        else if (rp.startsWith(exportsReal + path.sep)) deletedExportNames.push(path.basename(rp));
       } catch {}
     }
+    if (deletedChunkNames.length > 0) pruneManifestDeletedFiles(pathsObj.exportChunksDir, deletedChunkNames);
+    if (deletedExportNames.length > 0) deleteExportMeta(pathsObj.exportsDir, deletedExportNames);
     const origSources = Array.isArray(project.sources) ? project.sources : [];
     const nextSources = origSources.filter(
       (s) => s && (!analysis.unusedSourceIds.has(s.id) || keptSourceIds.has(s.id))
@@ -10059,6 +10067,368 @@ function buildSegmentFfmpegSpec({
   };
 }
 
+const EXPORT_CHUNKS_MANIFEST_FILE = 'chunks_manifest.json';
+const EXPORTS_META_FILE = '.exports_meta.json';
+
+function exportChunkProfileKey(outW, outH, outFps, codec) {
+  return `${Math.round(Number(outW) || 0)}x${Math.round(Number(outH) || 0)}@${Math.round(Number(outFps) || 0)}:${String(codec || 'h264').toLowerCase()}`;
+}
+
+function readExportChunksManifest(chunksDir) {
+  const p = path.join(chunksDir, EXPORT_CHUNKS_MANIFEST_FILE);
+  if (!fs.existsSync(p)) return {};
+  try {
+    const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (data && typeof data === 'object' && !Array.isArray(data)) return data;
+  } catch {}
+  return {};
+}
+
+function writeExportChunksManifest(chunksDir, manifest) {
+  fs.mkdirSync(chunksDir, { recursive: true });
+  const p = path.join(chunksDir, EXPORT_CHUNKS_MANIFEST_FILE);
+  const tmp = path.join(chunksDir, `.tmp_chunks_manifest_${crypto.randomBytes(4).toString('hex')}.json`);
+  fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2), 'utf8');
+  fs.renameSync(tmp, p);
+}
+
+function recordChunkAndPruneOldSegment(chunksDir, chunkInfo, activePlanHashes) {
+  if (!chunksDir || !chunkInfo || !chunkInfo.filename) return 0;
+  const fname = String(chunkInfo.filename);
+  if (!fname.startsWith('chunk_') || !fname.endsWith('.mov')) return 0;
+  const activeSet = new Set(Array.from(activePlanHashes || []).map(String));
+  const targetSeg = chunkInfo.segmentIndex;
+  const targetProfile = exportChunkProfileKey(chunkInfo.outW, chunkInfo.outH, chunkInfo.outFps, chunkInfo.codec);
+  let pruned = 0;
+  const chunksReal = fs.existsSync(chunksDir) ? fs.realpathSync(chunksDir) : path.resolve(chunksDir);
+  const manifest = readExportChunksManifest(chunksDir);
+  manifest[fname] = chunkInfo;
+  for (const oldFname of Object.keys(manifest)) {
+    if (oldFname === fname) continue;
+    const oldEntry = manifest[oldFname] || {};
+    const oldPath = path.join(chunksReal, path.basename(oldFname));
+    let lst;
+    try { lst = fs.lstatSync(oldPath); } catch { delete manifest[oldFname]; continue; }
+    if (lst.isSymbolicLink() || !lst.isFile()) { delete manifest[oldFname]; continue; }
+    if (oldEntry.hash && activeSet.has(String(oldEntry.hash))) continue;
+    const oldProfile = exportChunkProfileKey(oldEntry.outW, oldEntry.outH, oldEntry.outFps, oldEntry.codec);
+    if (targetSeg !== null && targetSeg !== undefined && oldEntry.segmentIndex === targetSeg && oldProfile === targetProfile) {
+      try {
+        const rp = fs.realpathSync(oldPath);
+        if (rp.startsWith(chunksReal + path.sep)) {
+          fs.unlinkSync(rp);
+          pruned += 1;
+        }
+      } catch {}
+      delete manifest[oldFname];
+    }
+  }
+  try { writeExportChunksManifest(chunksDir, manifest); } catch {}
+  return pruned;
+}
+
+function pruneObsoleteTailChunks(chunksDir, chunkCount, profile, activePlanHashes) {
+  if (!chunksDir) return 0;
+  const activeSet = new Set(Array.from(activePlanHashes || []).map(String));
+  const targetProfile = exportChunkProfileKey(profile.outW, profile.outH, profile.outFps, profile.codec);
+  let pruned = 0;
+  const chunksReal = fs.existsSync(chunksDir) ? fs.realpathSync(chunksDir) : path.resolve(chunksDir);
+  const manifest = readExportChunksManifest(chunksDir);
+  let dirty = false;
+  for (const oldFname of Object.keys(manifest)) {
+    const oldEntry = manifest[oldFname] || {};
+    const oldPath = path.join(chunksReal, path.basename(oldFname));
+    let lst;
+    try { lst = fs.lstatSync(oldPath); } catch { delete manifest[oldFname]; dirty = true; continue; }
+    if (lst.isSymbolicLink() || !lst.isFile()) { delete manifest[oldFname]; dirty = true; continue; }
+    if (oldEntry.hash && activeSet.has(String(oldEntry.hash))) continue;
+    const oldProfile = exportChunkProfileKey(oldEntry.outW, oldEntry.outH, oldEntry.outFps, oldEntry.codec);
+    if (Number.isInteger(oldEntry.segmentIndex) && oldEntry.segmentIndex >= Number(chunkCount) && oldProfile === targetProfile) {
+      try {
+        const rp = fs.realpathSync(oldPath);
+        if (rp.startsWith(chunksReal + path.sep)) {
+          fs.unlinkSync(rp);
+          pruned += 1;
+        }
+      } catch {}
+      delete manifest[oldFname];
+      dirty = true;
+    }
+  }
+  if (dirty) {
+    try { writeExportChunksManifest(chunksDir, manifest); } catch {}
+  }
+  return pruned;
+}
+
+function pruneManifestDeletedFiles(chunksDir, deletedBasenames) {
+  if (!chunksDir || !Array.isArray(deletedBasenames) || deletedBasenames.length === 0) return;
+  const bset = new Set(deletedBasenames.map((x) => path.basename(String(x || ''))));
+  const manifest = readExportChunksManifest(chunksDir);
+  let changed = false;
+  for (const k of Object.keys(manifest)) {
+    if (bset.has(k)) { delete manifest[k]; changed = true; }
+  }
+  if (changed) {
+    try { writeExportChunksManifest(chunksDir, manifest); } catch {}
+  }
+}
+
+function parseProbeFpsStr(rateStr) {
+  const raw = String(rateStr || '').trim();
+  if (!raw || raw === '0/0' || raw === 'N/A') return 0;
+  if (raw.includes('/')) {
+    const [n, d] = raw.split('/', 2);
+    const nf = Number(n) || 0;
+    const df = Number(d) || 0;
+    return df > 0 ? nf / df : 0;
+  }
+  return Number(raw) || 0;
+}
+
+function probeExportVideoMeta(filePath) {
+  const meta = { timelineFrames24: 0, videoFrames: 0, fps: 24, width: 0, height: 0, codec: 'h264', durationSec: 0 };
+  if (!ffprobePath || !filePath || !fs.existsSync(filePath)) return meta;
+  try {
+    const out = execFileSync(ffprobePath, [
+      '-v', 'error',
+      '-select_streams', 'v:0',
+      '-show_entries', 'stream=nb_frames,r_frame_rate,avg_frame_rate,width,height,codec_name,duration',
+      '-show_entries', 'format=duration',
+      '-of', 'json',
+      filePath,
+    ], { encoding: 'utf8', timeout: 20000 });
+    const data = JSON.parse(out || '{}');
+    const vs = Array.isArray(data.streams) && data.streams[0] ? data.streams[0] : {};
+    const fmt = data.format && typeof data.format === 'object' ? data.format : {};
+    const fpsRaw = parseProbeFpsStr(vs.r_frame_rate) || parseProbeFpsStr(vs.avg_frame_rate);
+    const fps = (fpsRaw >= 47 && fpsRaw <= 49) ? 48 : (fpsRaw >= 23 && fpsRaw <= 25) ? 24 : (fpsRaw > 0 ? Math.max(1, Math.round(fpsRaw)) : 24);
+    const width = Math.max(0, Math.round(Number(vs.width) || 0));
+    const height = Math.max(0, Math.round(Number(vs.height) || 0));
+    const cname = String(vs.codec_name || '').toLowerCase();
+    const codec = (cname.includes('hevc') || cname.includes('265')) ? 'h265' : 'h264';
+    const durSec = Math.max(0, Number(vs.duration) || Number(fmt.duration) || 0);
+    const nb = /^\d+$/.test(String(vs.nb_frames || '').trim()) ? Number(vs.nb_frames) : 0;
+    const videoFrames = nb > 0 ? nb : (durSec > 0 ? Math.max(0, Math.round(durSec * fps)) : 0);
+    const timelineFrames24 = (fps >= 47 && fps <= 49) ? Math.round(videoFrames / 2) : (fps >= 23 && fps <= 25) ? videoFrames : Math.max(0, Math.round(durSec * FPS));
+    return { timelineFrames24, videoFrames, fps, width, height, codec, durationSec: Number(durSec.toFixed(3)) };
+  } catch {
+    return meta;
+  }
+}
+
+function readExportsMeta(exportsDir) {
+  const p = path.join(exportsDir, EXPORTS_META_FILE);
+  if (!fs.existsSync(p)) return {};
+  try {
+    const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (data && typeof data === 'object' && !Array.isArray(data)) return data;
+  } catch {}
+  return {};
+}
+
+function writeExportsMeta(exportsDir, metaMap) {
+  fs.mkdirSync(exportsDir, { recursive: true });
+  const p = path.join(exportsDir, EXPORTS_META_FILE);
+  const tmp = path.join(exportsDir, `.tmp_exports_meta_${crypto.randomBytes(4).toString('hex')}.json`);
+  fs.writeFileSync(tmp, JSON.stringify(metaMap, null, 2), 'utf8');
+  fs.renameSync(tmp, p);
+}
+
+function recordExportMeta(exportsDir, filename, metaFields) {
+  if (!exportsDir || !filename) return;
+  const fname = path.basename(filename);
+  let st;
+  try { st = fs.statSync(path.join(exportsDir, fname)); } catch { return; }
+  const map = readExportsMeta(exportsDir);
+  map[fname] = { ...(metaFields || {}), size: st.size, mtimeMs: Math.round(st.mtimeMs) };
+  try { writeExportsMeta(exportsDir, map); } catch {}
+}
+
+function deleteExportMeta(exportsDir, filenames) {
+  if (!exportsDir || !Array.isArray(filenames) || filenames.length === 0) return;
+  const bset = new Set(filenames.map((x) => path.basename(String(x || ''))));
+  const map = readExportsMeta(exportsDir);
+  let changed = false;
+  for (const k of Object.keys(map)) {
+    if (bset.has(k)) { delete map[k]; changed = true; }
+  }
+  if (changed) {
+    try { writeExportsMeta(exportsDir, map); } catch {}
+  }
+}
+
+function getOrProbeExportMeta(exportsDir, filename, st) {
+  const fname = path.basename(filename);
+  const mtimeMs = Math.round(st.mtimeMs);
+  const map = readExportsMeta(exportsDir);
+  const cached = map[fname];
+  if (cached && Number(cached.size) === st.size && Math.round(Number(cached.mtimeMs) || -1) === mtimeMs && Number(cached.timelineFrames24) > 0) {
+    return cached;
+  }
+  const probed = probeExportVideoMeta(path.join(exportsDir, fname));
+  recordExportMeta(exportsDir, fname, probed);
+  return { ...probed, size: st.size, mtimeMs };
+}
+
+function buildAudioOnlyExportPipeline({
+  pathsObj, options, totalTrack1Frames, totalVideoSeconds,
+  audioJobs, audioBitrate, outFilename, outPath, targetFps, interpEngine,
+}) {
+  const exportsDir = pathsObj.exportsDir;
+  const exportsReal = fs.existsSync(exportsDir) ? fs.realpathSync(exportsDir) : path.resolve(exportsDir);
+  const baseName = path.basename(String(options.baseExportFilename || '').trim());
+  if (!baseName || baseName.startsWith('.') || !baseName.toLowerCase().endsWith('.mp4')) {
+    throw new Error('Select a valid exported MP4 video from History for audio-only export.');
+  }
+  const basePath = fs.realpathSync(path.join(exportsReal, baseName));
+  if (!basePath.startsWith(exportsReal + path.sep) || !fs.existsSync(basePath) || !fs.statSync(basePath).isFile()) {
+    throw new Error(`Selected base History video was not found: ${baseName}`);
+  }
+  const baseMeta = getOrProbeExportMeta(exportsDir, baseName, fs.statSync(basePath));
+  if (Number(baseMeta.timelineFrames24 || 0) !== Number(totalTrack1Frames)) {
+    throw new Error(`Selected History video length (${baseMeta.timelineFrames24 || 0}f) does not match current timeline (${totalTrack1Frames}f).`);
+  }
+  let finalOutName = outFilename;
+  let finalOutPath = outPath;
+  if (path.resolve(finalOutPath) === path.resolve(basePath)) {
+    const ext = path.extname(outFilename) || '.mp4';
+    const stem = path.basename(outFilename, ext);
+    finalOutName = `${stem}_audio${ext}`;
+    finalOutPath = path.join(exportsDir, finalOutName);
+  }
+  const codecTagArgs = baseMeta.codec === 'h265' ? ['-tag:v', 'hvc1'] : [];
+  const samplesPerFrame = Math.round(SAMPLE_RATE / FPS);
+  const totalSamples = Math.max(1, Number(totalTrack1Frames) * samplesPerFrame);
+  let ffmpegArgs;
+  let filterScriptPath = null;
+  if (audioJobs.length === 0) {
+    ffmpegArgs = ['-y', '-hide_banner', '-i', basePath, '-map', '0:v:0', '-c:v', 'copy', ...codecTagArgs, '-an', '-movflags', '+faststart', finalOutPath];
+  } else {
+    const uniqueAudioPaths = [];
+    const audioIdxByPath = new Map();
+    const audioUseCounts = new Map();
+    const aEntries = audioJobs.map((aj) => {
+      const sp = aj.source.path;
+      if (!audioIdxByPath.has(sp)) {
+        audioIdxByPath.set(sp, 1 + uniqueAudioPaths.length);
+        uniqueAudioPaths.push(sp);
+      }
+      const idx = audioIdxByPath.get(sp);
+      audioUseCounts.set(idx, (audioUseCounts.get(idx) || 0) + 1);
+      return { ...aj, audioInputIdx: idx };
+    });
+    const filterLines = [];
+    const nextPadCursor = new Map();
+    for (const [idx, count] of audioUseCounts.entries()) {
+      if (count > 1) {
+        const outs = Array.from({ length: count }, (_, k) => `[a_in_${idx}_${k}]`).join('');
+        filterLines.push(`[${idx}:a]asplit=${count}${outs}`);
+        nextPadCursor.set(idx, 0);
+      }
+    }
+    const aSegPads = [];
+    aEntries.forEach((aj, j) => {
+      const idx = aj.audioInputIdx;
+      let inPad = `[${idx}:a]`;
+      if (audioUseCounts.get(idx) > 1) {
+        const cur = nextPadCursor.get(idx);
+        nextPadCursor.set(idx, cur + 1);
+        inPad = `[a_in_${idx}_${cur}]`;
+      }
+      const outPad = `[aseg_${j}]`;
+      const startSample = Math.round((aj.inFrame / FPS) * SAMPLE_RATE);
+      const endSample = Math.max(startSample + 1, Math.round((aj.outFrame / FPS) * SAMPLE_RATE));
+      const speed = Number.isFinite(Number(aj.speed)) && Number(aj.speed) > 0 ? Number(aj.speed) : 1;
+      const clipDurSec = (aj.outFrame - aj.inFrame) / (FPS * speed);
+      const fadeIn = Math.min(aj.fadeInSec, clipDurSec);
+      const fadeOut = Math.min(aj.fadeOutSec, Math.max(0, clipDurSec - fadeIn));
+      const rawStartFrame = aj.timelineStartFrame || 0;
+      const parts = [
+        `aresample=${SAMPLE_RATE}`,
+        'aformat=sample_fmts=fltp:channel_layouts=stereo',
+        `atrim=start_sample=${startSample}:end_sample=${endSample}`,
+        'asetpts=PTS-STARTPTS',
+      ];
+      if (aj.mirrored) parts.push('pan=stereo|c0=c1|c1=c0');
+      if (aj.reversed) parts.push('areverse', 'asetpts=PTS-STARTPTS');
+      if (Math.abs(speed - 1) > 1e-4) {
+        const atempoChain = buildAtempoChain(speed);
+        if (atempoChain) parts.push(atempoChain);
+      }
+      if (Math.abs(aj.volume - 1) > 1e-4) parts.push(`volume=${aj.volume.toFixed(3)}`);
+      if (fadeIn > 0.001) parts.push(`afade=t=in:st=0:d=${fadeIn.toFixed(3)}`);
+      if (fadeOut > 0.001) parts.push(`afade=t=out:st=${Math.max(0, clipDurSec - fadeOut).toFixed(3)}:d=${fadeOut.toFixed(3)}`);
+      if (rawStartFrame < 0) {
+        parts.push(`atrim=start_sample=${(-rawStartFrame) * samplesPerFrame}`, 'asetpts=PTS-STARTPTS');
+      } else if (rawStartFrame > 0) {
+        const delaySamples = rawStartFrame * samplesPerFrame;
+        if (delaySamples > 0) parts.push(`adelay=${delaySamples}S|${delaySamples}S`);
+      }
+      if (aj.ffBounds && typeof aj.ffBounds === 'object') {
+        const muteExprs = [];
+        if (aj.ffBounds.muteBeforeFrame !== null && aj.ffBounds.muteBeforeFrame !== undefined && aj.ffBounds.muteBeforeFrame > 0) {
+          muteExprs.push(`lt(t,${Math.max(0, (aj.ffBounds.muteBeforeFrame - 0.05) / FPS).toFixed(6)})`);
+        }
+        if (aj.ffBounds.muteAfterFrame !== null && aj.ffBounds.muteAfterFrame !== undefined) {
+          muteExprs.push(`gte(t,${Math.max(0, (aj.ffBounds.muteAfterFrame - 0.05) / FPS).toFixed(6)})`);
+        }
+        if (muteExprs.length > 0) parts.push(`volume=0:enable='${muteExprs.join('+')}'`);
+      }
+      filterLines.push(`${inPad}${parts.join(',')}${outPad}`);
+      aSegPads.push(outPad);
+    });
+    if (aSegPads.length > 1) {
+      filterLines.push(
+        `${aSegPads.join('')}amix=inputs=${aSegPads.length}:duration=longest:dropout_transition=0:normalize=0,` +
+        `alimiter=limit=0.98:level=disabled,apad=whole_len=${totalSamples},atrim=start_sample=0:end_sample=${totalSamples},asetpts=PTS-STARTPTS[aout]`
+      );
+    } else {
+      filterLines.push(
+        `${aSegPads[0]}alimiter=limit=0.98:level=disabled,apad=whole_len=${totalSamples},atrim=start_sample=0:end_sample=${totalSamples},asetpts=PTS-STARTPTS[aout]`
+      );
+    }
+    const filterComplex = filterLines.join(';');
+    ffmpegArgs = ['-y', '-hide_banner', '-i', basePath];
+    for (const mp of uniqueAudioPaths) ffmpegArgs.push('-i', mp);
+    if (filterComplex.length > 24000) {
+      fs.mkdirSync(exportsDir, { recursive: true });
+      filterScriptPath = path.join(exportsDir, `.filter_audio_${Date.now()}.txt`);
+      fs.writeFileSync(filterScriptPath, filterComplex, 'utf8');
+      ffmpegArgs.push(getFfmpegFilterComplexFileFlag(), filterScriptPath);
+    } else {
+      ffmpegArgs.push('-filter_complex', filterComplex);
+    }
+    ffmpegArgs.push(
+      '-map', '0:v:0', '-c:v', 'copy', ...codecTagArgs,
+      '-map', '[aout]', '-c:a', 'aac', '-ar', String(SAMPLE_RATE), '-ac', '2', '-b:a', audioBitrate,
+      '-movflags', '+faststart', finalOutPath
+    );
+  }
+  return {
+    chunked: false,
+    audioOnly: true,
+    baseExportFilename: baseName,
+    baseMeta,
+    chunkCount: 0,
+    ffmpegArgs,
+    outFilename: finalOutName,
+    outPath: finalOutPath,
+    totalVideoSeconds,
+    filterScriptPath,
+    encoderUsed: 'copy (video) + aac',
+    targetFps: Number(baseMeta.fps || targetFps),
+    outW: Number(baseMeta.width || 0),
+    outH: Number(baseMeta.height || 0),
+    codec: baseMeta.codec || 'h264',
+    timelineFrames24: Number(totalTrack1Frames),
+    interpolationEngine: interpEngine,
+    rifeTasks: [],
+    aiMorphTasks: [],
+    pathsObj,
+  };
+}
+
 function buildExportPipeline(project, pathsObj, options) {
   const RES_MAP = {
     '1920x1080': { w: 1920, h: 1080, tag: '1080p' },
@@ -10241,19 +10611,22 @@ function buildExportPipeline(project, pathsObj, options) {
     }
   }
 
+  const isAudioOnly = Boolean(options.audioOnly);
   const normFilters = normalizeVideoFilters(project.filters);
   const normTexts = normalizeTextOverlays(project.texts);
   const textAssetHashes = options.textAssetHashes && typeof options.textAssetHashes === 'object' ? options.textAssetHashes : {};
   const textAssetsDir = pathsObj.textAssetsDir;
-  for (const tc of normTexts) {
-    const ov = textAssetHashes[tc.id];
-    if (typeof ov === 'string' && RE_SAFE_TEXT_ASSET_HASH.test(ov.trim())) {
-      tc.assetHash = ov.trim();
-    }
-    if ((Number(tc.opacity) ?? 1) <= 0.001) continue;
-    if (tc.startFrame >= totalTrack1Frames) continue;
-    if (!resolveTextAssetPath(tc, textAssetsDir)) {
-      throw new Error(`Missing baked text overlay asset for "${String(tc.text || tc.template || 'Text').split('\n')[0].slice(0, 40)}". Please retry Export from the gCut UI.`);
+  if (!isAudioOnly) {
+    for (const tc of normTexts) {
+      const ov = textAssetHashes[tc.id];
+      if (typeof ov === 'string' && RE_SAFE_TEXT_ASSET_HASH.test(ov.trim())) {
+        tc.assetHash = ov.trim();
+      }
+      if ((Number(tc.opacity) ?? 1) <= 0.001) continue;
+      if (tc.startFrame >= totalTrack1Frames) continue;
+      if (!resolveTextAssetPath(tc, textAssetsDir)) {
+        throw new Error(`Missing baked text overlay asset for "${String(tc.text || tc.template || 'Text').split('\n')[0].slice(0, 40)}". Please retry Export from the gCut UI.`);
+      }
     }
   }
 
@@ -10314,6 +10687,13 @@ function buildExportPipeline(project, pathsObj, options) {
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const outFilename = `${safeBaseName}_${timestamp}.mp4`;
   const outPath = path.join(pathsObj.exportsDir, outFilename);
+
+  if (isAudioOnly) {
+    return buildAudioOnlyExportPipeline({
+      pathsObj, options, totalTrack1Frames, totalVideoSeconds,
+      audioJobs, audioBitrate, outFilename, outPath, targetFps, interpEngine,
+    });
+  }
 
   for (let btI = 0; btI < junctionTransitions.length; btI += 1) {
     const bt = junctionTransitions[btI];
@@ -10460,6 +10840,12 @@ function buildExportPipeline(project, pathsObj, options) {
           hash: chunkHash,
           cachePath,
           isCached,
+          outW,
+          outH,
+          outFps,
+          codec,
+          encoderUsed: videoCodecArgs[1],
+          clipIds: ch.clips.map((c) => c.id).filter(Boolean),
           inputArgs: segSpec.inputArgs,
           filterComplex: segSpec.filterComplex,
           tailArgs: segSpec.tailArgs,
@@ -10473,6 +10859,10 @@ function buildExportPipeline(project, pathsObj, options) {
         projectHasAudio,
         codec,
         audioBitrate,
+        outW,
+        outH,
+        outFps,
+        timelineFrames24: Number(totalTrack1Frames),
         outFilename,
         outPath,
         totalVideoSeconds,
@@ -10573,6 +10963,10 @@ function buildExportPipeline(project, pathsObj, options) {
     filterScriptPath,
     encoderUsed: videoCodecArgs[1],
     targetFps,
+    outW,
+    outH,
+    codec,
+    timelineFrames24: Number(totalTrack1Frames),
     interpolationEngine: interpEngine,
     rifeTasks,
     aiMorphTasks,
@@ -10592,23 +10986,26 @@ app.post('/api/projects/:id/export', (req, res) => {
     if (!project) return res.status(404).json({ error: 'Project not found' });
     ensureProjectDirs(pathsObj);
 
-    const readiness = checkProject48ExportReadiness(project, pathsObj);
-    if (!readiness.ready) {
-      return res.status(409).json({
-        error: readiness.error,
-        code: readiness.code,
-        convertingCount: readiness.convertingCount,
-        unconvertedCount: readiness.unconvertedCount,
-      });
+    const options = req.body && typeof req.body === 'object' ? req.body : {};
+    if (!options.audioOnly) {
+      const readiness = checkProject48ExportReadiness(project, pathsObj);
+      if (!readiness.ready) {
+        return res.status(409).json({
+          error: readiness.error,
+          code: readiness.code,
+          convertingCount: readiness.convertingCount,
+          unconvertedCount: readiness.unconvertedCount,
+        });
+      }
     }
 
-    const plan = buildExportPipeline(project, pathsObj, req.body || {});
+    const plan = buildExportPipeline(project, pathsObj, options);
     const jobId = `exp_${crypto.randomBytes(6).toString('hex')}`;
     const job = {
       id: jobId,
       projectId: pathsObj.id,
       status: 'running',
-      stage: plan.rifeTasks.length > 0 ? 'rife' : (plan.aiMorphTasks?.length > 0 ? 'ai_morph' : 'encoding'),
+      stage: plan.audioOnly ? 'audio_mux' : (plan.rifeTasks.length > 0 ? 'rife' : (plan.aiMorphTasks?.length > 0 ? 'ai_morph' : 'encoding')),
       percent: 0,
       filename: plan.outFilename,
       outPath: plan.outPath,
@@ -10617,6 +11014,8 @@ app.post('/api/projects/:id/export', (req, res) => {
       interpolationEngine: plan.interpolationEngine,
       totalSeconds: plan.totalVideoSeconds,
       chunked: Boolean(plan.chunked),
+      audioOnly: Boolean(plan.audioOnly),
+      baseExportFilename: plan.baseExportFilename || null,
       chunkCount: Number(plan.chunkCount) || 0,
       currentChunk: 0,
       reusedChunks: 0,
@@ -10806,6 +11205,7 @@ app.post('/api/projects/:id/export', (req, res) => {
 
         if (isChunked) {
           const chunks = plan.chunks;
+          const activePlanHashes = new Set(chunks.map((c) => String(c.hash || '')).filter(Boolean));
           const chunksSpanPct = 94 - ffmpegBasePct;
           const totalVideoSec = Math.max(0.001, plan.totalVideoSeconds);
           let elapsedVideoSec = 0;
@@ -10814,6 +11214,23 @@ app.post('/api/projects/:id/export', (req, res) => {
           const exportsDir = plan.pathsObj.exportsDir;
           fs.mkdirSync(chunksDir, { recursive: true });
           fs.mkdirSync(exportsDir, { recursive: true });
+
+          const makeChunkMeta = (chObj, idxObj) => ({
+            filename: path.basename(chObj.cachePath),
+            hash: chObj.hash,
+            segmentIndex: Number.isInteger(chObj.index) ? chObj.index : idxObj,
+            startFrame: Number(chObj.startFrame) || 0,
+            endFrame: Number(chObj.endFrame) || 0,
+            durationFrames: Number(chObj.durationFrames) || 0,
+            durationSec: Number((Number(chObj.durationSeconds) || 0).toFixed(3)),
+            clipIds: Array.isArray(chObj.clipIds) ? chObj.clipIds : [],
+            outW: Number(chObj.outW || plan.outW || 0),
+            outH: Number(chObj.outH || plan.outH || 0),
+            outFps: Number(chObj.outFps || plan.outFps || plan.targetFps || 24),
+            codec: String(chObj.codec || plan.codec || 'h264'),
+            encoderUsed: String(chObj.encoderUsed || plan.encoderUsed || ''),
+            createdAt: new Date().toISOString(),
+          });
 
           for (let cIdx = 0; cIdx < chunks.length; cIdx += 1) {
             if (rt.cancelled) {
@@ -10828,6 +11245,7 @@ app.post('/api/projects/:id/export', (req, res) => {
                 const nowSec = new Date();
                 fs.utimesSync(ch.cachePath, nowSec, nowSec);
               } catch {}
+              recordChunkAndPruneOldSegment(chunksDir, makeChunkMeta(ch, cIdx), activePlanHashes);
               reusedChunks += 1;
               elapsedVideoSec += chunkSec;
               const pct = Math.min(94, Math.round(ffmpegBasePct + (Math.min(totalVideoSec, elapsedVideoSec) / totalVideoSec) * chunksSpanPct));
@@ -10884,6 +11302,7 @@ app.post('/api/projects/:id/export', (req, res) => {
             }
 
             fs.renameSync(tmpChunkPath, ch.cachePath);
+            recordChunkAndPruneOldSegment(chunksDir, makeChunkMeta(ch, cIdx), activePlanHashes);
             elapsedVideoSec += chunkSec;
             const donePct = Math.min(94, Math.round(ffmpegBasePct + (Math.min(totalVideoSec, elapsedVideoSec) / totalVideoSec) * chunksSpanPct));
             if (job.status === 'running') {
@@ -10931,6 +11350,25 @@ app.post('/api/projects/:id/export', (req, res) => {
           cleanupTempPaths();
           exportJobRuntime.delete(jobId);
           if (code === 0 && fs.existsSync(plan.outPath)) {
+            pruneObsoleteTailChunks(
+              chunksDir,
+              chunks.length,
+              { outW: plan.outW, outH: plan.outH, outFps: plan.outFps || plan.targetFps, codec: plan.codec },
+              activePlanHashes
+            );
+            const tlF24 = Number(plan.timelineFrames24) || 0;
+            const outFpsV = Number(plan.outFps || plan.targetFps || 24);
+            recordExportMeta(exportsDir, plan.outFilename, {
+              timelineFrames24: tlF24,
+              videoFrames: tlF24 * (outFpsV === 48 ? 2 : 1),
+              fps: outFpsV,
+              width: Number(plan.outW || 0),
+              height: Number(plan.outH || 0),
+              codec: String(plan.codec || 'h264'),
+              durationSec: Number((Number(plan.totalVideoSeconds) || 0).toFixed(3)),
+              audioOnly: false,
+              baseExportFilename: null,
+            });
             job.status = 'completed';
             job.stage = 'completed';
             job.percent = 100;
@@ -10944,9 +11382,9 @@ app.post('/api/projects/:id/export', (req, res) => {
           return;
         }
 
-        // Single-pass runner
+        // Single-pass / audio-only runner
         const ffmpegSpanPct = 100 - ffmpegBasePct;
-        job.stage = 'encoding';
+        job.stage = plan.audioOnly ? 'audio_mux' : 'encoding';
         job.percent = Math.max(job.percent, ffmpegBasePct);
 
         const { code, stderrTail } = await runFfmpegMonitored(plan.ffmpegArgs, (t) => {
@@ -10960,6 +11398,19 @@ app.post('/api/projects/:id/export', (req, res) => {
         cleanupTempPaths();
         exportJobRuntime.delete(jobId);
         if (code === 0 && fs.existsSync(plan.outPath)) {
+          const tlF24 = Number(plan.timelineFrames24) || 0;
+          const outFpsV = Number(plan.targetFps || 24);
+          recordExportMeta(plan.pathsObj.exportsDir, plan.outFilename, {
+            timelineFrames24: tlF24,
+            videoFrames: Number(plan.baseMeta?.videoFrames || (tlF24 * (outFpsV === 48 ? 2 : 1))),
+            fps: outFpsV,
+            width: Number(plan.outW || 0),
+            height: Number(plan.outH || 0),
+            codec: String(plan.codec || 'h264'),
+            durationSec: Number((Number(plan.totalVideoSeconds) || 0).toFixed(3)),
+            audioOnly: Boolean(plan.audioOnly),
+            baseExportFilename: plan.baseExportFilename || null,
+          });
           job.status = 'completed';
           job.stage = 'completed';
           job.percent = 100;
@@ -10999,17 +11450,150 @@ app.get('/api/projects/:id/exports', (req, res) => {
         if (entry.name.startsWith('.') || !entry.name.toLowerCase().endsWith('.mp4')) continue;
         if (!entry.isFile()) continue;
         const st = fs.statSync(path.join(pathsObj.exportsDir, entry.name));
+        const meta = getOrProbeExportMeta(pathsObj.exportsDir, entry.name, st);
         items.push({
           filename: entry.name,
           size: st.size,
           mtimeMs: st.mtimeMs,
           createdAt: st.mtime.toISOString(),
           downloadUrl: `/api/projects/${pathsObj.id}/exports/file/${encodeURIComponent(entry.name)}`,
+          timelineFrames24: Number(meta.timelineFrames24 || 0),
+          videoFrames: Number(meta.videoFrames || 0),
+          fps: Number(meta.fps || 24),
+          width: Number(meta.width || 0),
+          height: Number(meta.height || 0),
+          codec: String(meta.codec || 'h264'),
+          durationSec: Number(meta.durationSec || 0),
+          audioOnly: Boolean(meta.audioOnly),
+          baseExportFilename: meta.baseExportFilename || null,
         });
       }
     }
     items.sort((a, b) => (b.mtimeMs - a.mtimeMs) || a.filename.localeCompare(b.filename));
-    res.json({ exports: items, exportsDir: pathsObj.exportsDir });
+
+    const chunksDir = pathsObj.exportChunksDir;
+    const chunks = [];
+    let chunksTotalBytes = 0;
+    const diskChunkNames = new Set();
+    if (fs.existsSync(chunksDir)) {
+      const manifest = readExportChunksManifest(chunksDir);
+      for (const entry of fs.readdirSync(chunksDir, { withFileTypes: true })) {
+        const nm = entry.name;
+        if (nm.startsWith('.') || nm.includes('.tmp.') || !nm.startsWith('chunk_') || !nm.toLowerCase().endsWith('.mov')) continue;
+        if (!entry.isFile()) continue;
+        const st = fs.statSync(path.join(chunksDir, nm));
+        diskChunkNames.add(nm);
+        const mInfo = manifest[nm] && typeof manifest[nm] === 'object' ? manifest[nm] : {};
+        chunksTotalBytes += st.size;
+        chunks.push({
+          filename: nm,
+          hash: mInfo.hash || nm.slice('chunk_'.length, -'.mov'.length),
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          createdAt: mInfo.createdAt || st.mtime.toISOString(),
+          segmentIndex: Number.isInteger(mInfo.segmentIndex) ? mInfo.segmentIndex : null,
+          startFrame: Number.isInteger(mInfo.startFrame) ? mInfo.startFrame : null,
+          endFrame: Number.isInteger(mInfo.endFrame) ? mInfo.endFrame : null,
+          durationFrames: Number.isInteger(mInfo.durationFrames) ? mInfo.durationFrames : null,
+          durationSec: Number(mInfo.durationSec || 0),
+          outW: Number(mInfo.outW || 0),
+          outH: Number(mInfo.outH || 0),
+          outFps: Number(mInfo.outFps || 0),
+          codec: String(mInfo.codec || ''),
+          encoderUsed: String(mInfo.encoderUsed || ''),
+        });
+      }
+      let dirty = false;
+      for (const k of Object.keys(manifest)) {
+        if (!diskChunkNames.has(k)) { delete manifest[k]; dirty = true; }
+      }
+      if (dirty) {
+        try { writeExportChunksManifest(chunksDir, manifest); } catch {}
+      }
+    }
+    chunks.sort((a, b) => {
+      const sa = Number.isInteger(a.segmentIndex) ? a.segmentIndex : 999999;
+      const sb = Number.isInteger(b.segmentIndex) ? b.segmentIndex : 999999;
+      return (sa - sb) || (b.mtimeMs - a.mtimeMs) || a.filename.localeCompare(b.filename);
+    });
+    const t1 = Array.isArray(project.tracks?.track1) ? project.tracks.track1 : [];
+    const currentTimelineFrames24 = computeTrack1DurationFrames(t1, project.transitions || []);
+    res.json({
+      exports: items,
+      exportsDir: pathsObj.exportsDir,
+      chunks,
+      chunksDir,
+      chunksTotalBytes,
+      currentTimelineFrames24,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/projects/:id/exports/chunks', (req, res) => {
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj) return res.status(400).json({ error: 'Invalid project id' });
+  try {
+    const project = readProjectJson(pathsObj);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    for (const j of exportJobs.values()) {
+      if (j.projectId === pathsObj.id && (j.status === 'running' || j.status === 'cancelling')) {
+        return res.status(409).json({ error: 'Cannot clean export chunks while an export is running.' });
+      }
+    }
+    const chunksDir = pathsObj.exportChunksDir;
+    let deletedCount = 0;
+    let freedBytes = 0;
+    if (fs.existsSync(chunksDir)) {
+      const chunksReal = fs.realpathSync(chunksDir);
+      for (const entry of fs.readdirSync(chunksReal, { withFileTypes: true })) {
+        const nm = entry.name;
+        if (nm.startsWith('.') || nm.includes('.tmp.') || !nm.startsWith('chunk_') || !nm.toLowerCase().endsWith('.mov')) continue;
+        if (entry.isSymbolicLink() || !entry.isFile()) continue;
+        try {
+          const rp = fs.realpathSync(path.join(chunksReal, nm));
+          if (!rp.startsWith(chunksReal + path.sep)) continue;
+          const sz = fs.statSync(rp).size;
+          fs.unlinkSync(rp);
+          deletedCount += 1;
+          freedBytes += sz;
+        } catch {}
+      }
+      try { writeExportChunksManifest(chunksDir, {}); } catch {}
+    }
+    res.json({ ok: true, deletedCount, freedBytes });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/projects/:id/exports/chunks/:filename', (req, res) => {
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj) return res.status(400).json({ error: 'Invalid project id' });
+  try {
+    const project = readProjectJson(pathsObj);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    const safeName = path.basename(decodeURIComponent(String(req.params.filename || '')));
+    if (!safeName || safeName.startsWith('.') || safeName.includes('.tmp.') || !safeName.startsWith('chunk_') || !safeName.toLowerCase().endsWith('.mov')) {
+      return res.status(400).json({ error: 'Invalid chunk filename' });
+    }
+    for (const j of exportJobs.values()) {
+      if (j.projectId === pathsObj.id && (j.status === 'running' || j.status === 'cancelling')) {
+        return res.status(409).json({ error: 'Cannot delete export chunk while an export is running.' });
+      }
+    }
+    const chunksDir = pathsObj.exportChunksDir;
+    const chunksReal = fs.realpathSync(chunksDir);
+    const rawTarget = path.join(chunksReal, safeName);
+    let lst;
+    try { lst = fs.lstatSync(rawTarget); } catch { return res.status(404).json({ error: 'Chunk file not found' }); }
+    if (lst.isSymbolicLink() || !lst.isFile()) return res.status(404).json({ error: 'Chunk file not found' });
+    const targetReal = fs.realpathSync(rawTarget);
+    if (!targetReal.startsWith(chunksReal + path.sep)) return res.status(400).json({ error: 'Invalid chunk path' });
+    fs.unlinkSync(targetReal);
+    pruneManifestDeletedFiles(chunksDir, [safeName]);
+    res.json({ ok: true, deleted: safeName, freedBytes: lst.size });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -11039,6 +11623,7 @@ app.delete('/api/projects/:id/exports/file/:filename', (req, res) => {
       }
     }
     fs.unlinkSync(targetReal);
+    deleteExportMeta(pathsObj.exportsDir, [safeName]);
     res.json({ ok: true, deleted: safeName });
   } catch (err) {
     res.status(500).json({ error: err.message });

@@ -4660,6 +4660,517 @@ def convert_png_to_1080p(input_path, out_dir, original_name):
 # ---------------------------------------------------------------------------
 
 export_jobs_lock = threading.Lock()
+export_chunks_manifest_lock = threading.Lock()
+exports_meta_lock = threading.Lock()
+
+_EXPORT_CHUNKS_MANIFEST_FILE = 'chunks_manifest.json'
+_EXPORTS_META_FILE = '.exports_meta.json'
+
+
+def _export_chunk_profile_key(out_w, out_h, out_fps, codec):
+    return (int(out_w or 0), int(out_h or 0), int(out_fps or 0), str(codec or 'h264').lower())
+
+
+def _read_export_chunks_manifest(chunks_dir):
+    manifest_path = os.path.join(chunks_dir, _EXPORT_CHUNKS_MANIFEST_FILE)
+    if not os.path.isfile(manifest_path):
+        return {}
+    try:
+        with open(manifest_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {
+                str(k): v for k, v in data.items()
+                if isinstance(k, str) and isinstance(v, dict)
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def _write_export_chunks_manifest(chunks_dir, manifest):
+    os.makedirs(chunks_dir, exist_ok=True)
+    manifest_path = os.path.join(chunks_dir, _EXPORT_CHUNKS_MANIFEST_FILE)
+    tmp_path = os.path.join(chunks_dir, '.tmp_chunks_manifest_{}.json'.format(secrets.token_hex(4)))
+    with open(tmp_path, 'w', encoding='utf-8', newline='\n') as f:
+        json.dump(manifest, f, indent=2)
+    os.replace(tmp_path, manifest_path)
+
+
+def _record_chunk_and_prune_old_segment(chunks_dir, chunk_info, active_plan_hashes):
+    if not chunks_dir or not isinstance(chunk_info, dict):
+        return 0
+    fname = str(chunk_info.get('filename') or '')
+    if not fname or not fname.startswith('chunk_') or not fname.endswith('.mov'):
+        return 0
+    active_hashes = set(str(h) for h in (active_plan_hashes or ()) if h)
+    target_seg = chunk_info.get('segmentIndex')
+    target_profile = _export_chunk_profile_key(
+        chunk_info.get('outW'), chunk_info.get('outH'), chunk_info.get('outFps'), chunk_info.get('codec')
+    )
+    pruned = 0
+    with export_chunks_manifest_lock:
+        chunks_real = os.path.realpath(chunks_dir)
+        manifest = _read_export_chunks_manifest(chunks_dir)
+        manifest[fname] = chunk_info
+        for old_fname in list(manifest.keys()):
+            if old_fname == fname:
+                continue
+            old_entry = manifest.get(old_fname) or {}
+            old_path = os.path.join(chunks_real, os.path.basename(old_fname))
+            if not os.path.isfile(old_path) or os.path.islink(old_path):
+                manifest.pop(old_fname, None)
+                continue
+            old_hash = str(old_entry.get('hash') or '')
+            if old_hash and old_hash in active_hashes:
+                continue
+            old_profile = _export_chunk_profile_key(
+                old_entry.get('outW'), old_entry.get('outH'), old_entry.get('outFps'), old_entry.get('codec')
+            )
+            if (
+                target_seg is not None
+                and old_entry.get('segmentIndex') == target_seg
+                and old_profile == target_profile
+            ):
+                try:
+                    rp = os.path.realpath(old_path)
+                    if rp.startswith(chunks_real + os.sep) and not os.path.islink(old_path) and os.path.isfile(rp):
+                        os.unlink(rp)
+                        pruned += 1
+                except OSError:
+                    pass
+                manifest.pop(old_fname, None)
+        try:
+            _write_export_chunks_manifest(chunks_dir, manifest)
+        except Exception:
+            pass
+    return pruned
+
+
+def _prune_obsolete_tail_chunks(chunks_dir, chunk_count, profile, active_plan_hashes):
+    if not chunks_dir:
+        return 0
+    active_hashes = set(str(h) for h in (active_plan_hashes or ()) if h)
+    target_profile = _export_chunk_profile_key(*profile)
+    pruned = 0
+    with export_chunks_manifest_lock:
+        chunks_real = os.path.realpath(chunks_dir)
+        manifest = _read_export_chunks_manifest(chunks_dir)
+        dirty = False
+        for old_fname in list(manifest.keys()):
+            old_entry = manifest.get(old_fname) or {}
+            old_path = os.path.join(chunks_real, os.path.basename(old_fname))
+            if not os.path.isfile(old_path) or os.path.islink(old_path):
+                manifest.pop(old_fname, None)
+                dirty = True
+                continue
+            old_hash = str(old_entry.get('hash') or '')
+            if old_hash and old_hash in active_hashes:
+                continue
+            old_seg = old_entry.get('segmentIndex')
+            old_profile = _export_chunk_profile_key(
+                old_entry.get('outW'), old_entry.get('outH'), old_entry.get('outFps'), old_entry.get('codec')
+            )
+            if isinstance(old_seg, int) and old_seg >= int(chunk_count) and old_profile == target_profile:
+                try:
+                    rp = os.path.realpath(old_path)
+                    if rp.startswith(chunks_real + os.sep) and not os.path.islink(old_path) and os.path.isfile(rp):
+                        os.unlink(rp)
+                        pruned += 1
+                except OSError:
+                    pass
+                manifest.pop(old_fname, None)
+                dirty = True
+        if dirty:
+            try:
+                _write_export_chunks_manifest(chunks_dir, manifest)
+            except Exception:
+                pass
+    return pruned
+
+
+def _prune_manifest_deleted_files(chunks_dir, deleted_basenames):
+    if not chunks_dir or not deleted_basenames:
+        return
+    bset = set(os.path.basename(str(x)) for x in deleted_basenames if x)
+    with export_chunks_manifest_lock:
+        manifest = _read_export_chunks_manifest(chunks_dir)
+        changed = False
+        for k in list(manifest.keys()):
+            if k in bset:
+                manifest.pop(k, None)
+                changed = True
+        if changed:
+            try:
+                _write_export_chunks_manifest(chunks_dir, manifest)
+            except Exception:
+                pass
+
+
+def _parse_probe_fps(rate_str):
+    raw = str(rate_str or '').strip()
+    if not raw or raw in ('0/0', 'N/A'):
+        return 0.0
+    if '/' in raw:
+        parts = raw.split('/', 1)
+        try:
+            num = float(parts[0])
+            den = float(parts[1])
+            return num / den if den > 0 else 0.0
+        except Exception:
+            return 0.0
+    try:
+        return float(raw)
+    except Exception:
+        return 0.0
+
+
+def _probe_export_video_meta(file_path):
+    meta = {
+        'timelineFrames24': 0,
+        'videoFrames': 0,
+        'fps': 24,
+        'width': 0,
+        'height': 0,
+        'codec': 'h264',
+        'durationSec': 0.0,
+    }
+    if not ffprobe_path or not file_path or not os.path.isfile(file_path):
+        return meta
+    try:
+        args = [
+            ffprobe_path, '-v', 'error',
+            '-select_streams', 'v:0',
+            '-show_entries', 'stream=nb_frames,r_frame_rate,avg_frame_rate,width,height,codec_name,duration',
+            '-show_entries', 'format=duration',
+            '-of', 'json',
+            file_path,
+        ]
+        res = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=20,
+            check=False,
+        )
+        if res.returncode != 0:
+            return meta
+        data = json.loads(res.stdout.decode('utf-8', errors='replace') or '{}')
+        streams = data.get('streams') if isinstance(data.get('streams'), list) else []
+        fmt = data.get('format') if isinstance(data.get('format'), dict) else {}
+        vs = streams[0] if streams else {}
+        fps_raw = _parse_probe_fps(vs.get('r_frame_rate')) or _parse_probe_fps(vs.get('avg_frame_rate'))
+        if 47.0 <= fps_raw <= 49.0:
+            fps_int = 48
+        elif 23.0 <= fps_raw <= 25.0:
+            fps_int = 24
+        elif fps_raw > 0:
+            fps_int = max(1, js_round(fps_raw))
+        else:
+            fps_int = 24
+        width = max(0, js_round(to_number(vs.get('width'), 0)))
+        height = max(0, js_round(to_number(vs.get('height'), 0)))
+        cname = str(vs.get('codec_name') or '').lower()
+        codec = 'h265' if ('hevc' in cname or '265' in cname) else 'h264'
+        dur_sec = max(0.0, to_number(vs.get('duration'), 0.0) or to_number(fmt.get('duration'), 0.0))
+        nb_frames = 0
+        raw_nb = str(vs.get('nb_frames') or '').strip()
+        if raw_nb and raw_nb.isdigit():
+            nb_frames = int(raw_nb)
+        video_frames = nb_frames if nb_frames > 0 else (max(0, js_round(dur_sec * fps_int)) if dur_sec > 0 else 0)
+        if 47 <= fps_int <= 49:
+            tl_frames_24 = js_round(video_frames / 2.0)
+        elif 23 <= fps_int <= 25:
+            tl_frames_24 = video_frames
+        else:
+            tl_frames_24 = max(0, js_round(dur_sec * float(FPS)))
+        meta.update({
+            'timelineFrames24': int(tl_frames_24),
+            'videoFrames': int(video_frames),
+            'fps': int(fps_int),
+            'width': int(width),
+            'height': int(height),
+            'codec': codec,
+            'durationSec': round(dur_sec, 3),
+        })
+    except Exception:
+        pass
+    return meta
+
+
+def _read_exports_meta(exports_dir):
+    meta_path = os.path.join(exports_dir, _EXPORTS_META_FILE)
+    if not os.path.isfile(meta_path):
+        return {}
+    try:
+        with open(meta_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {
+                str(k): v for k, v in data.items()
+                if isinstance(k, str) and isinstance(v, dict)
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def _write_exports_meta(exports_dir, meta_map):
+    os.makedirs(exports_dir, exist_ok=True)
+    meta_path = os.path.join(exports_dir, _EXPORTS_META_FILE)
+    tmp_path = os.path.join(exports_dir, '.tmp_exports_meta_{}.json'.format(secrets.token_hex(4)))
+    with open(tmp_path, 'w', encoding='utf-8', newline='\n') as f:
+        json.dump(meta_map, f, indent=2)
+    os.replace(tmp_path, meta_path)
+
+
+def _record_export_meta(exports_dir, filename, meta_fields):
+    if not exports_dir or not filename:
+        return
+    fname = os.path.basename(filename)
+    full_p = os.path.join(exports_dir, fname)
+    try:
+        st = os.stat(full_p)
+        size = int(st.st_size)
+        mtime_ms = round(st.st_mtime * 1000.0)
+    except OSError:
+        return
+    entry = dict(meta_fields or {})
+    entry['size'] = size
+    entry['mtimeMs'] = mtime_ms
+    with exports_meta_lock:
+        meta_map = _read_exports_meta(exports_dir)
+        meta_map[fname] = entry
+        try:
+            _write_exports_meta(exports_dir, meta_map)
+        except Exception:
+            pass
+
+
+def _delete_export_meta(exports_dir, filenames):
+    if not exports_dir or not filenames:
+        return
+    bset = set(os.path.basename(str(x)) for x in filenames if x)
+    with exports_meta_lock:
+        meta_map = _read_exports_meta(exports_dir)
+        changed = False
+        for k in list(meta_map.keys()):
+            if k in bset:
+                meta_map.pop(k, None)
+                changed = True
+        if changed:
+            try:
+                _write_exports_meta(exports_dir, meta_map)
+            except Exception:
+                pass
+
+
+def _get_or_probe_export_meta(exports_dir, filename, st):
+    fname = os.path.basename(filename)
+    size = int(st.st_size)
+    mtime_ms = round(st.st_mtime * 1000.0)
+    with exports_meta_lock:
+        meta_map = _read_exports_meta(exports_dir)
+        cached = meta_map.get(fname)
+        if (
+            isinstance(cached, dict)
+            and int(cached.get('size') or -1) == size
+            and round(to_number(cached.get('mtimeMs'), -1)) == mtime_ms
+            and int(cached.get('timelineFrames24') or 0) > 0
+        ):
+            return cached
+    probed = _probe_export_video_meta(os.path.join(exports_dir, fname))
+    _record_export_meta(exports_dir, fname, probed)
+    probed['size'] = size
+    probed['mtimeMs'] = mtime_ms
+    return probed
+
+
+def _build_audio_only_export_pipeline(
+    project, paths_obj, options, total_track1_frames, total_video_seconds,
+    audio_jobs, audio_bitrate, out_filename, out_path, target_fps, interp_engine
+):
+    exports_dir = paths_obj['exportsDir']
+    exports_real = os.path.realpath(exports_dir)
+    base_name = os.path.basename(str(options.get('baseExportFilename') or '').strip())
+    if not base_name or base_name.startswith('.') or not base_name.lower().endswith('.mp4'):
+        raise ValueError('Select a valid exported MP4 video from History for audio-only export.')
+    base_path = os.path.realpath(os.path.join(exports_real, base_name))
+    if not base_path.startswith(exports_real + os.sep) or not os.path.isfile(base_path):
+        raise ValueError('Selected base History video was not found: {}'.format(base_name))
+    base_st = os.stat(base_path)
+    base_meta = _get_or_probe_export_meta(exports_dir, base_name, base_st)
+    base_frames = int(base_meta.get('timelineFrames24') or 0)
+    if base_frames != int(total_track1_frames):
+        raise ValueError(
+            'Selected History video length ({}f) does not match current timeline ({}f).'.format(
+                base_frames, int(total_track1_frames)
+            )
+        )
+
+    if os.path.realpath(out_path) == base_path:
+        stem, ext = os.path.splitext(out_filename)
+        out_filename = '{}_audio{}'.format(stem, ext or '.mp4')
+        out_path = os.path.join(exports_dir, out_filename)
+
+    codec_tag_args = ['-tag:v', 'hvc1'] if base_meta.get('codec') == 'h265' else []
+    samples_per_frame = js_round(SAMPLE_RATE / float(FPS))
+    total_samples = max(1, int(total_track1_frames) * samples_per_frame)
+
+    filter_script_path = None
+    if len(audio_jobs) == 0:
+        ffmpeg_args = [
+            '-y', '-hide_banner',
+            '-i', base_path,
+            '-map', '0:v:0', '-c:v', 'copy',
+        ] + codec_tag_args + [
+            '-an',
+            '-movflags', '+faststart',
+            out_path,
+        ]
+    else:
+        unique_audio_paths = []
+        audio_input_idx_by_path = {}
+        audio_use_counts = {}
+        a_entries = []
+        for aj in audio_jobs:
+            sp = aj['source']['path']
+            if sp not in audio_input_idx_by_path:
+                audio_input_idx_by_path[sp] = 1 + len(unique_audio_paths)
+                unique_audio_paths.append(sp)
+            idx = audio_input_idx_by_path[sp]
+            audio_use_counts[idx] = audio_use_counts.get(idx, 0) + 1
+            a_entries.append({**aj, 'audioInputIdx': idx})
+
+        filter_lines = []
+        next_pad_cursor = {}
+        for idx, count in audio_use_counts.items():
+            if count > 1:
+                outs = ''.join('[a_in_{}_{}]'.format(idx, k) for k in range(count))
+                filter_lines.append('[{}:a]asplit={}{}'.format(idx, count, outs))
+                next_pad_cursor[idx] = 0
+
+        a_seg_pads = []
+        for j, aj in enumerate(a_entries):
+            idx = aj['audioInputIdx']
+            if audio_use_counts[idx] > 1:
+                cur = next_pad_cursor[idx]
+                next_pad_cursor[idx] = cur + 1
+                in_pad = '[a_in_{}_{}]'.format(idx, cur)
+            else:
+                in_pad = '[{}:a]'.format(idx)
+            out_pad = '[aseg_{}]'.format(j)
+            raw_sp = to_number(aj.get('speed'), 1.0)
+            sp = raw_sp if raw_sp > 0 else 1.0
+            start_sample = js_round((aj['inFrame'] / float(FPS)) * SAMPLE_RATE)
+            end_sample = max(start_sample + 1, js_round((aj['outFrame'] / float(FPS)) * SAMPLE_RATE))
+            clip_dur_sec = (aj['outFrame'] - aj['inFrame']) / float(FPS * sp)
+            fade_in = min(aj['fadeInSec'], clip_dur_sec)
+            fade_out = min(aj['fadeOutSec'], max(0.0, clip_dur_sec - fade_in))
+            raw_start_frame = aj.get('timelineStartFrame', 0)
+
+            parts = [
+                'aresample={}'.format(SAMPLE_RATE),
+                'aformat=sample_fmts=fltp:channel_layouts=stereo',
+                'atrim=start_sample={}:end_sample={}'.format(start_sample, end_sample),
+                'asetpts=PTS-STARTPTS',
+            ]
+            if aj.get('mirrored'):
+                parts.append('pan=stereo|c0=c1|c1=c0')
+            if aj['reversed']:
+                parts.extend(['areverse', 'asetpts=PTS-STARTPTS'])
+            if abs(sp - 1.0) > 1e-4:
+                atempo_chain = build_atempo_chain(sp)
+                if atempo_chain:
+                    parts.append(atempo_chain)
+            if abs(aj['volume'] - 1.0) > 1e-4:
+                parts.append('volume={:.3f}'.format(aj['volume']))
+            if fade_in > 0.001:
+                parts.append('afade=t=in:st=0:d={:.3f}'.format(fade_in))
+            if fade_out > 0.001:
+                fade_out_start = max(0.0, clip_dur_sec - fade_out)
+                parts.append('afade=t=out:st={:.3f}:d={:.3f}'.format(fade_out_start, fade_out))
+            if raw_start_frame < 0:
+                skip_samples = (-raw_start_frame) * samples_per_frame
+                parts.extend(['atrim=start_sample={}'.format(skip_samples), 'asetpts=PTS-STARTPTS'])
+            elif raw_start_frame > 0:
+                delay_samples = raw_start_frame * samples_per_frame
+                if delay_samples > 0:
+                    parts.append('adelay={}S|{}S'.format(delay_samples, delay_samples))
+            ff_bounds = aj.get('ffBounds')
+            if isinstance(ff_bounds, dict):
+                mute_exprs = []
+                mb_f = ff_bounds.get('muteBeforeFrame')
+                ma_f = ff_bounds.get('muteAfterFrame')
+                if mb_f is not None and mb_f > 0:
+                    mute_exprs.append('lt(t,{:.6f})'.format(max(0.0, (mb_f - 0.05) / float(FPS))))
+                if ma_f is not None:
+                    mute_exprs.append('gte(t,{:.6f})'.format(max(0.0, (ma_f - 0.05) / float(FPS))))
+                if mute_exprs:
+                    parts.append("volume=0:enable='{}'".format('+'.join(mute_exprs)))
+            filter_lines.append('{}{}{}'.format(in_pad, ','.join(parts), out_pad))
+            a_seg_pads.append(out_pad)
+
+        if len(a_seg_pads) > 1:
+            filter_lines.append(
+                '{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,'
+                'alimiter=limit=0.98:level=disabled,'
+                'apad=whole_len={ts},atrim=start_sample=0:end_sample={ts},asetpts=PTS-STARTPTS[aout]'.format(
+                    ''.join(a_seg_pads), len(a_seg_pads), ts=total_samples
+                )
+            )
+        else:
+            filter_lines.append(
+                '{}alimiter=limit=0.98:level=disabled,'
+                'apad=whole_len={ts},atrim=start_sample=0:end_sample={ts},asetpts=PTS-STARTPTS[aout]'.format(
+                    a_seg_pads[0], ts=total_samples
+                )
+            )
+
+        filter_complex = ';'.join(filter_lines)
+        ffmpeg_args = ['-y', '-hide_banner', '-i', base_path]
+        for media_path in unique_audio_paths:
+            ffmpeg_args.extend(['-i', media_path])
+        if len(filter_complex) > 24000:
+            os.makedirs(exports_dir, exist_ok=True)
+            filter_script_path = os.path.join(exports_dir, '.filter_audio_{}.txt'.format(int(time.time() * 1000)))
+            with open(filter_script_path, 'w', encoding='utf-8', newline='\n') as f:
+                f.write(filter_complex)
+            ffmpeg_args.extend([get_ffmpeg_filter_complex_file_flag(), filter_script_path])
+        else:
+            ffmpeg_args.extend(['-filter_complex', filter_complex])
+        ffmpeg_args.extend(['-map', '0:v:0', '-c:v', 'copy'])
+        ffmpeg_args.extend(codec_tag_args)
+        ffmpeg_args.extend([
+            '-map', '[aout]', '-c:a', 'aac',
+            '-ar', str(SAMPLE_RATE), '-ac', '2', '-b:a', audio_bitrate,
+            '-movflags', '+faststart',
+            out_path,
+        ])
+
+    return {
+        'chunked': False,
+        'audioOnly': True,
+        'baseExportFilename': base_name,
+        'baseMeta': base_meta,
+        'chunkCount': 0,
+        'ffmpegArgs': ffmpeg_args,
+        'outFilename': out_filename,
+        'outPath': out_path,
+        'totalVideoSeconds': total_video_seconds,
+        'filterScriptPath': filter_script_path,
+        'encoderUsed': 'copy (video) + aac',
+        'targetFps': int(base_meta.get('fps') or target_fps),
+        'interpolationEngine': interp_engine,
+        'timelineFrames24': int(total_track1_frames),
+        'outW': int(base_meta.get('width') or 0),
+        'outH': int(base_meta.get('height') or 0),
+        'codec': base_meta.get('codec') or 'h264',
+        'rifeTasks': [],
+        'aiMorphTasks': [],
+        'pathsObj': paths_obj,
+    }
 export_jobs = {}
 export_job_runtime = {}
 
@@ -6409,24 +6920,26 @@ def build_export_pipeline(project, paths_obj, options):
                 'fadeOutSec': max(0.0, to_number(clip.get('fadeOutSec'), 0.0)),
             })
 
+    is_audio_only = bool(options.get('audioOnly'))
     norm_filters = normalize_video_filters(project.get('filters'))
     norm_texts = normalize_text_overlays(project.get('texts'))
     text_asset_hashes = options.get('textAssetHashes') if isinstance(options.get('textAssetHashes'), dict) else {}
     text_assets_dir = paths_obj.get('textAssetsDir')
-    for tc in norm_texts:
-        override_h = text_asset_hashes.get(tc['id'])
-        if isinstance(override_h, str) and RE_SAFE_TEXT_ASSET_HASH.match(override_h.strip()):
-            tc['assetHash'] = override_h.strip()
-        if float(tc.get('opacity', 1.0)) <= 0.001:
-            continue
-        if tc['startFrame'] >= total_track1_frames:
-            continue
-        if not _resolve_text_asset_path(tc, text_assets_dir):
-            raise ValueError(
-                'Missing baked text overlay asset for "{}". Please retry Export from the gCut UI.'.format(
-                    (tc.get('text') or tc.get('template') or 'Text').splitlines()[0][:40]
+    if not is_audio_only:
+        for tc in norm_texts:
+            override_h = text_asset_hashes.get(tc['id'])
+            if isinstance(override_h, str) and RE_SAFE_TEXT_ASSET_HASH.match(override_h.strip()):
+                tc['assetHash'] = override_h.strip()
+            if float(tc.get('opacity', 1.0)) <= 0.001:
+                continue
+            if tc['startFrame'] >= total_track1_frames:
+                continue
+            if not _resolve_text_asset_path(tc, text_assets_dir):
+                raise ValueError(
+                    'Missing baked text overlay asset for "{}". Please retry Export from the gCut UI.'.format(
+                        (tc.get('text') or tc.get('template') or 'Text').splitlines()[0][:40]
+                    )
                 )
-            )
 
     codec = 'h265' if options.get('codec') == 'h265' else 'h264'
     encoder_mode = 'software' if options.get('encoderMode') == 'software' else 'hardware'
@@ -6486,6 +6999,12 @@ def build_export_pipeline(project, paths_obj, options):
     timestamp = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H-%M-%S')
     out_filename = '{}_{}.mp4'.format(safe_base, timestamp)
     out_path = os.path.join(paths_obj['exportsDir'], out_filename)
+
+    if is_audio_only:
+        return _build_audio_only_export_pipeline(
+            project, paths_obj, options, total_track1_frames, total_video_seconds,
+            audio_jobs, audio_bitrate, out_filename, out_path, target_fps, interp_engine
+        )
 
     # Resolve 48 fps interpolation routing on Track 1 clips before chunk partitioning/hashing
     rife_needed_by_clip = []
@@ -6668,6 +7187,12 @@ def build_export_pipeline(project, paths_obj, options):
                     'hash': chunk_hash,
                     'cachePath': cache_path,
                     'isCached': is_cached,
+                    'outW': out_w,
+                    'outH': out_h,
+                    'outFps': out_fps,
+                    'codec': codec,
+                    'encoderUsed': video_codec_args[1],
+                    'clipIds': [c.get('id') for c in ch['clips'] if c.get('id')],
                     'inputArgs': seg_spec['inputArgs'],
                     'filterComplex': seg_spec['filterComplex'],
                     'tailArgs': seg_spec['tailArgs'],
@@ -6680,6 +7205,10 @@ def build_export_pipeline(project, paths_obj, options):
                 'projectHasAudio': project_has_audio,
                 'codec': codec,
                 'audioBitrate': audio_bitrate,
+                'outW': out_w,
+                'outH': out_h,
+                'outFps': out_fps,
+                'timelineFrames24': int(total_track1_frames),
                 'outFilename': out_filename,
                 'outPath': out_path,
                 'totalVideoSeconds': total_video_seconds,
@@ -6776,6 +7305,10 @@ def build_export_pipeline(project, paths_obj, options):
         'filterScriptPath': filter_script_path,
         'encoderUsed': video_codec_args[1],
         'targetFps': target_fps,
+        'outW': out_w,
+        'outH': out_h,
+        'codec': codec,
+        'timelineFrames24': int(total_track1_frames),
         'interpolationEngine': interp_engine,
         'rifeTasks': rife_tasks,
         'aiMorphTasks': ai_morph_tasks,
@@ -7610,6 +8143,7 @@ def _run_export_worker(job_id, plan):
 
         if is_chunked:
             chunks = plan['chunks']
+            active_plan_hashes = {str(c['hash']) for c in chunks if c.get('hash')}
             chunks_span_pct = 94.0 - float(ffmpeg_base_pct)
             total_video_sec = max(0.001, float(plan['totalVideoSeconds']))
             elapsed_video_sec = 0.0
@@ -7618,6 +8152,24 @@ def _run_export_worker(job_id, plan):
             exports_dir = plan['pathsObj']['exportsDir']
             os.makedirs(chunks_dir, exist_ok=True)
             os.makedirs(exports_dir, exist_ok=True)
+
+            def _make_chunk_meta(ch_obj, idx_obj):
+                return {
+                    'filename': os.path.basename(ch_obj['cachePath']),
+                    'hash': ch_obj['hash'],
+                    'segmentIndex': int(ch_obj.get('index', idx_obj)),
+                    'startFrame': int(ch_obj.get('startFrame') or 0),
+                    'endFrame': int(ch_obj.get('endFrame') or 0),
+                    'durationFrames': int(ch_obj.get('durationFrames') or 0),
+                    'durationSec': round(float(ch_obj.get('durationSeconds') or 0.0), 3),
+                    'clipIds': list(ch_obj.get('clipIds') or []),
+                    'outW': int(ch_obj.get('outW') or plan.get('outW') or 0),
+                    'outH': int(ch_obj.get('outH') or plan.get('outH') or 0),
+                    'outFps': int(ch_obj.get('outFps') or plan.get('outFps') or plan.get('targetFps') or 24),
+                    'codec': str(ch_obj.get('codec') or plan.get('codec') or 'h264'),
+                    'encoderUsed': str(ch_obj.get('encoderUsed') or plan.get('encoderUsed') or ''),
+                    'createdAt': iso_now(),
+                }
 
             for c_idx, ch in enumerate(chunks):
                 if cancel_event is not None and cancel_event.is_set():
@@ -7631,6 +8183,7 @@ def _run_export_worker(job_id, plan):
                         os.utime(cache_path, None)
                     except Exception:
                         pass
+                    _record_chunk_and_prune_old_segment(chunks_dir, _make_chunk_meta(ch, c_idx), active_plan_hashes)
                     reused_chunks += 1
                     elapsed_video_sec += chunk_sec
                     pct = min(94, js_round(ffmpeg_base_pct + (min(total_video_sec, elapsed_video_sec) / total_video_sec) * chunks_span_pct))
@@ -7697,6 +8250,7 @@ def _run_export_worker(job_id, plan):
                     raise RuntimeError('Part {}/{} failed: {}'.format(c_idx + 1, len(chunks), err_msg))
 
                 os.replace(tmp_chunk_path, cache_path)
+                _record_chunk_and_prune_old_segment(chunks_dir, _make_chunk_meta(ch, c_idx), active_plan_hashes)
                 elapsed_video_sec += chunk_sec
                 done_pct = min(94, js_round(ffmpeg_base_pct + (min(total_video_sec, elapsed_video_sec) / total_video_sec) * chunks_span_pct))
                 with export_jobs_lock:
@@ -7750,6 +8304,26 @@ def _run_export_worker(job_id, plan):
                         job['percent'] = max(job['percent'], pct)
 
             code, stderr_tail = _run_ffmpeg_monitored(job_id, concat_args, cancel_event, on_time_cb=on_concat_time)
+            if code == 0 and os.path.exists(plan['outPath']):
+                _prune_obsolete_tail_chunks(
+                    chunks_dir,
+                    len(chunks),
+                    (plan.get('outW'), plan.get('outH'), plan.get('outFps') or plan.get('targetFps'), plan.get('codec')),
+                    active_plan_hashes,
+                )
+                tl_f24 = int(plan.get('timelineFrames24') or 0)
+                out_fps_v = int(plan.get('outFps') or plan.get('targetFps') or 24)
+                _record_export_meta(exports_dir, plan['outFilename'], {
+                    'timelineFrames24': tl_f24,
+                    'videoFrames': tl_f24 * (2 if out_fps_v == 48 else 1),
+                    'fps': out_fps_v,
+                    'width': int(plan.get('outW') or 0),
+                    'height': int(plan.get('outH') or 0),
+                    'codec': str(plan.get('codec') or 'h264'),
+                    'durationSec': round(float(plan.get('totalVideoSeconds') or 0.0), 3),
+                    'audioOnly': False,
+                    'baseExportFilename': None,
+                })
             with export_jobs_lock:
                 job = export_jobs.get(job_id)
                 if job is not None:
@@ -7766,12 +8340,12 @@ def _run_export_worker(job_id, plan):
                         job['error'] = '\n'.join(tail_lines[-6:]).strip() or 'FFmpeg concat exited with code {}'.format(code)
             return
 
-        # Single-pass worker
+        # Single-pass / audio-only worker
         ffmpeg_span_pct = float(100 - ffmpeg_base_pct)
         with export_jobs_lock:
             job = export_jobs.get(job_id)
             if job is not None:
-                job['stage'] = 'encoding'
+                job['stage'] = 'audio_mux' if plan.get('audioOnly') else 'encoding'
                 job['percent'] = max(job['percent'], ffmpeg_base_pct)
 
         def on_single_time(t):
@@ -7784,6 +8358,20 @@ def _run_export_worker(job_id, plan):
                         job['percent'] = max(job['percent'], pct)
 
         code, stderr_tail = _run_ffmpeg_monitored(job_id, plan['ffmpegArgs'], cancel_event, on_time_cb=on_single_time)
+        if code == 0 and os.path.exists(plan['outPath']):
+            tl_f24 = int(plan.get('timelineFrames24') or 0)
+            out_fps_v = int(plan.get('targetFps') or 24)
+            _record_export_meta(plan['pathsObj']['exportsDir'], plan['outFilename'], {
+                'timelineFrames24': tl_f24,
+                'videoFrames': int((plan.get('baseMeta') or {}).get('videoFrames') or (tl_f24 * (2 if out_fps_v == 48 else 1))),
+                'fps': out_fps_v,
+                'width': int(plan.get('outW') or 0),
+                'height': int(plan.get('outH') or 0),
+                'codec': str(plan.get('codec') or 'h264'),
+                'durationSec': round(float(plan.get('totalVideoSeconds') or 0.0), 3),
+                'audioOnly': bool(plan.get('audioOnly')),
+                'baseExportFilename': plan.get('baseExportFilename'),
+            })
         with export_jobs_lock:
             job = export_jobs.get(job_id)
             if job is not None:
@@ -9437,6 +10025,8 @@ RE_PROJECT_STREAM = re.compile(r'^/api/projects/([^/]+)/stream/([^/]+)$')
 RE_PROJECT_CACHE = re.compile(r'^/api/projects/([^/]+)/cache/([^/]+)$')
 RE_PROJECT_EXPORT = re.compile(r'^/api/projects/([^/]+)/export$')
 RE_PROJECT_EXPORTS_LIST = re.compile(r'^/api/projects/([^/]+)/exports$')
+RE_PROJECT_EXPORT_CHUNKS_ALL = re.compile(r'^/api/projects/([^/]+)/exports/chunks$')
+RE_PROJECT_EXPORT_CHUNK_ITEM = re.compile(r'^/api/projects/([^/]+)/exports/chunks/([^/]+)$')
 RE_PROJECT_EXPORT_FILE = re.compile(r'^/api/projects/([^/]+)/exports/file/([^/]+)$')
 RE_PROJECT_EXPORT_CANCEL = re.compile(r'^/api/projects/([^/]+)/exports/([^/]+)/cancel$')
 RE_PROJECT_EXPORT_JOB = re.compile(r'^/api/projects/([^/]+)/exports/([^/]+)$')
@@ -10372,6 +10962,15 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 urllib.parse.unquote(m.group(1)),
                 urllib.parse.unquote(m.group(2)),
                 query,
+            )
+        m = RE_PROJECT_EXPORT_CHUNKS_ALL.match(req_path)
+        if m:
+            return self._handle_clean_export_chunks(urllib.parse.unquote(m.group(1)))
+        m = RE_PROJECT_EXPORT_CHUNK_ITEM.match(req_path)
+        if m:
+            return self._handle_delete_export_chunk(
+                urllib.parse.unquote(m.group(1)),
+                urllib.parse.unquote(m.group(2)),
             )
         m = RE_PROJECT_EXPORT_FILE.match(req_path)
         if m:
@@ -11872,6 +12471,10 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
                 deleted_count = 0
                 freed_bytes = 0
+                deleted_chunk_names = []
+                deleted_export_names = []
+                chunks_real = os.path.realpath(paths_obj['exportChunksDir'])
+                exports_real = os.path.realpath(paths_obj['exportsDir'])
                 for fp in analysis['filesToDelete']:
                     try:
                         rp = os.path.realpath(fp)
@@ -11883,8 +12486,16 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                         os.unlink(rp)
                         deleted_count += 1
                         freed_bytes += sz
+                        if rp.startswith(chunks_real + os.sep):
+                            deleted_chunk_names.append(os.path.basename(rp))
+                        elif rp.startswith(exports_real + os.sep):
+                            deleted_export_names.append(os.path.basename(rp))
                     except OSError:
                         pass
+                if deleted_chunk_names:
+                    _prune_manifest_deleted_files(paths_obj['exportChunksDir'], deleted_chunk_names)
+                if deleted_export_names:
+                    _delete_export_meta(paths_obj['exportsDir'], deleted_export_names)
 
                 to_remove_ids = unused_ids - kept_source_ids
                 orig_sources = project.get('sources') if isinstance(project.get('sources'), list) else []
@@ -12846,21 +13457,25 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 return self.send_json(404, {'error': 'Project not found'})
             ensure_project_dirs(paths_obj)
             options = self.read_json_body()
-            readiness = check_project_48_export_readiness(project, paths_obj)
-            if not readiness['ready']:
-                return self.send_json(409, {
-                    'error': readiness['error'],
-                    'code': readiness['code'],
-                    'convertingCount': readiness['convertingCount'],
-                    'unconvertedCount': readiness['unconvertedCount'],
-                })
+            if not isinstance(options, dict):
+                options = {}
+            is_audio_only = bool(options.get('audioOnly'))
+            if not is_audio_only:
+                readiness = check_project_48_export_readiness(project, paths_obj)
+                if not readiness['ready']:
+                    return self.send_json(409, {
+                        'error': readiness['error'],
+                        'code': readiness['code'],
+                        'convertingCount': readiness['convertingCount'],
+                        'unconvertedCount': readiness['unconvertedCount'],
+                    })
             plan = build_export_pipeline(project, paths_obj, options)
             job_id = generate_id('exp', 6)
             job = {
                 'id': job_id,
                 'projectId': paths_obj['id'],
                 'status': 'running',
-                'stage': 'rife' if plan.get('rifeTasks') else ('ai_morph' if plan.get('aiMorphTasks') else 'encoding'),
+                'stage': 'audio_mux' if plan.get('audioOnly') else ('rife' if plan.get('rifeTasks') else ('ai_morph' if plan.get('aiMorphTasks') else 'encoding')),
                 'percent': 0,
                 'filename': plan['outFilename'],
                 'outPath': plan['outPath'],
@@ -12869,6 +13484,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 'interpolationEngine': plan['interpolationEngine'],
                 'totalSeconds': plan['totalVideoSeconds'],
                 'chunked': bool(plan.get('chunked')),
+                'audioOnly': bool(plan.get('audioOnly')),
+                'baseExportFilename': plan.get('baseExportFilename'),
                 'chunkCount': int(plan.get('chunkCount') or 0),
                 'currentChunk': 0,
                 'reusedChunks': 0,
@@ -12948,6 +13565,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                             if not entry.is_file(follow_symlinks=False):
                                 continue
                             st = entry.stat(follow_symlinks=False)
+                            meta = _get_or_probe_export_meta(exports_dir, entry.name, st)
                             items.append({
                                 'filename': entry.name,
                                 'size': st.st_size,
@@ -12956,16 +13574,176 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                                 'downloadUrl': '/api/projects/{}/exports/file/{}'.format(
                                     paths_obj['id'], urllib.parse.quote(entry.name)
                                 ),
+                                'timelineFrames24': int(meta.get('timelineFrames24') or 0),
+                                'videoFrames': int(meta.get('videoFrames') or 0),
+                                'fps': int(meta.get('fps') or 24),
+                                'width': int(meta.get('width') or 0),
+                                'height': int(meta.get('height') or 0),
+                                'codec': str(meta.get('codec') or 'h264'),
+                                'durationSec': float(meta.get('durationSec') or 0.0),
+                                'audioOnly': bool(meta.get('audioOnly')),
+                                'baseExportFilename': meta.get('baseExportFilename'),
                             })
                         except Exception:
                             pass
             items.sort(key=lambda x: (-x['mtimeMs'], x['filename'].lower()))
+
+            chunks_dir = paths_obj['exportChunksDir']
+            chunks = []
+            chunks_total_bytes = 0
+            disk_chunk_names = set()
+            if os.path.isdir(chunks_dir):
+                with export_chunks_manifest_lock:
+                    manifest = _read_export_chunks_manifest(chunks_dir)
+                    with os.scandir(chunks_dir) as it:
+                        for entry in it:
+                            nm = entry.name
+                            if nm.startswith('.') or '.tmp.' in nm or not nm.startswith('chunk_') or not nm.lower().endswith('.mov'):
+                                continue
+                            try:
+                                if not entry.is_file(follow_symlinks=False):
+                                    continue
+                                st = entry.stat(follow_symlinks=False)
+                                disk_chunk_names.add(nm)
+                                m_info = manifest.get(nm) if isinstance(manifest.get(nm), dict) else {}
+                                chunks_total_bytes += int(st.st_size)
+                                chunks.append({
+                                    'filename': nm,
+                                    'hash': m_info.get('hash') or nm[len('chunk_'):-len('.mov')],
+                                    'size': int(st.st_size),
+                                    'mtimeMs': st.st_mtime * 1000.0,
+                                    'createdAt': m_info.get('createdAt') or iso_from_ts(st.st_mtime),
+                                    'segmentIndex': m_info.get('segmentIndex') if isinstance(m_info.get('segmentIndex'), int) else None,
+                                    'startFrame': m_info.get('startFrame') if isinstance(m_info.get('startFrame'), int) else None,
+                                    'endFrame': m_info.get('endFrame') if isinstance(m_info.get('endFrame'), int) else None,
+                                    'durationFrames': m_info.get('durationFrames') if isinstance(m_info.get('durationFrames'), int) else None,
+                                    'durationSec': float(m_info.get('durationSec') or 0.0),
+                                    'outW': int(m_info.get('outW') or 0),
+                                    'outH': int(m_info.get('outH') or 0),
+                                    'outFps': int(m_info.get('outFps') or 0),
+                                    'codec': str(m_info.get('codec') or ''),
+                                    'encoderUsed': str(m_info.get('encoderUsed') or ''),
+                                })
+                            except Exception:
+                                pass
+                    dirty = False
+                    for k in list(manifest.keys()):
+                        if k not in disk_chunk_names:
+                            manifest.pop(k, None)
+                            dirty = True
+                    if dirty:
+                        try:
+                            _write_export_chunks_manifest(chunks_dir, manifest)
+                        except Exception:
+                            pass
+
+            chunks.sort(key=lambda c: (
+                c['segmentIndex'] if isinstance(c.get('segmentIndex'), int) else 999999,
+                -c['mtimeMs'],
+                c['filename'].lower(),
+            ))
+
+            tracks = project.get('tracks') if isinstance(project.get('tracks'), dict) else {}
+            t1 = tracks.get('track1') if isinstance(tracks.get('track1'), list) else []
+            current_timeline_frames_24 = compute_track1_duration_frames(t1, project.get('transitions') or [])
+
             return self.send_json(200, {
                 'exports': items,
                 'exportsDir': exports_dir,
+                'chunks': chunks,
+                'chunksDir': chunks_dir,
+                'chunksTotalBytes': chunks_total_bytes,
+                'currentTimelineFrames24': int(current_timeline_frames_24),
             }, head_only=head_only)
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)}, head_only=head_only)
+
+    def _handle_clean_export_chunks(self, proj_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            return self.send_json(400, {'error': 'Invalid project id'})
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+            with export_jobs_lock:
+                is_running = any(
+                    j.get('projectId') == paths_obj['id']
+                    and j.get('status') in ('running', 'cancelling')
+                    for j in export_jobs.values()
+                )
+            if is_running:
+                return self.send_json(409, {'error': 'Cannot clean export chunks while an export is running.'})
+            chunks_dir = paths_obj['exportChunksDir']
+            chunks_real = os.path.realpath(chunks_dir)
+            deleted_count = 0
+            freed_bytes = 0
+            if os.path.isdir(chunks_real):
+                with export_chunks_manifest_lock:
+                    with os.scandir(chunks_real) as it:
+                        for entry in it:
+                            nm = entry.name
+                            if nm.startswith('.') or '.tmp.' in nm or not nm.startswith('chunk_') or not nm.lower().endswith('.mov'):
+                                continue
+                            try:
+                                if not entry.is_file(follow_symlinks=False):
+                                    continue
+                                rp = os.path.realpath(entry.path)
+                                if not rp.startswith(chunks_real + os.sep):
+                                    continue
+                                sz = int(os.path.getsize(rp))
+                                os.unlink(rp)
+                                deleted_count += 1
+                                freed_bytes += sz
+                            except OSError:
+                                pass
+                    try:
+                        _write_export_chunks_manifest(chunks_dir, {})
+                    except Exception:
+                        pass
+            return self.send_json(200, {'ok': True, 'deletedCount': deleted_count, 'freedBytes': freed_bytes})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_delete_export_chunk(self, proj_id, filename):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            return self.send_json(400, {'error': 'Invalid project id'})
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+            safe_name = os.path.basename(filename or '')
+            if (
+                not safe_name
+                or safe_name.startswith('.')
+                or '.tmp.' in safe_name
+                or not safe_name.startswith('chunk_')
+                or not safe_name.lower().endswith('.mov')
+            ):
+                return self.send_json(400, {'error': 'Invalid chunk filename'})
+            with export_jobs_lock:
+                is_running = any(
+                    j.get('projectId') == paths_obj['id']
+                    and j.get('status') in ('running', 'cancelling')
+                    for j in export_jobs.values()
+                )
+            if is_running:
+                return self.send_json(409, {'error': 'Cannot delete export chunk while an export is running.'})
+            chunks_dir = paths_obj['exportChunksDir']
+            chunks_real = os.path.realpath(chunks_dir)
+            target_real = os.path.realpath(os.path.join(chunks_real, safe_name))
+            if not target_real.startswith(chunks_real + os.sep):
+                return self.send_json(400, {'error': 'Invalid chunk path'})
+            raw_target = os.path.join(chunks_real, safe_name)
+            if os.path.islink(raw_target) or not os.path.isfile(target_real):
+                return self.send_json(404, {'error': 'Chunk file not found'})
+            sz = int(os.path.getsize(target_real))
+            os.unlink(target_real)
+            _prune_manifest_deleted_files(chunks_dir, [safe_name])
+            return self.send_json(200, {'ok': True, 'deleted': safe_name, 'freedBytes': sz})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
 
     def _handle_delete_export_file(self, proj_id, filename):
         paths_obj = get_project_paths(proj_id)
@@ -12998,6 +13776,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 return self.send_json(409, {'error': 'Cannot delete file while export is still running'})
 
             os.unlink(target_real)
+            _delete_export_meta(paths_obj['exportsDir'], [safe_name])
             return self.send_json(200, {'ok': True, 'deleted': safe_name})
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})

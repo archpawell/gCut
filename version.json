@@ -1,11 +1,23 @@
 {
-  "version": "1.12.2",
+  "version": "1.13.0",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.13.0",
+      "type": "minor",
+      "date": "2026-12-25",
+      "title": "Saved Export Chunks Management & Audio-Only Remux Export",
+      "changes": [
+        "Added a dedicated Saved Export Chunks section inside the Export History modal displaying cached chunk part numbers, timeline time ranges, resolution, fps, codec, file size, and timestamps, with single-chunk delete and Clean Up Chunks controls",
+        "Added automatic chunk manifest tracking (chunks_manifest.json) that automatically removes superseded old chunks whenever a segment is re-rendered after edits, plus tail chunk cleanup when a project is shortened",
+        "Added frame-length metadata probing and caching (exports/.exports_meta.json) showing frame count, resolution, fps, and codec badges on Export History rows",
+        "Added an Audio only export checkbox in Advanced Export that lists History videos matching the exact timeline frame length, disables and grays out when zero matching videos exist, copies video packets bit-for-bit (-c:v copy), and replaces all audio from the current timeline"
+      ]
+    },
     {
       "version": "1.12.2",
       "type": "tiny",

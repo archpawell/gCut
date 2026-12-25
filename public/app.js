@@ -326,6 +326,9 @@
     pendingVideoDelete: null, // { clipId, attached }
     pendingAudioExtract: null, // { projectId, sourceId, videoName, targetName, trackKey, dropFrame }
     exportHistoryItems: [],
+    exportChunksItems: [],
+    exportHistoryLoadedForProjectId: null,
+    exportHistoryMatchingVideos: [],
     activeAudioExtractions: new Map(),
     audioExtractionPromises: new Map(),
     activeInterpolations: new Map(), // `${sourceId}::${engine}` -> { jobId, sourceId, status, percent, engine }
@@ -695,6 +698,13 @@
     exportFormArea: document.getElementById('exportFormArea'),
     closeExportModalBtn: document.getElementById('closeExportModalBtn'),
     exportFilenameInput: document.getElementById('exportFilenameInput'),
+    exportAudioOnlyBox: document.getElementById('exportAudioOnlyBox'),
+    exportAudioOnlyLabel: document.getElementById('exportAudioOnlyLabel'),
+    exportAudioOnlyCheckbox: document.getElementById('exportAudioOnlyCheckbox'),
+    exportAudioOnlyMatchPill: document.getElementById('exportAudioOnlyMatchPill'),
+    exportAudioOnlyHint: document.getElementById('exportAudioOnlyHint'),
+    exportAudioOnlyTargetRow: document.getElementById('exportAudioOnlyTargetRow'),
+    exportAudioOnlyVideoSelect: document.getElementById('exportAudioOnlyVideoSelect'),
     exportResolutionSelect: document.getElementById('exportResolutionSelect'),
     exportAudioBitrateSelect: document.getElementById('exportAudioBitrateSelect'),
     exportCodecSelect: document.getElementById('exportCodecSelect'),
@@ -837,7 +847,15 @@
     closeExportHistoryBtn: document.getElementById('closeExportHistoryBtn'),
     exportHistoryFooterCloseBtn: document.getElementById('exportHistoryFooterCloseBtn'),
     exportHistoryPathNote: document.getElementById('exportHistoryPathNote'),
+    exportHistoryCountPill: document.getElementById('exportHistoryCountPill'),
     exportHistoryList: document.getElementById('exportHistoryList'),
+    exportChunksSection: document.getElementById('exportChunksSection'),
+    exportChunksSummaryPill: document.getElementById('exportChunksSummaryPill'),
+    cleanExportChunksBtn: document.getElementById('cleanExportChunksBtn'),
+    cleanExportChunksConfirmBar: document.getElementById('cleanExportChunksConfirmBar'),
+    cancelCleanChunksBtn: document.getElementById('cancelCleanChunksBtn'),
+    confirmCleanChunksBtn: document.getElementById('confirmCleanChunksBtn'),
+    exportChunksList: document.getElementById('exportChunksList'),
 
     deleteVideoAudioModal: document.getElementById('deleteVideoAudioModal'),
     closeDeleteVideoAudioBtn: document.getElementById('closeDeleteVideoAudioBtn'),
@@ -18577,7 +18595,36 @@
     const interpEngine = getProjectInterpEngine();
     const readiness = getProject48ExportReadiness();
 
+    const isAudioOnly = Boolean(el.exportAudioOnlyCheckbox?.checked);
     const hasVt = codec === 'h265' ? hw.hevc_videotoolbox : hw.h264_videotoolbox;
+    const audioBitrate = el.exportAudioBitrateSelect?.value || '192k';
+
+    // Dim/disable video-only controls when Audio only export is checked
+    document.querySelectorAll('#exportFormArea .export-video-only-field').forEach((node) => {
+      node.classList.toggle('is-audio-only-disabled', isAudioOnly);
+      node.querySelectorAll('input, select, button').forEach((ctrl) => {
+        ctrl.disabled = isAudioOnly;
+      });
+    });
+    if (el.exportAudioOnlyVideoSelect) {
+      el.exportAudioOnlyVideoSelect.disabled = !isAudioOnly || state.exportHistoryMatchingVideos.length === 0;
+    }
+
+    if (isAudioOnly) {
+      el.exportEncoderText.textContent = `Audio-only export: Video copied unchanged (-c:v copy), replacing all audio with AAC ${audioBitrate}`;
+      el.exportConvert48Btn?.classList.add('hidden');
+      el.exportInterpNote?.classList.add('hidden');
+      if (el.startExportBtn) {
+        el.startExportBtn.disabled = Boolean(state.activeExportJob) || !el.exportAudioOnlyVideoSelect?.value;
+      }
+      if (el.exportFilenameInput && (forceFilenameSync || !state.exportFilenameTouched)) {
+        const baseName = el.exportAudioOnlyVideoSelect?.value || '';
+        const stem = baseName.replace(/\.mp4$/i, '').trim() || 'export';
+        el.exportFilenameInput.value = `${stem}_audio.mp4`;
+      }
+      return;
+    }
+
     if (encoderMode === 'software') {
       el.exportEncoderText.textContent = `Software encoder selected (${codec === 'h265' ? 'libx265 • -tag:v hvc1' : 'libx264 High Profile'})`;
     } else if (hasVt) {
@@ -18699,6 +18746,86 @@
     };
   }
 
+  function syncAudioOnlyExportUI(items, currentFrames24) {
+    if (!el.exportAudioOnlyCheckbox || !el.exportAudioOnlyLabel || !el.exportAudioOnlyMatchPill) return;
+    const list = Array.isArray(items) ? items : [];
+    const targetF = Math.max(0, Math.round(Number(currentFrames24) || 0));
+    const matching = list.filter((it) => Number(it.timelineFrames24) > 0 && Number(it.timelineFrames24) === targetF);
+    state.exportHistoryMatchingVideos = matching;
+
+    if (matching.length === 0) {
+      el.exportAudioOnlyCheckbox.checked = false;
+      el.exportAudioOnlyCheckbox.disabled = true;
+      el.exportAudioOnlyLabel.classList.add('is-disabled');
+      el.exportAudioOnlyMatchPill.textContent = `0 matching (${targetF}f)`;
+      el.exportAudioOnlyMatchPill.classList.remove('has-matches');
+      if (el.exportAudioOnlyTargetRow) el.exportAudioOnlyTargetRow.classList.add('hidden');
+      if (el.exportAudioOnlyVideoSelect) {
+        el.exportAudioOnlyVideoSelect.innerHTML = '';
+        el.exportAudioOnlyVideoSelect.disabled = true;
+      }
+      if (el.exportAudioOnlyHint) {
+        el.exportAudioOnlyHint.textContent = `No exported video in History has the same length (${targetF}f). Export a full video first.`;
+      }
+    } else {
+      el.exportAudioOnlyCheckbox.disabled = false;
+      el.exportAudioOnlyLabel.classList.remove('is-disabled');
+      el.exportAudioOnlyMatchPill.textContent = `${matching.length} matching (${targetF}f)`;
+      el.exportAudioOnlyMatchPill.classList.add('has-matches');
+      if (el.exportAudioOnlyTargetRow) el.exportAudioOnlyTargetRow.classList.remove('hidden');
+      if (el.exportAudioOnlyVideoSelect) {
+        const prevVal = el.exportAudioOnlyVideoSelect.value;
+        el.exportAudioOnlyVideoSelect.innerHTML = '';
+        for (const it of matching) {
+          const opt = document.createElement('option');
+          opt.value = it.filename;
+          const resLabel = it.height ? `${it.height}p` : (it.width ? `${it.width}w` : '');
+          const metaParts = [`${it.timelineFrames24}f`];
+          if (resLabel) metaParts.push(resLabel);
+          if (it.fps) metaParts.push(`${it.fps}fps`);
+          metaParts.push(formatBytes(it.size || 0));
+          opt.textContent = `${it.filename} (${metaParts.join(' • ')})`;
+          el.exportAudioOnlyVideoSelect.appendChild(opt);
+        }
+        if (prevVal && matching.some((m) => m.filename === prevVal)) {
+          el.exportAudioOnlyVideoSelect.value = prevVal;
+        }
+        el.exportAudioOnlyVideoSelect.disabled = !el.exportAudioOnlyCheckbox.checked;
+      }
+      if (el.exportAudioOnlyHint) {
+        el.exportAudioOnlyHint.textContent = 'Replaces all audio on the selected History video while keeping video packets unchanged.';
+      }
+    }
+    syncCustomExportModalHints(false);
+  }
+
+  async function loadAudioOnlyHistoryMatches(projectId) {
+    if (!projectId) return;
+    const currentFrames24 = getTotalTrack1Frames();
+    if (el.exportAudioOnlyMatchPill) {
+      el.exportAudioOnlyMatchPill.textContent = 'Checking history…';
+      el.exportAudioOnlyMatchPill.classList.remove('has-matches');
+    }
+    if (el.exportAudioOnlyCheckbox) {
+      el.exportAudioOnlyCheckbox.checked = false;
+      el.exportAudioOnlyCheckbox.disabled = true;
+    }
+    if (el.exportAudioOnlyLabel) el.exportAudioOnlyLabel.classList.add('is-disabled');
+    if (el.exportAudioOnlyTargetRow) el.exportAudioOnlyTargetRow.classList.add('hidden');
+    state.exportHistoryMatchingVideos = [];
+    try {
+      const data = await apiJson(`/api/projects/${encodeURIComponent(projectId)}/exports`);
+      if (state.project?.id !== projectId) return;
+      state.exportHistoryItems = Array.isArray(data.exports) ? data.exports : [];
+      state.exportChunksItems = Array.isArray(data.chunks) ? data.chunks : [];
+      state.exportHistoryLoadedForProjectId = projectId;
+      syncAudioOnlyExportUI(state.exportHistoryItems, Number(data.currentTimelineFrames24) || currentFrames24);
+    } catch {
+      if (state.project?.id !== projectId) return;
+      syncAudioOnlyExportUI([], currentFrames24);
+    }
+  }
+
   function openCustomExportModal() {
     if (!state.project) return;
     if ((state.project.tracks?.track1 || []).length === 0) {
@@ -18736,10 +18863,17 @@
     if (el.exportBitrateInput) el.exportBitrateInput.value = String(prefs.bitrateMbps);
     if (el.exportQualitySelect) el.exportQualitySelect.value = prefs.quality;
     if (el.exportAudioBitrateSelect) el.exportAudioBitrateSelect.value = prefs.audioBitrate;
+    if (el.exportAudioOnlyCheckbox) {
+      el.exportAudioOnlyCheckbox.checked = false;
+      el.exportAudioOnlyCheckbox.disabled = true;
+    }
+    if (el.exportAudioOnlyLabel) el.exportAudioOnlyLabel.classList.add('is-disabled');
+    if (el.exportAudioOnlyTargetRow) el.exportAudioOnlyTargetRow.classList.add('hidden');
 
     state.exportFilenameTouched = false;
     syncCustomExportModalHints(true);
     el.exportModal.classList.remove('hidden');
+    loadAudioOnlyHistoryMatches(state.project.id);
   }
 
   function syncExportModalRunningUI(isRunning) {
@@ -18755,7 +18889,11 @@
       el.cancelExportBtn.classList.toggle('hidden', running);
     }
     if (el.startExportBtn) {
-      el.startExportBtn.disabled = running || !getProject48ExportReadiness().ready;
+      const isAudioOnly = Boolean(el.exportAudioOnlyCheckbox?.checked);
+      const canStart = isAudioOnly
+        ? Boolean(el.exportAudioOnlyVideoSelect?.value)
+        : getProject48ExportReadiness().ready;
+      el.startExportBtn.disabled = running || !canStart;
     }
     if (el.exportConvert48Btn && running) {
       el.exportConvert48Btn.disabled = true;
@@ -18852,7 +18990,7 @@
       // Pre-bake active text overlays (Canvas2D -> PNG / kinetic RGBA .mov) before starting FFmpeg export
       const tr = getTextRenderer();
       const totalT1ForText = getTotalTrack1Frames();
-      const activeTexts = tr
+      const activeTexts = (!exportPayload.audioOnly && tr)
         ? (state.project.texts || []).filter(
             (tc) => (Number(tc.opacity ?? 1) > 0.001) && (tc.startFrame || 0) < totalT1ForText
           )
@@ -18931,6 +19069,9 @@
         if (state.activeExportJob?.cancelling || j.status === 'cancelling') {
           return 'Cancelling export...';
         }
+        if (j.stage === 'audio_mux' || j.audioOnly) {
+          return 'Replacing audio (video copied unchanged)...';
+        }
         if (j.stage === 'rife') {
           return `RIFE AI interpolating clips (${j.percent || 0}%)...`;
         }
@@ -18971,9 +19112,11 @@
             state.exportPollTimer = null;
             state.activeExportJob = null;
             closeCancelExportConfirmModal();
-            el.exportStatusText.textContent = j.chunked
-              ? `Export complete! (${j.chunkCount} parts${j.reusedChunks > 0 ? `, ${j.reusedChunks} reused from cache` : ''})`
-              : 'Export complete!';
+            el.exportStatusText.textContent = j.audioOnly
+              ? 'Audio replaced! (Video unchanged)'
+              : j.chunked
+                ? `Export complete! (${j.chunkCount} parts${j.reusedChunks > 0 ? `, ${j.reusedChunks} reused from cache` : ''})`
+                : 'Export complete!';
             el.exportDownloadLink.href = `/api/projects/${activeProjectId}/exports/file/${encodeURIComponent(j.filename)}`;
             el.exportSavedPathNote.textContent = `Saved in project exports/${j.filename}`;
             el.exportDoneActions.classList.remove('hidden');
@@ -19062,6 +19205,7 @@
   }
 
   function closeExportHistoryModal() {
+    if (el.cleanExportChunksConfirmBar) el.cleanExportChunksConfirmBar.classList.add('hidden');
     if (el.exportHistoryModal) {
       el.exportHistoryModal.classList.add('hidden');
     }
@@ -19072,6 +19216,9 @@
       el.exportHistoryPathNote.innerHTML = exportsDir
         ? `<span class="material-symbols-rounded">folder_open</span><span>Folder: <code>${escapeHtml(exportsDir)}</code></span>`
         : `<span class="material-symbols-rounded">folder_open</span><span>Rendered MP4 deliverables saved in active project <code>exports/</code></span>`;
+    }
+    if (el.exportHistoryCountPill) {
+      el.exportHistoryCountPill.textContent = String((items || []).length);
     }
     if (!el.exportHistoryList) return;
     el.exportHistoryList.innerHTML = '';
@@ -19087,9 +19234,15 @@
       const info = document.createElement('div');
       info.className = 'export-history-info';
       const dateStr = item.createdAt ? new Date(item.createdAt).toLocaleString() : 'Unknown';
+      const tags = [];
+      if (Number(item.timelineFrames24) > 0) tags.push(`<span class="export-chunk-tag">${Number(item.timelineFrames24)}f</span>`);
+      if (Number(item.width) > 0 && Number(item.height) > 0) tags.push(`<span class="export-chunk-tag">${item.width}×${item.height}</span>`);
+      if (Number(item.fps) > 0) tags.push(`<span class="export-chunk-tag">${item.fps} fps</span>`);
+      if (item.codec) tags.push(`<span class="export-chunk-tag">${escapeHtml(String(item.codec).toUpperCase())}</span>`);
+      if (item.audioOnly) tags.push('<span class="export-chunk-tag">Audio Replaced</span>');
       info.innerHTML = `
         <div class="export-history-name" title="${escapeHtml(item.filename)}">${escapeHtml(item.filename)}</div>
-        <div class="export-history-meta">${escapeHtml(dateStr)} • ${formatBytes(item.size)}</div>
+        <div class="export-history-meta">${escapeHtml(dateStr)} • ${formatBytes(item.size)}${tags.length ? `<span class="export-history-row-badges">${tags.join('')}</span>` : ''}</div>
       `;
 
       const actions = document.createElement('div');
@@ -19131,12 +19284,91 @@
     }
   }
 
+  function formatChunkTimecode(frameIdx) {
+    const totalSec = Math.max(0, (Number(frameIdx) || 0) / FPS);
+    const mins = Math.floor(totalSec / 60);
+    const secs = Math.floor(totalSec % 60);
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+
+  function renderExportChunksList(chunks, totalBytes = 0) {
+    const list = Array.isArray(chunks) ? chunks : [];
+    const bytesNum = Number(totalBytes) || list.reduce((acc, c) => acc + (Number(c.size) || 0), 0);
+    if (el.exportChunksSummaryPill) {
+      el.exportChunksSummaryPill.textContent = list.length === 0
+        ? '0 chunks'
+        : `${list.length} chunk${list.length === 1 ? '' : 's'} • ${formatBytes(bytesNum)}`;
+    }
+    if (el.cleanExportChunksBtn) {
+      el.cleanExportChunksBtn.disabled = list.length === 0;
+    }
+    if (list.length === 0 && el.cleanExportChunksConfirmBar) {
+      el.cleanExportChunksConfirmBar.classList.add('hidden');
+    }
+    if (!el.exportChunksList) return;
+    el.exportChunksList.innerHTML = '';
+    if (list.length === 0) {
+      el.exportChunksList.innerHTML = '<div class="empty-hint">No saved export chunks yet. Long exports store reusable parts here.</div>';
+      return;
+    }
+    for (const ch of list) {
+      const row = document.createElement('div');
+      row.className = 'export-chunk-row';
+
+      const info = document.createElement('div');
+      info.className = 'export-chunk-info';
+      const hasSeg = Number.isInteger(ch.segmentIndex);
+      const hasSpan = Number.isInteger(ch.startFrame) && Number.isInteger(ch.endFrame);
+      const titleText = hasSeg
+        ? `Part ${ch.segmentIndex + 1}${hasSpan ? ` (${formatChunkTimecode(ch.startFrame)} → ${formatChunkTimecode(ch.endFrame)})` : ''}`
+        : ch.filename;
+      const dateStr = ch.createdAt ? new Date(ch.createdAt).toLocaleString() : 'Unknown';
+      const tags = [`<span class="export-chunk-tag" title="${escapeHtml(ch.filename)}">${escapeHtml(ch.filename)}</span>`];
+      if (Number(ch.outW) > 0 && Number(ch.outH) > 0) tags.push(`<span class="export-chunk-tag">${ch.outW}×${ch.outH}</span>`);
+      if (Number(ch.outFps) > 0) tags.push(`<span class="export-chunk-tag">${ch.outFps} fps</span>`);
+      if (ch.codec) tags.push(`<span class="export-chunk-tag">${escapeHtml(String(ch.codec).toUpperCase())}</span>`);
+      tags.push(`<span class="export-chunk-tag">${formatBytes(ch.size || 0)}</span>`);
+      tags.push(`<span>${escapeHtml(dateStr)}</span>`);
+      info.innerHTML = `
+        <div class="export-chunk-title" title="${escapeHtml(ch.filename)}">${escapeHtml(titleText)}</div>
+        <div class="export-chunk-meta-tags">${tags.join('')}</div>
+      `;
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn btn-outlined btn-sm';
+      delBtn.title = `Delete chunk "${ch.filename}"`;
+      delBtn.innerHTML = '<span class="material-symbols-rounded">delete</span>';
+      delBtn.onclick = async () => {
+        if (!state.project) return;
+        delBtn.disabled = true;
+        try {
+          await apiJson(
+            `/api/projects/${encodeURIComponent(state.project.id)}/exports/chunks/${encodeURIComponent(ch.filename)}`,
+            { method: 'DELETE' }
+          );
+          showToast(`Deleted chunk "${ch.filename}"`, 'success');
+          await refreshExportHistoryList();
+        } catch (err) {
+          delBtn.disabled = false;
+          showToast(`Failed to delete chunk: ${err.message}`, 'error');
+        }
+      };
+
+      row.append(info, delBtn);
+      el.exportChunksList.appendChild(row);
+    }
+  }
+
   async function refreshExportHistoryList() {
     if (!state.project) return;
     try {
       const data = await apiJson(`/api/projects/${state.project.id}/exports`);
       state.exportHistoryItems = Array.isArray(data.exports) ? data.exports : [];
+      state.exportChunksItems = Array.isArray(data.chunks) ? data.chunks : [];
+      state.exportHistoryLoadedForProjectId = state.project.id;
       renderExportHistoryList(state.exportHistoryItems, data.exportsDir || '');
+      renderExportChunksList(state.exportChunksItems, Number(data.chunksTotalBytes) || 0);
     } catch (err) {
       if (el.exportHistoryList) {
         el.exportHistoryList.innerHTML = `<div class="empty-hint">Failed to load export history: ${escapeHtml(err.message)}</div>`;
@@ -19151,15 +19383,39 @@
       return;
     }
     if (!el.exportHistoryModal) return;
+    if (el.cleanExportChunksConfirmBar) el.cleanExportChunksConfirmBar.classList.add('hidden');
     el.exportHistoryModal.classList.remove('hidden');
     if (el.exportHistoryList) {
       el.exportHistoryList.innerHTML = '<div class="empty-hint">Loading export history...</div>';
+    }
+    if (el.exportChunksList) {
+      el.exportChunksList.innerHTML = '<div class="empty-hint">Loading saved export chunks...</div>';
     }
     refreshExportHistoryList();
   }
 
   function startExport() {
     if (!state.project) return;
+    const prefs = collectCustomExportPrefs();
+    saveCustomExportPrefs(state.project.id, prefs);
+
+    if (el.exportAudioOnlyCheckbox?.checked) {
+      const baseExportFilename = el.exportAudioOnlyVideoSelect?.value || '';
+      if (!baseExportFilename) {
+        showToast('Select a matching History video first.', 'warn');
+        return;
+      }
+      const stem = baseExportFilename.replace(/\.mp4$/i, '').trim() || 'export';
+      const filename = el.exportFilenameInput?.value.trim() || `${stem}_audio.mp4`;
+      runExportJob({
+        audioOnly: true,
+        baseExportFilename,
+        audioBitrate: prefs.audioBitrate,
+        filename,
+      });
+      return;
+    }
+
     const readiness = getProject48ExportReadiness();
     if (!readiness.ready) {
       syncCustomExportModalHints(false);
@@ -19170,8 +19426,6 @@
       showToast(msg, 'warn');
       return;
     }
-    const prefs = collectCustomExportPrefs();
-    saveCustomExportPrefs(state.project.id, prefs);
     const filename =
       el.exportFilenameInput?.value.trim() ||
       buildDefaultExportFilename(prefs.resolution, prefs.codec, getProjectTargetFps());
@@ -21154,6 +21408,35 @@
     if (el.customExportBtn) el.customExportBtn.onclick = openCustomExportModal;
     if (el.exportHistoryBtn) el.exportHistoryBtn.onclick = openExportHistoryModal;
     if (el.refreshExportHistoryBtn) el.refreshExportHistoryBtn.onclick = refreshExportHistoryList;
+    if (el.cleanExportChunksBtn) {
+      el.cleanExportChunksBtn.onclick = () => {
+        if (state.exportChunksItems.length === 0) return;
+        el.cleanExportChunksConfirmBar?.classList.remove('hidden');
+      };
+    }
+    if (el.cancelCleanChunksBtn) {
+      el.cancelCleanChunksBtn.onclick = () => el.cleanExportChunksConfirmBar?.classList.add('hidden');
+    }
+    if (el.confirmCleanChunksBtn) {
+      el.confirmCleanChunksBtn.onclick = async () => {
+        if (!state.project) return;
+        el.confirmCleanChunksBtn.disabled = true;
+        try {
+          const res = await apiJson(`/api/projects/${encodeURIComponent(state.project.id)}/exports/chunks`, {
+            method: 'DELETE',
+          });
+          el.cleanExportChunksConfirmBar?.classList.add('hidden');
+          const dc = Number(res?.deletedCount) || 0;
+          const fb = formatBytes(Number(res?.freedBytes) || 0);
+          showToast(`Cleaned up ${dc} export chunk${dc === 1 ? '' : 's'} — freed ${fb}`, 'success');
+          await refreshExportHistoryList();
+        } catch (err) {
+          showToast(`Failed to clean export chunks: ${err.message}`, 'error');
+        } finally {
+          el.confirmCleanChunksBtn.disabled = false;
+        }
+      };
+    }
     if (el.closeExportHistoryBtn) el.closeExportHistoryBtn.onclick = closeExportHistoryModal;
     if (el.exportHistoryFooterCloseBtn) el.exportHistoryFooterCloseBtn.onclick = closeExportHistoryModal;
     if (el.exportHistoryModal) {
@@ -21204,6 +21487,18 @@
       if (state.project) saveCustomExportPrefs(state.project.id, collectCustomExportPrefs());
     };
     if (el.exportResolutionSelect) el.exportResolutionSelect.onchange = onExportParamChange;
+    if (el.exportAudioOnlyCheckbox) {
+      el.exportAudioOnlyCheckbox.onchange = () => {
+        state.exportFilenameTouched = false;
+        syncCustomExportModalHints(true);
+      };
+    }
+    if (el.exportAudioOnlyVideoSelect) {
+      el.exportAudioOnlyVideoSelect.onchange = () => {
+        state.exportFilenameTouched = false;
+        syncCustomExportModalHints(true);
+      };
+    }
     if (el.exportCodecSelect) el.exportCodecSelect.onchange = onExportParamChange;
     if (el.exportEncoderModeSelect) el.exportEncoderModeSelect.onchange = onExportParamChange;
     if (el.exportConvert48Btn) {
