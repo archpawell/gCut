@@ -12,7 +12,7 @@
     rel="stylesheet"
   />
   <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261222f" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=20261225e" />
+  <link rel="stylesheet" href="/styles.css?v=20261225f" />
 </head>
 <body>
   <!-- Startup Loading Splash (#8) -->
@@ -40,7 +40,7 @@
           <img id="brandLogoImg" src="/LOGO_B.png?v=20261224a" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.13.0</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.14.0</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -70,6 +70,13 @@
         </picture>
         <span id="reverseStatusText">Reversing 0%</span>
       </div>
+      <button id="scale2kStatusBadge" type="button" class="interp-badge scale2k-badge hidden" title="Scaling video to 2K — click to cancel" aria-label="2K scaling progress">
+        <picture class="gcut-loader gcut-loader-xs" aria-hidden="true">
+          <source media="(prefers-reduced-motion: reduce)" srcset="/gcut_loader_still.png?v=20261225a" />
+          <img src="/gcut_loader.webp?v=20261225a" alt="" class="gcut-loader-img" />
+        </picture>
+        <span id="scale2kStatusText">2K 0%</span>
+      </button>
     </div>
 
     <div class="toolbar-right">
@@ -2092,6 +2099,57 @@
     </button>
   </div>
 
+  <!-- Source In-Use Video Right-Click Context Menu -->
+  <div id="sourceContextMenu" class="clip-context-menu hidden" role="menu" aria-label="In-Use Video Source Options">
+    <div id="sourceCtxHeader" class="fx-menu-header">Video Source</div>
+    <button id="ctxSourceJumpTimelineBtn" type="button" class="context-menu-btn" role="menuitem">
+      <span class="material-symbols-rounded">view_timeline</span>
+      <span>Timeline</span>
+    </button>
+    <div id="ctxSourceScaleDivider" class="context-menu-divider"></div>
+    <button id="ctxSourceUpscale2kBtn" type="button" class="context-menu-btn" role="menuitem">
+      <span class="material-symbols-rounded">auto_awesome</span>
+      <span>Upscale 2K</span>
+    </button>
+    <button id="ctxSourceDownscale2kBtn" type="button" class="context-menu-btn" role="menuitem">
+      <span class="material-symbols-rounded">compress</span>
+      <span>Downscale 2K</span>
+    </button>
+  </div>
+
+  <!-- Upscale to 2K Engine Picker Modal -->
+  <div id="upscale2kModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="upscale2kModalTitle">
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <div class="modal-title-row">
+          <span class="material-symbols-rounded" style="color:var(--accent-blue)">auto_awesome</span>
+          <h3 id="upscale2kModalTitle">Upscale Video to 2K (2560×1440)</h3>
+        </div>
+        <button id="closeUpscale2kModalBtn" type="button" class="icon-btn icon-btn-sm" title="Close">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+      <div class="modal-body upscale2k-body">
+        <div id="upscale2kSourceInfo" class="upscale2k-source-info">—</div>
+        <div id="upscale2kEnginesList" class="upscale2k-engines-list"></div>
+        <div class="upscale2k-tools-bar">
+          <span>Missing an engine? Configure binaries or shaders locally:</span>
+          <button id="upscale2kOpenToolsBtn" type="button" class="btn btn-outlined btn-sm">
+            <span class="material-symbols-rounded">build</span>
+            <span>Mastering Tools Setup</span>
+          </button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="cancelUpscale2kBtn" type="button" class="btn btn-outlined">Cancel</button>
+        <button id="confirmUpscale2kBtn" type="button" class="btn btn-primary" disabled>
+          <span class="material-symbols-rounded">auto_awesome</span>
+          <span>Start Upscale 2K</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- Video Clip Right-Click Context Menu -->
   <div id="videoClipContextMenu" class="clip-context-menu hidden" role="menu" aria-label="Video Clip Options">
     <div id="videoCtxHeader" class="fx-menu-header">Video Clip</div>
@@ -2331,6 +2389,22 @@
                 <input id="toolsScriptChkPlugins" type="checkbox" />
                 <span>VST3 / AU Folders</span>
               </label>
+              <label class="tools-script-check">
+                <input id="toolsScriptChkRealesrgan" type="checkbox" />
+                <span>Real-ESRGAN</span>
+              </label>
+              <label class="tools-script-check">
+                <input id="toolsScriptChkRealcugan" type="checkbox" />
+                <span>Real-CUGAN</span>
+              </label>
+              <label class="tools-script-check">
+                <input id="toolsScriptChkWaifu2x" type="checkbox" />
+                <span>Waifu2x</span>
+              </label>
+              <label class="tools-script-check">
+                <input id="toolsScriptChkMpv" type="checkbox" />
+                <span>mpv + Shaders</span>
+              </label>
             </div>
           </div>
           <pre id="toolsAutoScriptPre" class="tools-terminal-pre"># Select tools above to generate an install bash script for macOS.</pre>
@@ -2369,6 +2443,11 @@
                 <option value="matchering">Matchering</option>
                 <option value="vst3_dir">VST3 Plugins Folder</option>
                 <option value="au_dir">AU Plugins Folder</option>
+                <option value="realesrgan">Real-ESRGAN (2K Upscaler)</option>
+                <option value="realcugan">Real-CUGAN (2K Upscaler)</option>
+                <option value="waifu2x">Waifu2x (2K Upscaler)</option>
+                <option value="mpv_shaders">mpv / GLSL Shaders (2K Upscaler)</option>
+                <option value="apple_metalfx">Apple MetalFX / VideoToolbox</option>
               </select>
             </label>
             <label class="btn btn-outlined btn-sm tools-pick-label">
@@ -2904,6 +2983,6 @@
   </div>
 
   <script src="/text-renderer.js?v=20261224a"></script>
-  <script src="/app.js?v=20261225e"></script>
+  <script src="/app.js?v=20261225f"></script>
 </body>
 </html>

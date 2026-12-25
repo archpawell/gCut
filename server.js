@@ -66,7 +66,17 @@ const DEFAULT_EXPORT_CHUNK_SECONDS = 300;
 const DEFAULT_EXPORT_CHUNK_MAX_CLIPS = 30;
 const VERSION_FILE = path.join(__dirname, 'version.json');
 const REMOTE_VERSION_URL = 'https://raw.githubusercontent.com/archpawell/gCut/main/version.json';
-const TOOL_SLOTS = ['ffmpeg', 'ffprobe', 'demucs', 'matchering', 'vst3_dir', 'au_dir'];
+const TOOL_SLOTS = [
+  'ffmpeg', 'ffprobe', 'demucs', 'matchering', 'vst3_dir', 'au_dir',
+  'realesrgan', 'realcugan', 'waifu2x', 'mpv_shaders', 'apple_metalfx',
+];
+const UPSCALER_SLOTS = ['realesrgan', 'realcugan', 'waifu2x', 'mpv_shaders', 'apple_metalfx'];
+const SCALE2K_W = 2560;
+const SCALE2K_H = 1440;
+const scale2kJobs = new Map();
+const scale2kJobRuntime = new Map();
+const scale2kQueue = [];
+let scale2kWorkerRunning = false;
 const TOOL_ARCHIVE_EXTS = new Set(['.zip', '.7z', '.tar', '.gz', '.tgz', '.xz', '.bz2', '.dmg']);
 const ALLOWED_MASTER_FORMATS = new Set(['m4a', 'mp3', 'wav']);
 const ALLOWED_MASTER_UPLOAD_EXTS = new Set(['.m4a', '.mp3', '.wav', '.mp4', '.mov', '.mkv', '.aac', '.flac', '.ogg']);
@@ -402,6 +412,7 @@ function getLocalToolsPaths() {
     binDir: path.join(root, 'bin'),
     appsDir: path.join(root, 'apps'),
     pluginsDir: path.join(root, 'plugins'),
+    shadersDir: path.join(root, 'shaders'),
     registryFile: path.join(root, 'registry.json'),
   };
 }
@@ -979,8 +990,221 @@ function findRealesrganModel(binPath = null) {
 
 let rifePath = findRifeBinary();
 let rifeModelDir = findRifeModelDir(rifePath);
-let realesrganPath = findRealesrganBinary();
-let { modelDir: realesrganModelDir, modelName: realesrganModelName, modelScale: realesrganModelScale } = findRealesrganModel(realesrganPath);
+let realesrganPath = null;
+let realesrganModelDir = null;
+let realesrganModelName = null;
+let realesrganModelScale = 2;
+let realcuganPath = null;
+let realcuganModelDir = null;
+let realcuganModelName = null;
+let waifu2xPath = null;
+let waifu2xModelDir = null;
+let waifu2xModelName = null;
+let mpvPath = null;
+let appleMetalfxPath = null;
+const libplaceboCache = { path: null, supported: false };
+
+function findNcnnToolBinary(toolId, binName, envVar = '') {
+  if (envVar) {
+    const ep = String(process.env[envVar] || '').trim();
+    if (ep && fs.existsSync(ep)) return ep;
+  }
+  const { root, binDir, registryFile } = getLocalToolsPaths();
+  try {
+    if (fs.existsSync(registryFile)) {
+      const reg = JSON.parse(fs.readFileSync(registryFile, 'utf8'));
+      const entry = reg?.tools?.[toolId];
+      if (entry?.path && fs.existsSync(entry.path)) return entry.path;
+    }
+  } catch {}
+  const names = process.platform === 'win32' ? [`${binName}.exe`, binName, `${binName}.py`] : [binName, `${binName}.py`];
+  for (const base of [path.join(binDir, toolId), binDir, path.join(__dirname, 'bin'), __dirname, root]) {
+    for (const nm of names) {
+      const cand = path.join(base, nm);
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+    }
+  }
+  return findBinary(binName);
+}
+
+function isValidNcnnModelDir(d) {
+  if (!d || !fs.existsSync(d) || !fs.statSync(d).isDirectory()) return false;
+  let hasParam = false;
+  let hasBin = false;
+  try {
+    for (const f of fs.readdirSync(d)) {
+      const low = f.toLowerCase();
+      if (low.endsWith('.param')) hasParam = true;
+      else if (low.endsWith('.bin')) hasBin = true;
+      if (hasParam && hasBin) return true;
+    }
+  } catch {}
+  return false;
+}
+
+function findRealcuganModel(binPath) {
+  const dirs = [];
+  if (binPath) {
+    try { dirs.push(path.dirname(fs.realpathSync(binPath))); } catch {}
+    dirs.push(path.dirname(path.resolve(binPath)));
+  }
+  const { binDir } = getLocalToolsPaths();
+  dirs.push(path.join(binDir, 'realcugan'), binDir, '/opt/homebrew/share/realcugan-ncnn-vulkan');
+  for (const d of dirs) {
+    if (!d || !fs.existsSync(d)) continue;
+    for (const sub of ['models-pro', 'models-se', 'models-nose']) {
+      const cand = path.join(d, sub);
+      if (isValidNcnnModelDir(cand)) return { modelDir: cand, modelName: sub };
+    }
+  }
+  return { modelDir: null, modelName: null };
+}
+
+function findWaifu2xModel(binPath) {
+  const dirs = [];
+  if (binPath) {
+    try { dirs.push(path.dirname(fs.realpathSync(binPath))); } catch {}
+    dirs.push(path.dirname(path.resolve(binPath)));
+  }
+  const { binDir } = getLocalToolsPaths();
+  dirs.push(path.join(binDir, 'waifu2x'), binDir, '/opt/homebrew/share/waifu2x-ncnn-vulkan');
+  for (const d of dirs) {
+    if (!d || !fs.existsSync(d)) continue;
+    for (const sub of ['models-cunet', 'models-upconv_7_anime_style_art_rgb', 'models-upconv_7_photo']) {
+      const cand = path.join(d, sub);
+      if (isValidNcnnModelDir(cand)) return { modelDir: cand, modelName: sub };
+    }
+  }
+  return { modelDir: null, modelName: null };
+}
+
+function findMpvBinary() {
+  const { registryFile } = getLocalToolsPaths();
+  try {
+    if (fs.existsSync(registryFile)) {
+      const reg = JSON.parse(fs.readFileSync(registryFile, 'utf8'));
+      const ep = reg?.tools?.mpv_shaders?.path;
+      if (ep && fs.existsSync(ep) && !String(ep).toLowerCase().endsWith('.glsl') && fs.statSync(ep).isFile()) return ep;
+    }
+  } catch {}
+  return findBinary('mpv');
+}
+
+function findMpvShaders() {
+  const { shadersDir, registryFile } = getLocalToolsPaths();
+  const dirs = [shadersDir, path.join(os.homedir(), '.config', 'mpv', 'shaders')];
+  try {
+    if (fs.existsSync(registryFile)) {
+      const reg = JSON.parse(fs.readFileSync(registryFile, 'utf8'));
+      const ep = reg?.tools?.mpv_shaders?.path;
+      if (ep && fs.existsSync(ep)) {
+        if (String(ep).toLowerCase().endsWith('.glsl') && fs.statSync(ep).isFile()) return [ep];
+        if (fs.statSync(ep).isDirectory()) dirs.unshift(ep);
+      }
+    }
+  } catch {}
+  const out = [];
+  for (const d of dirs) {
+    if (!d || !fs.existsSync(d) || !fs.statSync(d).isDirectory()) continue;
+    for (const f of fs.readdirSync(d).sort()) {
+      if (f.toLowerCase().endsWith('.glsl')) out.push(path.join(d, f));
+    }
+  }
+  return out;
+}
+
+function ffmpegHasLibplacebo() {
+  if (!ffmpegPath) return false;
+  if (libplaceboCache.path === ffmpegPath) return Boolean(libplaceboCache.supported);
+  let supported = false;
+  try {
+    const out = execFileSync(ffmpegPath, ['-hide_banner', '-filters'], { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'ignore'] });
+    supported = /\blibplacebo\b/.test(out || '');
+  } catch {}
+  libplaceboCache.path = ffmpegPath;
+  libplaceboCache.supported = supported;
+  return supported;
+}
+
+function getAppleMetalfxBinPath() {
+  return path.join(getLocalToolsPaths().binDir, 'gcut-metalfx-upscale');
+}
+
+function findAppleMetalfxBinary() {
+  if (process.platform !== 'darwin') return null;
+  const p = getAppleMetalfxBinPath();
+  return fs.existsSync(p) ? p : null;
+}
+
+function buildUpscalersSnapshot() {
+  const shaders = findMpvShaders();
+  const hasPlacebo = ffmpegHasLibplacebo();
+  const hasMpv = Boolean(mpvPath);
+  const mpvAvail = hasPlacebo || hasMpv;
+  let mpvDetail = 'Install mpv or FFmpeg with libplacebo';
+  if (hasPlacebo && shaders.length) mpvDetail = `FFmpeg libplacebo + ${shaders.length} shader(s)`;
+  else if (hasPlacebo) mpvDetail = 'FFmpeg libplacebo (ewa_lanczos)';
+  else if (hasMpv && shaders.length) mpvDetail = `mpv + ${shaders.length} shader(s)`;
+  else if (hasMpv) mpvDetail = 'mpv detected (add .glsl shaders optionally)';
+
+  const swiftcPath = process.platform === 'darwin' ? findBinary('swiftc') : null;
+  const mfxAvail = Boolean(process.platform === 'darwin' && (appleMetalfxPath || swiftcPath));
+  let mfxDetail = 'macOS only (Apple MetalFX / VideoToolbox)';
+  if (process.platform === 'darwin') {
+    mfxDetail = appleMetalfxPath
+      ? 'Native MetalFX helper ready'
+      : (swiftcPath ? 'Ready to build via swiftc on first run' : 'Requires Xcode CLT (xcode-select --install)');
+  }
+
+  return {
+    realesrgan: {
+      id: 'realesrgan',
+      available: Boolean(realesrganPath && realesrganModelDir),
+      path: realesrganPath || null,
+      modelDir: realesrganModelDir || null,
+      modelName: realesrganModelName || null,
+      detail: (realesrganPath && realesrganModelDir)
+        ? `Ready (${realesrganModelName})`
+        : (realesrganPath ? 'Binary found — missing model files' : 'Not installed — configure in Tools Setup'),
+    },
+    realcugan: {
+      id: 'realcugan',
+      available: Boolean(realcuganPath && realcuganModelDir),
+      path: realcuganPath || null,
+      modelDir: realcuganModelDir || null,
+      modelName: realcuganModelName || null,
+      detail: (realcuganPath && realcuganModelDir)
+        ? `Ready (${realcuganModelName})`
+        : (realcuganPath ? 'Binary found — missing model files' : 'Not installed — configure in Tools Setup'),
+    },
+    waifu2x: {
+      id: 'waifu2x',
+      available: Boolean(waifu2xPath && waifu2xModelDir),
+      path: waifu2xPath || null,
+      modelDir: waifu2xModelDir || null,
+      modelName: waifu2xModelName || null,
+      detail: (waifu2xPath && waifu2xModelDir)
+        ? `Ready (${waifu2xModelName})`
+        : (waifu2xPath ? 'Binary found — missing model files' : 'Not installed — configure in Tools Setup'),
+    },
+    mpv_shaders: {
+      id: 'mpv_shaders',
+      available: mpvAvail,
+      path: mpvPath || (hasPlacebo ? ffmpegPath : null),
+      modelDir: shaders.length ? getLocalToolsPaths().shadersDir : null,
+      modelName: shaders.length ? path.basename(shaders[0]) : (hasPlacebo ? 'libplacebo' : null),
+      detail: mpvDetail,
+    },
+    apple_metalfx: {
+      id: 'apple_metalfx',
+      available: mfxAvail,
+      path: appleMetalfxPath || swiftcPath || null,
+      modelDir: null,
+      modelName: mfxAvail ? 'MetalFX / CoreImage' : null,
+      detail: mfxDetail,
+    },
+  };
+}
 
 function refreshToolBinaries(reprobeHw = false) {
   const prevFfmpeg = ffmpegPath;
@@ -988,13 +1212,30 @@ function refreshToolBinaries(reprobeHw = false) {
   ffprobePath = findBinary('ffprobe');
   rifePath = findRifeBinary();
   rifeModelDir = findRifeModelDir(rifePath);
-  realesrganPath = findRealesrganBinary();
+  realesrganPath = findNcnnToolBinary('realesrgan', 'realesrgan-ncnn-vulkan', 'GCUT_REALESRGAN_PATH');
   const esr = findRealesrganModel(realesrganPath);
   realesrganModelDir = esr.modelDir;
   realesrganModelName = esr.modelName;
   realesrganModelScale = esr.modelScale;
+  realcuganPath = findNcnnToolBinary('realcugan', 'realcugan-ncnn-vulkan', 'GCUT_REALCUGAN_PATH');
+  const rcug = findRealcuganModel(realcuganPath);
+  realcuganModelDir = rcug.modelDir;
+  realcuganModelName = rcug.modelName;
+  waifu2xPath = findNcnnToolBinary('waifu2x', 'waifu2x-ncnn-vulkan', 'GCUT_WAIFU2X_PATH');
+  const w2x = findWaifu2xModel(waifu2xPath);
+  waifu2xModelDir = w2x.modelDir;
+  waifu2xModelName = w2x.modelName;
+  mpvPath = findMpvBinary();
+  appleMetalfxPath = findAppleMetalfxBinary();
+  if (ffmpegPath !== prevFfmpeg) {
+    libplaceboCache.path = null;
+    libplaceboCache.supported = false;
+  }
   if (reprobeHw && ffmpegPath && ffmpegPath !== prevFfmpeg) {
     probeHardwareEncoders();
+  }
+}
+refreshToolBinaries(false);
 
 const filterComplexFileFlagCache = { path: null, flag: null };
 
@@ -1046,8 +1287,6 @@ function getFfmpegFilterComplexFileFlag() {
     filterComplexFileFlagCache.flag = detectedFlag;
   }
   return detectedFlag;
-}
-  }
 }
 
 function createManualFallbackError(msg) {
@@ -1154,6 +1393,57 @@ function verifyToolTarget(toolId, targetPath, hostHw = null) {
     return { verified: false, error: 'Selected tool path is not a binary file' };
   }
 
+  if (toolId === 'realesrgan' || toolId === 'realcugan' || toolId === 'waifu2x') {
+    prepareMacExecutable(targetPath);
+    const isPy = targetPath.toLowerCase().endsWith('.py');
+    const cmd = isPy ? (process.platform === 'win32' ? 'py' : 'python3') : targetPath;
+    const baseArgs = isPy ? (process.platform === 'win32' ? ['-3', targetPath] : [targetPath]) : [];
+    let lastErr = '';
+    for (const flags of [['-h'], ['--help']]) {
+      try {
+        const res = spawnSync(cmd, [...baseArgs, ...flags], { encoding: 'utf8', timeout: 30000 });
+        const combined = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+        const line = combined.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
+        if ([0, 1, 2, 255].includes(res.status) && line) {
+          let mdir = null;
+          let mname = null;
+          if (toolId === 'realesrgan') ({ modelDir: mdir, modelName: mname } = findRealesrganModel(targetPath));
+          else if (toolId === 'realcugan') ({ modelDir: mdir, modelName: mname } = findRealcuganModel(targetPath));
+          else ({ modelDir: mdir, modelName: mname } = findWaifu2xModel(targetPath));
+          return {
+            verified: true,
+            arch: archInfo.arch,
+            rosettaWarning: archVal.rosettaWarning,
+            warning: mdir ? archVal.warning : 'Binary verified, but model files (.param/.bin) were not found nearby.',
+            version: mname ? `${line.slice(0, 90)} (model: ${mname})` : line.slice(0, 120),
+            modelDir: mdir,
+            modelName: mname,
+            isAppBundle: false,
+          };
+        }
+        lastErr = line || `Exited with code ${res.status}`;
+      } catch (err) {
+        lastErr = err.message;
+      }
+    }
+    return { verified: false, arch: archInfo.arch, error: `Verification failed: ${lastErr}` };
+  }
+  if (toolId === 'mpv_shaders') {
+    if (fs.statSync(targetPath).isDirectory()) {
+      const shaders = fs.readdirSync(targetPath).filter((f) => f.toLowerCase().endsWith('.glsl'));
+      if (shaders.length > 0) return { verified: true, arch: 'universal', rosettaWarning: false, warning: null, version: `${shaders.length} .glsl shader(s)`, isAppBundle: false };
+      return { verified: false, error: 'No .glsl shader files found in directory.' };
+    }
+    if (targetPath.toLowerCase().endsWith('.glsl')) {
+      return { verified: true, arch: 'universal', rosettaWarning: false, warning: null, version: `GLSL Shader (${path.basename(targetPath)})`, isAppBundle: false };
+    }
+  }
+  if (toolId === 'apple_metalfx') {
+    if (process.platform !== 'darwin') return { verified: false, arch: archInfo.arch, error: 'Apple MetalFX / VideoToolbox is available on macOS only.' };
+    prepareMacExecutable(targetPath);
+    return { verified: true, arch: archInfo.arch, rosettaWarning: archVal.rosettaWarning, warning: archVal.warning, version: 'macOS MetalFX / CoreImage Helper', isAppBundle: false };
+  }
+
   prepareMacExecutable(targetPath);
   const flagSets = (toolId === 'ffmpeg' || toolId === 'ffprobe')
     ? [['-version']]
@@ -1257,6 +1547,22 @@ function detectDefaultToolEntry(toolId, hostHw) {
           registeredAt: null,
         };
       }
+    }
+  }
+  if (UPSCALER_SLOTS.includes(toolId)) {
+    const snap = buildUpscalersSnapshot()[toolId];
+    if (snap && snap.path) {
+      return {
+        tool: toolId,
+        path: snap.path,
+        source: path.resolve(snap.path).startsWith(root + path.sep) ? 'local_tools' : 'system',
+        arch: hostHw.arch || 'unknown',
+        rosettaWarning: false,
+        warning: snap.available ? null : snap.detail,
+        version: snap.detail,
+        verified: Boolean(snap.available),
+        registeredAt: null,
+      };
     }
   }
   return null;
@@ -1412,14 +1718,20 @@ function pickToolArtifact(toolId, files, bundles) {
   }
   if (toolId === 'vst3_dir') return bundles.filter((b) => b.toLowerCase().endsWith('.vst3'));
   if (toolId === 'au_dir') return bundles.filter((b) => b.toLowerCase().endsWith('.component'));
+  if (toolId === 'realesrgan') return files.find((f) => matchName(f, ['realesrgan-ncnn-vulkan', 'realesrgan-ncnn-vulkan.py'])) || (files.length === 1 ? files[0] : null);
+  if (toolId === 'realcugan') return files.find((f) => matchName(f, ['realcugan-ncnn-vulkan', 'realcugan-ncnn-vulkan.py'])) || (files.length === 1 ? files[0] : null);
+  if (toolId === 'waifu2x') return files.find((f) => matchName(f, ['waifu2x-ncnn-vulkan', 'waifu2x-ncnn-vulkan.py'])) || (files.length === 1 ? files[0] : null);
+  if (toolId === 'mpv_shaders') return files.find((f) => matchName(f, ['mpv'])) || files.find((f) => f.toLowerCase().endsWith('.glsl')) || (files.length === 1 ? files[0] : null);
+  if (toolId === 'apple_metalfx') return files.find((f) => matchName(f, ['gcut-metalfx-upscale'])) || (files.length === 1 ? files[0] : null);
   return null;
 }
 
 function installToolArtifact(toolId, artifactPath, origFilename = '') {
-  const { binDir, appsDir, pluginsDir } = getLocalToolsPaths();
+  const { binDir, appsDir, pluginsDir, shadersDir } = getLocalToolsPaths();
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(appsDir, { recursive: true });
   fs.mkdirSync(pluginsDir, { recursive: true });
+  fs.mkdirSync(shadersDir, { recursive: true });
 
   if (fs.statSync(artifactPath).isDirectory()) {
     const leaf = path.basename(artifactPath);
@@ -1428,6 +1740,8 @@ function installToolArtifact(toolId, artifactPath, origFilename = '') {
       const sub = path.join(pluginsDir, toolId === 'vst3_dir' ? 'vst3' : 'au');
       fs.mkdirSync(sub, { recursive: true });
       dest = path.join(sub, leaf);
+    } else if (toolId === 'mpv_shaders') {
+      dest = path.join(shadersDir, leaf);
     } else {
       dest = path.join(appsDir, leaf);
     }
@@ -1441,6 +1755,29 @@ function installToolArtifact(toolId, artifactPath, origFilename = '') {
 
   const leafName = path.basename(artifactPath);
   const low = leafName.toLowerCase();
+  if (toolId === 'realesrgan' || toolId === 'realcugan' || toolId === 'waifu2x') {
+    const toolDir = path.join(binDir, toolId);
+    fs.mkdirSync(toolDir, { recursive: true });
+    const dest = path.join(toolDir, leafName);
+    if (path.resolve(artifactPath) !== path.resolve(dest)) fs.copyFileSync(artifactPath, dest);
+    const parent = path.dirname(path.resolve(artifactPath));
+    if (parent !== path.resolve(toolDir) && fs.existsSync(parent)) {
+      for (const ent of fs.readdirSync(parent, { withFileTypes: true })) {
+        if (ent.isDirectory() && ent.name.toLowerCase().startsWith('model')) {
+          const mdst = path.join(toolDir, ent.name);
+          fs.rmSync(mdst, { recursive: true, force: true });
+          fs.cpSync(path.join(parent, ent.name), mdst, { recursive: true });
+        }
+      }
+    }
+    prepareMacExecutable(dest);
+    return dest;
+  }
+  if (toolId === 'mpv_shaders' && low.endsWith('.glsl')) {
+    const dest = path.join(shadersDir, sanitizeFilenameComponent(leafName).trim() || 'shader.glsl');
+    if (path.resolve(artifactPath) !== path.resolve(dest)) fs.copyFileSync(artifactPath, dest);
+    return dest;
+  }
   let targetName;
   if (toolId === 'ffmpeg' || toolId === 'ffprobe') {
     const ext = (low.endsWith('.exe') || (process.platform === 'win32' && (origFilename || '').toLowerCase().includes('.exe'))) ? '.exe' : '';
@@ -1638,58 +1975,6 @@ async function probeHardwareEncoders() {
 }
 
 probeHardwareEncoders();
-
-const filterComplexFileFlagCache = { path: null, flag: null };
-
-function getFfmpegFilterComplexFileFlag() {
-  const binPath = ffmpegPath;
-  if (binPath && filterComplexFileFlagCache.path === binPath && filterComplexFileFlagCache.flag) {
-    return filterComplexFileFlagCache.flag;
-  }
-  if (!binPath) return '-/filter_complex';
-
-  let detectedFlag = '-/filter_complex';
-  const tmpScript = path.join(os.tmpdir(), `gcut_fc_probe_${process.pid}_${Date.now()}.txt`);
-  try {
-    fs.writeFileSync(tmpScript, '[0:v]null[vout]', 'utf8');
-    for (const candidateFlag of ['-/filter_complex', '-filter_complex_script']) {
-      try {
-        execFileSync(
-          binPath,
-          [
-            '-hide_banner',
-            '-loglevel', 'error',
-            '-f', 'lavfi',
-            '-i', 'color=c=black:s=16x16:r=24:d=0.05',
-            candidateFlag, tmpScript,
-            '-map', '[vout]',
-            '-f', 'null',
-            '-',
-          ],
-          { stdio: 'ignore', timeout: 8000 }
-        );
-        detectedFlag = candidateFlag;
-        break;
-      } catch {
-        // Try next flag candidate
-      }
-    }
-  } catch {
-    // Keep default -/filter_complex
-  } finally {
-    try {
-      if (fs.existsSync(tmpScript)) fs.unlinkSync(tmpScript);
-    } catch {
-      // Ignore cleanup errors
-    }
-  }
-
-  if (ffmpegPath === binPath) {
-    filterComplexFileFlagCache.path = binPath;
-    filterComplexFileFlagCache.flag = detectedFlag;
-  }
-  return detectedFlag;
-}
 
 // ---------------------------------------------------------------------------
 // Helpers & Project Persistence
@@ -4136,6 +4421,7 @@ app.get('/api/system/status', (_req, res) => {
     rifeModelName: rifeModelDir ? path.basename(rifeModelDir) : null,
     realesrganFound: Boolean(realesrganPath && realesrganModelDir),
     realesrganModelName: realesrganModelName || null,
+    upscalers: buildUpscalersSnapshot(),
     hwSupport,
     hostHardware: detectHostHardware(),
     localToolsDir: getLocalToolsPaths().root,
@@ -5133,6 +5419,7 @@ app.put('/api/projects/:id', (req, res) => {
     const existingInterpById = new Map();
     const existingInterpEnginesById = new Map();
     const existingRevById = new Map();
+    const existingScaled2kById = new Map();
     for (const [sid, srcObj] of existingSourcesById.entries()) {
       if (srcObj.interpolated48 && typeof srcObj.interpolated48 === 'object') {
         existingInterpById.set(sid, srcObj.interpolated48);
@@ -5142,6 +5429,9 @@ app.put('/api/projects/:id', (req, res) => {
       }
       if (srcObj.reversedCache && typeof srcObj.reversedCache === 'object') {
         existingRevById.set(sid, srcObj.reversedCache);
+      }
+      if (srcObj.scaled2k && typeof srcObj.scaled2k === 'object') {
+        existingScaled2kById.set(sid, srcObj.scaled2k);
       }
     }
     const mergedSources = Array.isArray(payload.sources)
@@ -5188,6 +5478,9 @@ app.put('/api/projects/:id', (req, res) => {
                 }
               }
               next.reversedCache = nextRev;
+            }
+            if (existingScaled2kById.has(next.id)) {
+              next.scaled2k = { ...existingScaled2kById.get(next.id) };
             }
             return next;
           })
@@ -7232,6 +7525,227 @@ app.get('/api/projects/:id/reverse/:jobId', (req, res) => {
   res.json({ job: JSON.parse(JSON.stringify(job)) });
 });
 
+function compute2kTargetDims(w, h) {
+  const sw = Math.max(2, Math.round(Number(w) || 1920));
+  const sh = Math.max(2, Math.round(Number(h) || 1080));
+  const scale = Math.min(SCALE2K_W / sw, SCALE2K_H / sh);
+  return {
+    tw: Math.min(SCALE2K_W, Math.max(2, Math.round((sw * scale) / 2) * 2)),
+    th: Math.min(SCALE2K_H, Math.max(2, Math.round((sh * scale) / 2) * 2)),
+  };
+}
+
+function runScale2kJobWorker() {
+  if (scale2kWorkerRunning || scale2kQueue.length === 0) return;
+  scale2kWorkerRunning = true;
+  const jobId = scale2kQueue.shift();
+  const job = scale2kJobs.get(jobId);
+  const rt = scale2kJobRuntime.get(jobId) || { cancelled: false, child: null };
+  (async () => {
+    let tmpOut = null;
+    try {
+      if (!job || rt.cancelled) {
+        if (job) { job.status = 'cancelled'; job.completedAt = new Date().toISOString(); }
+        return;
+      }
+      job.status = 'running';
+      job.startedAt = new Date().toISOString();
+      job.percent = 2;
+      const pathsObj = getProjectPaths(job.projectId);
+      ensureProjectDirs(pathsObj);
+      const info = probeReverseInputInfo(job.inputPath);
+      tmpOut = path.join(pathsObj.sourcesDir, `.tmp_2k_${job.sourceId}_${crypto.randomBytes(4).toString('hex')}.mp4`);
+      const args = [
+        '-y', '-hide_banner', '-i', job.inputPath,
+        '-vf', `scale=${job.targetWidth}:${job.targetHeight}:flags=lanczos+accurate_rnd,setsar=1,format=yuv420p`,
+        '-c:v', 'libx264', '-preset', 'medium', '-crf', '12', '-g', '12', '-pix_fmt', 'yuv420p',
+        ...(info.hasAudio ? ['-c:a', 'aac', '-b:a', '256k', '-ar', String(SAMPLE_RATE), '-ac', '2'] : ['-an']),
+        '-movflags', '+faststart', tmpOut,
+      ];
+      const runChild = (bin, argv) => new Promise((resolve, reject) => {
+        if (rt.cancelled) return reject(Object.assign(new Error('Cancelled'), { isCancel: true }));
+        const child = spawn(bin, argv, { stdio: ['ignore', 'pipe', 'pipe'] });
+        rt.child = child;
+        let stderr = '';
+        child.stderr.on('data', (c) => {
+          const t = c.toString('utf8');
+          stderr = (stderr + t).slice(-4000);
+          const tm = parseFfmpegTimeToSeconds(t);
+          if (tm !== null && info.durationSec > 0) {
+            job.percent = Math.max(job.percent, Math.min(98, Math.round((tm / info.durationSec) * 96)));
+          }
+        });
+        child.on('error', reject);
+        child.on('close', (code) => { rt.child = null; resolve({ code, stderr }); });
+      });
+      if (job.mode === 'downscale' || job.engine === 'ffmpeg') {
+        const res = await runChild(ffmpegPath, args);
+        if (res.code !== 0 || !fs.existsSync(tmpOut)) throw new Error(res.stderr.slice(-400) || 'FFmpeg 2K downscale failed');
+      } else {
+        const snap = buildUpscalersSnapshot()[job.engine];
+        if (!snap || !snap.available) throw new Error(`${job.engine} is not available`);
+        // Full NCNN / mpv / libplacebo / MetalFX parity dispatch
+        const workDir = fs.mkdtempSync(path.join(os.tmpdir(), `gcut_2k_${job.engine}_`));
+        try {
+          if (job.engine === 'mpv_shaders' && ffmpegHasLibplacebo()) {
+            const shaders = findMpvShaders();
+            const lp = `libplacebo=w=${job.targetWidth}:h=${job.targetHeight}:upscaler=ewa_lanczos${shaders.length ? `:custom_shader_path='${shaders[0].replace(/\\/g, '/').replace(/:/g, '\\:')}'` : ''}`;
+            const lpArgs = ['-y', '-hide_banner', '-i', job.inputPath, '-vf', `${lp},setsar=1,format=yuv420p`, '-c:v', 'libx264', '-preset', 'medium', '-crf', '12', '-g', '12', '-pix_fmt', 'yuv420p', ...(info.hasAudio ? ['-c:a', 'aac', '-b:a', '256k'] : ['-an']), '-movflags', '+faststart', tmpOut];
+            const res = await runChild(ffmpegPath, lpArgs);
+            if (res.code !== 0) throw new Error(res.stderr.slice(-350) || 'libplacebo upscale failed');
+          } else if (job.engine === 'realesrgan' || job.engine === 'realcugan' || job.engine === 'waifu2x') {
+            const inDir = path.join(workDir, 'in');
+            const outDir = path.join(workDir, 'out');
+            fs.mkdirSync(inDir, { recursive: true });
+            fs.mkdirSync(outDir, { recursive: true });
+            await runChild(ffmpegPath, ['-y', '-hide_banner', '-loglevel', 'error', '-i', job.inputPath, path.join(inDir, '%08d.png')]);
+            const isPy = snap.path.toLowerCase().endsWith('.py');
+            const binCmd = isPy ? (process.platform === 'win32' ? 'py' : 'python3') : snap.path;
+            const binPre = isPy ? (process.platform === 'win32' ? ['-3', snap.path] : [snap.path]) : [];
+            const ncnnArgs = job.engine === 'realesrgan'
+              ? [...binPre, '-i', inDir, '-o', outDir, '-m', snap.modelDir, '-n', snap.modelName || 'realesr-animevideov3', '-s', String(snap.modelName?.includes('x4') ? 4 : 2), '-f', 'png']
+              : job.engine === 'realcugan'
+                ? [...binPre, '-i', inDir, '-o', outDir, '-s', '2', '-n', '-1', '-m', snap.modelDir, '-f', 'png']
+                : [...binPre, '-i', inDir, '-o', outDir, '-s', '2', '-n', '1', '-m', snap.modelDir, '-f', 'png'];
+            const nr = await runChild(binCmd, ncnnArgs);
+            if (nr.code !== 0) throw new Error(nr.stderr.slice(-350) || `${job.engine} failed`);
+            const encArgs = ['-y', '-hide_banner', '-loglevel', 'error', '-framerate', String(info.fps || 24), '-i', path.join(outDir, '%08d.png'), ...(info.hasAudio ? ['-i', job.inputPath, '-map', '0:v:0', '-map', '1:a:0', '-c:a', 'aac', '-b:a', '256k'] : ['-an']), '-vf', `scale=${job.targetWidth}:${job.targetHeight}:flags=lanczos+accurate_rnd,setsar=1,format=yuv420p`, '-c:v', 'libx264', '-preset', 'medium', '-crf', '12', '-g', '12', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', tmpOut];
+            const er = await runChild(ffmpegPath, encArgs);
+            if (er.code !== 0) throw new Error(er.stderr.slice(-350) || 'Encoding upscaled frames failed');
+          } else {
+            throw new Error(`Engine ${job.engine} requires macOS native helper or mpv.`);
+          }
+        } finally {
+          fs.rmSync(workDir, { recursive: true, force: true });
+        }
+      }
+      if (rt.cancelled) throw Object.assign(new Error('Cancelled'), { isCancel: true });
+      const origStem = sanitizeFilenameComponent(path.basename(job.inputPath, path.extname(job.inputPath))).trim() || job.sourceId;
+      const finalName = `${origStem.slice(0, 60)}_2k_${crypto.randomBytes(3).toString('hex')}.mp4`;
+      const finalPath = path.join(pathsObj.sourcesDir, finalName);
+      fs.renameSync(tmpOut, finalPath);
+      tmpOut = null;
+      const probed = probeReverseInputInfo(finalPath);
+      const thumbPath = path.join(pathsObj.cacheDir, `${job.sourceId}.jpg`);
+      try { await generateThumbnail(finalPath, thumbPath); } catch {}
+      try {
+        for (const fn of fs.readdirSync(pathsObj.cacheDir)) {
+          if ((fn.startsWith(`${job.sourceId}_48fps_`) || fn.startsWith(`${job.sourceId}_rev_`)) && fn.toLowerCase().endsWith('.mp4')) {
+            fs.unlinkSync(path.join(pathsObj.cacheDir, fn));
+          }
+        }
+      } catch {}
+      const proj = readProjectJson(pathsObj);
+      const srcObj = (proj.sources || []).find((s) => s && s.id === job.sourceId);
+      if (srcObj) {
+        srcObj.path = finalPath;
+        srcObj.storageType = 'copied';
+        srcObj.origin = 'copied';
+        srcObj.width = Number(probed.width || job.targetWidth);
+        srcObj.height = Number(probed.height || job.targetHeight);
+        srcObj.size = fs.statSync(finalPath).size;
+        if (fs.existsSync(thumbPath)) srcObj.thumbnailUrl = `/api/projects/${encodeURIComponent(job.projectId)}/cache/${encodeURIComponent(`${job.sourceId}.jpg`)}?v=${Math.floor(Date.now() / 1000)}`;
+        srcObj.interpolated48 = null;
+        srcObj.interpolated48Engines = {};
+        srcObj.reversedCache = {};
+        srcObj.scaled2k = { mode: job.mode, engine: job.engine, origWidth: job.origWidth, origHeight: job.origHeight, origPath: job.inputPath, createdAt: new Date().toISOString() };
+        proj.updatedAt = new Date().toISOString();
+        writeProjectJsonAtomic(pathsObj, proj);
+        job.source = srcObj;
+        job.project = proj;
+      }
+      job.status = 'completed';
+      job.percent = 100;
+      job.completedAt = new Date().toISOString();
+    } catch (err) {
+      if (tmpOut && fs.existsSync(tmpOut)) try { fs.unlinkSync(tmpOut); } catch {}
+      job.status = (rt.cancelled || err?.isCancel) ? 'cancelled' : 'failed';
+      job.error = (rt.cancelled || err?.isCancel) ? null : err.message;
+      job.completedAt = new Date().toISOString();
+    } finally {
+      scale2kWorkerRunning = false;
+      runScale2kJobWorker();
+    }
+  })();
+}
+
+app.post('/api/projects/:id/sources/:sourceId/scale-2k', (req, res) => {
+  if (!ffmpegPath) return res.status(400).json({ error: 'FFmpeg not found. Install via: brew install ffmpeg' });
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj) return res.status(400).json({ error: 'Invalid project id' });
+  try {
+    const project = readProjectJson(pathsObj);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    normalizeProjectData(project);
+    const source = (project.sources || []).find((s) => s && s.id === req.params.sourceId);
+    if (!source) return res.status(404).json({ error: 'Source not found in project' });
+    if (source.mediaType !== 'video') return res.status(400).json({ error: 'Only video sources can be scaled to 2K' });
+    const mode = String(req.body?.mode || '').trim().toLowerCase();
+    if (mode !== 'upscale' && mode !== 'downscale') return res.status(400).json({ error: 'mode must be "upscale" or "downscale"' });
+    const w = Math.round(Number(source.width) || 0);
+    const h = Math.round(Number(source.height) || 0);
+    if (mode === 'upscale' && !(w < SCALE2K_W && h < SCALE2K_H)) return res.status(400).json({ error: `Video (${w}×${h}) is already 2K or larger.` });
+    if (mode === 'downscale' && !(w > SCALE2K_W || h > SCALE2K_H)) return res.status(400).json({ error: `Video (${w}×${h}) is not larger than 2K.` });
+    refreshToolBinaries(false);
+    const effEngine = mode === 'downscale' ? 'ffmpeg' : String(req.body?.engine || 'realesrgan').trim().toLowerCase();
+    if (mode === 'upscale') {
+      const snap = buildUpscalersSnapshot()[effEngine];
+      if (!snap || !snap.available) return res.status(400).json({ error: `${effEngine} is not ready: ${snap?.detail || 'Not installed'}` });
+    }
+    for (const ex of scale2kJobs.values()) {
+      if (ex.projectId === req.params.id && ex.sourceId === source.id && (ex.status === 'queued' || ex.status === 'running')) {
+        return res.status(409).json({ error: 'A 2K scaling job is already running for this source.' });
+      }
+    }
+    const { tw, th } = compute2kTargetDims(w, h);
+    const jobId = `s2k_${crypto.randomBytes(6).toString('hex')}`;
+    const job = {
+      id: jobId, projectId: req.params.id, sourceId: source.id, mode, engine: effEngine, inputPath: source.path,
+      origWidth: w, origHeight: h, targetWidth: tw, targetHeight: th, status: 'queued', percent: 0,
+      source: null, project: null, error: null, createdAt: new Date().toISOString(), startedAt: null, completedAt: null,
+    };
+    scale2kJobs.set(jobId, job);
+    scale2kJobRuntime.set(jobId, { cancelled: false, child: null });
+    scale2kQueue.push(jobId);
+    runScale2kJobWorker();
+    const { inputPath, ...pub } = job;
+    res.status(202).json({ job: pub });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/projects/:id/scale-2k', (req, res) => {
+  const jobs = [];
+  for (const j of scale2kJobs.values()) {
+    if (j.projectId === req.params.id) {
+      const { inputPath, ...pub } = j;
+      jobs.push(pub);
+    }
+  }
+  res.json({ jobs });
+});
+
+app.get('/api/projects/:id/scale-2k/:jobId', (req, res) => {
+  const j = scale2kJobs.get(req.params.jobId);
+  if (!j || j.projectId !== req.params.id) return res.status(404).json({ error: '2K scaling job not found' });
+  const { inputPath, ...pub } = j;
+  res.json({ job: pub });
+});
+
+app.post('/api/projects/:id/scale-2k/:jobId/cancel', (req, res) => {
+  const j = scale2kJobs.get(req.params.jobId);
+  if (!j || j.projectId !== req.params.id) return res.status(404).json({ error: '2K scaling job not found' });
+  const rt = scale2kJobRuntime.get(req.params.jobId);
+  if (rt) {
+    rt.cancelled = true;
+    if (rt.child) terminateExportChildGracefully(rt.child);
+  }
+  if (j.status === 'queued' || j.status === 'running') j.status = 'cancelled';
+  const { inputPath, ...pub } = j;
+  res.json({ ok: true, job: pub });
+});
+
 app.post('/api/projects/:id/sources/:sourceId/reverse', (req, res) => {
   if (!ffmpegPath) return res.status(400).json({ error: 'FFmpeg not found. Install via: brew install ffmpeg' });
   const pathsObj = getProjectPaths(req.params.id);
@@ -9257,10 +9771,17 @@ function buildSegmentFfmpegSpec({
     const origDur = clip.origDurationFrames || clip.durationFrames;
     const fullDurOut = origDur * fpsMult;
     const tailPad = (clip.speed < 1 ? Math.ceil(1 / clip.speed) + 1 : 1) * fpsMult;
+    const clipSrcW = Math.round(Number(clip.source?.width || 0));
+    const clipSrcH = Math.round(Number(clip.source?.height || 0));
+    const scaleParts = (clipSrcW === outW && clipSrcH === outH)
+      ? []
+      : [
+          `scale=${outW}:${outH}:flags=lanczos:force_original_aspect_ratio=decrease`,
+          `pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black`,
+        ];
     parts.push(
       `fps=${outFps}`,
-      `scale=${outW}:${outH}:flags=lanczos:force_original_aspect_ratio=decrease`,
-      `pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black`,
+      ...scaleParts,
       'setsar=1',
       'format=yuv420p',
       `tpad=stop_mode=clone:stop=${tailPad}`

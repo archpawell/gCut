@@ -333,6 +333,10 @@
     audioExtractionPromises: new Map(),
     activeInterpolations: new Map(), // `${sourceId}::${engine}` -> { jobId, sourceId, status, percent, engine }
     activeReversals: new Map(), // `${sourceId}::${cacheKey}` -> { jobId, sourceId, cacheKey, status, percent }
+    activeScale2kJobs: new Map(), // sourceId -> job
+    sourceContextSourceId: null,
+    upscale2kSourceId: null,
+    selectedUpscale2kEngine: 'realesrgan',
     a0MenuOpen: false,
     fxMenuOpen: false,
     fxMenuTargetFrame: 0,
@@ -369,6 +373,22 @@
     interpStatusText: document.getElementById('interpStatusText'),
     reverseStatusBadge: document.getElementById('reverseStatusBadge'),
     reverseStatusText: document.getElementById('reverseStatusText'),
+    scale2kStatusBadge: document.getElementById('scale2kStatusBadge'),
+    scale2kStatusText: document.getElementById('scale2kStatusText'),
+    sourceContextMenu: document.getElementById('sourceContextMenu'),
+    sourceCtxHeader: document.getElementById('sourceCtxHeader'),
+    ctxSourceJumpTimelineBtn: document.getElementById('ctxSourceJumpTimelineBtn'),
+    ctxSourceScaleDivider: document.getElementById('ctxSourceScaleDivider'),
+    ctxSourceUpscale2kBtn: document.getElementById('ctxSourceUpscale2kBtn'),
+    ctxSourceDownscale2kBtn: document.getElementById('ctxSourceDownscale2kBtn'),
+    upscale2kModal: document.getElementById('upscale2kModal'),
+    upscale2kModalTitle: document.getElementById('upscale2kModalTitle'),
+    closeUpscale2kModalBtn: document.getElementById('closeUpscale2kModalBtn'),
+    upscale2kSourceInfo: document.getElementById('upscale2kSourceInfo'),
+    upscale2kEnginesList: document.getElementById('upscale2kEnginesList'),
+    upscale2kOpenToolsBtn: document.getElementById('upscale2kOpenToolsBtn'),
+    cancelUpscale2kBtn: document.getElementById('cancelUpscale2kBtn'),
+    confirmUpscale2kBtn: document.getElementById('confirmUpscale2kBtn'),
     interpQueuePopover: document.getElementById('interpQueuePopover'),
     closeInterpQueueBtn: document.getElementById('closeInterpQueueBtn'),
     interpQueueList: document.getElementById('interpQueueList'),
@@ -979,6 +999,10 @@
     toolsScriptChkMatchering: document.getElementById('toolsScriptChkMatchering'),
     toolsScriptChkRife: document.getElementById('toolsScriptChkRife'),
     toolsScriptChkPlugins: document.getElementById('toolsScriptChkPlugins'),
+    toolsScriptChkRealesrgan: document.getElementById('toolsScriptChkRealesrgan'),
+    toolsScriptChkRealcugan: document.getElementById('toolsScriptChkRealcugan'),
+    toolsScriptChkWaifu2x: document.getElementById('toolsScriptChkWaifu2x'),
+    toolsScriptChkMpv: document.getElementById('toolsScriptChkMpv'),
     toolsAutoScriptPre: document.getElementById('toolsAutoScriptPre'),
     copyAutoScriptBtn: document.getElementById('copyAutoScriptBtn'),
     downloadAutoScriptBtn: document.getElementById('downloadAutoScriptBtn'),
@@ -5329,7 +5353,7 @@
     el.sourcesList.innerHTML = '';
 
     if (sources.length === 0) {
-      el.sourcesList.innerHTML = '<div class="empty-hint">No media in this project yet. Drop up to 10 files from Finder or click "+ Add from Disk".</div>';
+      el.sourcesList.innerHTML = '<div class="empty-hint">No media in this project yet. Drop up to 10 files from Finder or click "+ Add".</div>';
       return;
     }
 
@@ -5363,9 +5387,16 @@
       if (!src.missing && (src.mediaType === 'video' || src.mediaType === 'audio')) {
         card.title =
           src.mediaType === 'video'
-            ? 'Click to preview video • Drag to add to timeline'
+            ? (inUse ? 'Click to preview • Right-click for Timeline / 2K options' : 'Click to preview video • Drag to add to timeline')
             : 'Click to preview audio • Drag to add to timeline';
         card.addEventListener('click', () => startSourcePreview(src.id));
+        if (src.mediaType === 'video' && inUse) {
+          card.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            openSourceContextMenu(e, src);
+          });
+        }
       }
 
       const thumbBox = document.createElement('div');
@@ -5421,6 +5452,21 @@
       }
 
       if (src.mediaType === 'video') {
+        const activeS2k = state.activeScale2kJobs.get(src.id);
+        if (activeS2k && (activeS2k.status === 'queued' || activeS2k.status === 'running')) {
+          const sBadge = document.createElement('span');
+          sBadge.className = 'meta-badge scale2k-busy';
+          const spct = Math.max(0, Math.min(99, Math.round(Number(activeS2k.percent) || 0)));
+          sBadge.textContent = `2K ${spct}%`;
+          sBadge.title = `${activeS2k.mode === 'downscale' ? 'Downscaling' : 'Upscaling'} to 2K (${activeS2k.engine})`;
+          badges.appendChild(sBadge);
+        } else if (src.scaled2k && typeof src.scaled2k === 'object') {
+          const kBadge = document.createElement('span');
+          kBadge.className = 'meta-badge scaled-2k';
+          kBadge.textContent = '2K';
+          kBadge.title = `${src.scaled2k.mode === 'downscale' ? 'Downscaled' : 'Upscaled'} to ${src.width}×${src.height} (${src.scaled2k.engine || '2K'}) — original kept untouched`;
+          badges.appendChild(kBadge);
+        }
         const activeInterp = getActiveInterpJob(src.id);
         if (activeInterp && (activeInterp.status === 'queued' || activeInterp.status === 'running')) {
           const busyBadge = document.createElement('span');
@@ -13927,6 +13973,275 @@
     state.a0MenuOpen = false;
   }
 
+  const UPSCALE_2K_ENGINE_STORAGE_KEY = 'gcut_upscale2k_engine';
+  const UPSCALE_2K_ENGINES_META = [
+    {
+      id: 'realesrgan',
+      title: 'Real-ESRGAN (realesrgan-ncnn-vulkan)',
+      desc: 'Best sharp detail for animated & 3D cartoon video via Vulkan/MoltenVK GPU.',
+    },
+    {
+      id: 'realcugan',
+      title: 'Real-CUGAN (realcugan-ncnn-vulkan)',
+      desc: 'Preserves smooth cartoon shading & gradients without over-sharpening.',
+    },
+    {
+      id: 'waifu2x',
+      title: 'Waifu2x (waifu2x-ncnn-vulkan)',
+      desc: 'Fast, conservative 2× NCNN/Vulkan upscaling with gentle denoising.',
+    },
+    {
+      id: 'mpv_shaders',
+      title: 'GPU Shaders (mpv / FFmpeg libplacebo)',
+      desc: 'Near real-time shader scaling (Anime4K / FSRCNNX / ewa_lanczos).',
+    },
+    {
+      id: 'apple_metalfx',
+      title: 'Apple MetalFX / VideoToolbox',
+      desc: 'Native macOS GPU spatial scaler with CoreImage Metal fallback.',
+    },
+  ];
+  const activeScale2kPollers = new Set();
+
+  function closeSourceContextMenu() {
+    if (el.sourceContextMenu) el.sourceContextMenu.classList.add('hidden');
+    state.sourceContextSourceId = null;
+  }
+
+  function openSourceContextMenu(e, src) {
+    if (!el.sourceContextMenu || !src || src.mediaType !== 'video' || !isSourceUsedOnTimeline(src.id)) return;
+    closeA0MenuPopover();
+    closeFxMenuPopover();
+    closeTextMenuPopover();
+    closeVideoClipContextMenu();
+    closeAudioClipContextMenu();
+    closeFxClipContextMenu();
+    closeTextClipContextMenu();
+    state.sourceContextSourceId = src.id;
+    const w = Math.round(Number(src.width) || 0);
+    const h = Math.round(Number(src.height) || 0);
+    const canUp = w > 0 && h > 0 && w < 2560 && h < 1440;
+    const canDown = w > 2560 || h > 1440;
+    const isBusy = Boolean(state.activeScale2kJobs.get(src.id) && ['queued', 'running'].includes(state.activeScale2kJobs.get(src.id).status));
+    if (el.sourceCtxHeader) {
+      el.sourceCtxHeader.textContent = `${src.name} (${w}×${h})`;
+    }
+    if (el.ctxSourceUpscale2kBtn) {
+      el.ctxSourceUpscale2kBtn.classList.toggle('hidden', !canUp);
+      el.ctxSourceUpscale2kBtn.disabled = isBusy;
+    }
+    if (el.ctxSourceDownscale2kBtn) {
+      el.ctxSourceDownscale2kBtn.classList.toggle('hidden', !canDown);
+      el.ctxSourceDownscale2kBtn.disabled = isBusy;
+    }
+    if (el.ctxSourceScaleDivider) {
+      el.ctxSourceScaleDivider.classList.toggle('hidden', !canUp && !canDown);
+    }
+    el.sourceContextMenu.classList.remove('hidden');
+    const menuW = el.sourceContextMenu.offsetWidth || 190;
+    const menuH = el.sourceContextMenu.offsetHeight || 110;
+    el.sourceContextMenu.style.left = `${Math.max(8, Math.min(window.innerWidth - menuW - 8, e.clientX))}px`;
+    el.sourceContextMenu.style.top = `${Math.max(8, Math.min(window.innerHeight - menuH - 8, e.clientY))}px`;
+  }
+
+  function jumpTimelineToSource(sourceId) {
+    if (!state.project || !sourceId) return;
+    const t1 = state.project.tracks?.track1 || [];
+    const firstClip = t1.find((c) => c && c.sourceId === sourceId);
+    if (!firstClip) {
+      showToast('This video is no longer on the Track 1 timeline.', 'warn');
+      return;
+    }
+    if (state.previewSourceId) exitSourcePreviewMode();
+    state.playheadFrame = Math.max(0, Math.round(firstClip.timelineStartFrame || 0));
+    if (el.timelineScroll) {
+      el.timelineScroll.scrollLeft = Math.max(0, state.playheadFrame * state.pxPerFrame - 120);
+    }
+    updatePlayheadUI();
+    syncPreviewAtCurrentFrame();
+    renderAllTimelineClips();
+  }
+
+  function loadRememberedUpscale2kEngine() {
+    try {
+      const saved = String(localStorage.getItem(UPSCALE_2K_ENGINE_STORAGE_KEY) || '').trim();
+      if (UPSCALE_2K_ENGINES_META.some((m) => m.id === saved)) return saved;
+    } catch {}
+    return 'realesrgan';
+  }
+
+  function saveRememberedUpscale2kEngine(eng) {
+    try { localStorage.setItem(UPSCALE_2K_ENGINE_STORAGE_KEY, String(eng || 'realesrgan')); } catch {}
+  }
+
+  function closeUpscale2kModal() {
+    state.upscale2kSourceId = null;
+    if (el.upscale2kModal) el.upscale2kModal.classList.add('hidden');
+  }
+
+  function renderUpscale2kEngines() {
+    if (!el.upscale2kEnginesList) return;
+    const upscalers = state.systemStatus?.upscalers || {};
+    el.upscale2kEnginesList.innerHTML = '';
+    const remembered = state.selectedUpscale2kEngine || loadRememberedUpscale2kEngine();
+    state.selectedUpscale2kEngine = remembered;
+    let selectedAvailable = false;
+
+    for (const meta of UPSCALE_2K_ENGINES_META) {
+      const st = upscalers[meta.id] || { available: false, detail: 'Not installed — configure in Tools Setup' };
+      const avail = Boolean(st.available);
+      const isSelected = state.selectedUpscale2kEngine === meta.id;
+      if (isSelected && avail) selectedAvailable = true;
+
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = `upscale2k-engine-card${isSelected ? ' selected' : ''}${avail ? '' : ' unavailable'}`;
+      card.dataset.upscaleEngine = meta.id;
+      card.disabled = !avail;
+      card.innerHTML = `
+        <div class="upscale2k-engine-main">
+          <div class="upscale2k-engine-title">${escapeHtml(meta.title)}</div>
+          <div class="upscale2k-engine-desc">${escapeHtml(meta.desc)}</div>
+          <div class="upscale2k-engine-detail">${escapeHtml(st.detail || '')}</div>
+        </div>
+        <span class="upscale2k-status-pill ${avail ? 'ready' : 'missing'}">${avail ? 'Ready' : 'Not Installed'}</span>
+      `;
+      card.onclick = () => {
+        if (!avail) return;
+        state.selectedUpscale2kEngine = meta.id;
+        saveRememberedUpscale2kEngine(meta.id);
+        renderUpscale2kEngines();
+      };
+      el.upscale2kEnginesList.appendChild(card);
+    }
+
+    if (el.confirmUpscale2kBtn) {
+      el.confirmUpscale2kBtn.disabled = !selectedAvailable || !state.upscale2kSourceId;
+    }
+  }
+
+  async function openUpscale2kModal(src) {
+    if (!src || !el.upscale2kModal) return;
+    state.upscale2kSourceId = src.id;
+    state.selectedUpscale2kEngine = loadRememberedUpscale2kEngine();
+    const w = Math.round(Number(src.width) || 0);
+    const h = Math.round(Number(src.height) || 0);
+    const sc = Math.min(2560 / Math.max(1, w), 1440 / Math.max(1, h));
+    const tw = Math.min(2560, Math.max(2, Math.round((w * sc) / 2) * 2));
+    const th = Math.min(1440, Math.max(2, Math.round((h * sc) / 2) * 2));
+    if (el.upscale2kSourceInfo) {
+      el.upscale2kSourceInfo.textContent = `${src.name} • ${w}×${h} → ${tw}×${th} (2K) • Original file is kept untouched on disk; project switches to the 2K copy.`;
+    }
+    renderUpscale2kEngines();
+    el.upscale2kModal.classList.remove('hidden');
+    await refreshSystemStatusSnapshot();
+    if (state.upscale2kSourceId === src.id) renderUpscale2kEngines();
+  }
+
+  function syncScale2kStatusBadgeUI() {
+    if (!el.scale2kStatusBadge || !el.scale2kStatusText) return;
+    const jobs = Array.from(state.activeScale2kJobs.values()).filter((j) => j && (j.status === 'queued' || j.status === 'running'));
+    if (jobs.length === 0) {
+      el.scale2kStatusBadge.classList.add('hidden');
+      return;
+    }
+    const active = jobs.find((j) => j.status === 'running') || jobs[0];
+    const pct = Math.max(0, Math.min(99, Math.round(Number(active.percent) || 0)));
+    el.scale2kStatusText.textContent = `2K ${pct}%`;
+    el.scale2kStatusBadge.title = `${active.mode === 'downscale' ? 'Downscaling' : 'Upscaling'} to 2K (${active.engine}) — click to cancel`;
+    el.scale2kStatusBadge.classList.remove('hidden');
+  }
+
+  function pollScale2kJob(projectId, sourceId, jobId) {
+    if (activeScale2kPollers.has(jobId)) return;
+    activeScale2kPollers.add(jobId);
+    (async () => {
+      try {
+        while (state.project && state.project.id === projectId) {
+          await new Promise((r) => setTimeout(r, 600));
+          const data = await apiJson(`/api/projects/${encodeURIComponent(projectId)}/scale-2k/${encodeURIComponent(jobId)}`);
+          const j = data?.job;
+          if (!j) break;
+          state.activeScale2kJobs.set(sourceId, j);
+          syncScale2kStatusBadgeUI();
+          renderSourcesList();
+          if (j.status === 'completed') {
+            state.activeScale2kJobs.delete(sourceId);
+            syncScale2kStatusBadgeUI();
+            if (j.project && state.project && state.project.id === projectId) {
+              state.project = normalizeProjectModel(j.project);
+            }
+            // Clear video slot src so next render loads the new 2K file
+            ['A', 'B'].forEach((slot) => {
+              const st = state.slotState[slot];
+              if (st && st.sourceId === sourceId) {
+                st.streamUrl = null;
+                st.sourceId = null;
+              }
+            });
+            renderSourcesList();
+            renderTimelineAndInspector();
+            syncPreviewAtCurrentFrame();
+            showToast(
+              `${j.mode === 'downscale' ? 'Downscaled' : 'Upscaled'} to ${j.targetWidth}×${j.targetHeight} (2K) — original file kept untouched!`,
+              'success'
+            );
+            // Regenerate 48p or reversed caches automatically if needed
+            const updatedSrc = getSourceById(sourceId);
+            if (updatedSrc && getProjectTargetFps() === 48 && !isSourceNatively48(updatedSrc)) {
+              enqueueSource48(sourceId, getProjectInterpEngine());
+            }
+            const revClips = (state.project?.tracks?.track1 || []).filter((c) => c && c.sourceId === sourceId && c.reversed);
+            if (revClips.length > 0) ensureReversedVideoForClips(revClips);
+            break;
+          }
+          if (j.status === 'failed' || j.status === 'cancelled') {
+            state.activeScale2kJobs.delete(sourceId);
+            syncScale2kStatusBadgeUI();
+            renderSourcesList();
+            if (j.status === 'failed') {
+              showToast(`2K scaling failed: ${j.error || 'Unknown error'}`, 'error');
+            } else {
+              showToast('2K scaling cancelled.', 'info');
+            }
+            break;
+          }
+        }
+      } catch (err) {
+        state.activeScale2kJobs.delete(sourceId);
+        syncScale2kStatusBadgeUI();
+        renderSourcesList();
+        showToast(err.message, 'error');
+      } finally {
+        activeScale2kPollers.delete(jobId);
+      }
+    })();
+  }
+
+  async function startSourceScale2k(sourceId, mode, engine = 'ffmpeg') {
+    if (!state.project || !sourceId) return;
+    const projectId = state.project.id;
+    try {
+      const res = await apiJson(
+        `/api/projects/${encodeURIComponent(projectId)}/sources/${encodeURIComponent(sourceId)}/scale-2k`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode, engine }),
+        }
+      );
+      if (res?.job) {
+        state.activeScale2kJobs.set(sourceId, res.job);
+        syncScale2kStatusBadgeUI();
+        renderSourcesList();
+        showToast(`Started ${mode === 'downscale' ? 'Downscale' : 'Upscale'} to 2K (${engine})...`, 'info');
+        pollScale2kJob(projectId, sourceId, res.job.id);
+      }
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
   function closeVideoClipContextMenu() {
     if (el.videoClipContextMenu) el.videoClipContextMenu.classList.add('hidden');
     state.videoContextClipId = null;
@@ -16857,11 +17172,15 @@
     const wantMatchering = Boolean(opts.matchering);
     const wantRife = Boolean(opts.rife);
     const wantPlugins = Boolean(opts.plugins);
+    const wantRealesrgan = Boolean(opts.realesrgan);
+    const wantRealcugan = Boolean(opts.realcugan);
+    const wantWaifu2x = Boolean(opts.waifu2x);
+    const wantMpv = Boolean(opts.mpv);
     const rawLocalDir = String(localToolsDir || './local_tools').trim() || './local_tools';
     const safeDirQ = shellSingleQuote(rawLocalDir);
     const detectedArch = (hostHw && hostHw.arch) ? String(hostHw.arch).replace(/[^a-zA-Z0-9_-]/g, '') : 'auto';
 
-    if (!wantFfmpeg && !wantDemucs && !wantMatchering && !wantRife && !wantPlugins) {
+    if (!wantFfmpeg && !wantDemucs && !wantMatchering && !wantRife && !wantPlugins && !wantRealesrgan && !wantRealcugan && !wantWaifu2x && !wantMpv) {
       return [
         '#!/usr/bin/env bash',
         '# Select at least one tool checkbox above to generate a macOS setup script.',
@@ -17090,6 +17409,69 @@
       );
     }
 
+    if (wantRealesrgan) {
+      lines.push(
+        '# --- Real-ESRGAN 2K Upscaler (realesrgan-ncnn-vulkan) ---',
+        'TMP_ESR=$(mktemp -d)',
+        'ESR_URL=$(curl -fsSL "https://api.github.com/repos/xinntao/Real-ESRGAN/releases/latest" | python3 -c "import json,sys; d=json.load(sys.stdin); print(next((a[\'browser_download_url\'] for a in d.get(\'assets\',[]) if \'macos\' in a.get(\'name\',\'\').lower() and a.get(\'name\',\'\').lower().endswith(\'.zip\')), \'\'))")',
+        'if [ -n "$ESR_URL" ]; then',
+        '  curl -fSL "$ESR_URL" -o "$TMP_ESR/esr.zip" && ditto -xk "$TMP_ESR/esr.zip" "$TMP_ESR/out"',
+        '  mkdir -p "$LOCAL_TOOLS_DIR/bin/realesrgan"',
+        '  ESR_BIN=$(find "$TMP_ESR/out" -type f -name "realesrgan-ncnn-vulkan" | head -n 1)',
+        '  if [ -n "$ESR_BIN" ]; then cp "$ESR_BIN" "$LOCAL_TOOLS_DIR/bin/realesrgan/" && chmod +x "$LOCAL_TOOLS_DIR/bin/realesrgan/realesrgan-ncnn-vulkan"; fi',
+        '  ESR_MOD=$(find "$TMP_ESR/out" -type d -name "models" | head -n 1)',
+        '  if [ -n "$ESR_MOD" ]; then ditto "$ESR_MOD" "$LOCAL_TOOLS_DIR/bin/realesrgan/models"; fi',
+        'fi',
+        'rm -rf "$TMP_ESR"',
+        ''
+      );
+    }
+
+    if (wantRealcugan) {
+      lines.push(
+        '# --- Real-CUGAN 2K Upscaler (realcugan-ncnn-vulkan) ---',
+        'TMP_CUG=$(mktemp -d)',
+        'CUG_URL=$(curl -fsSL "https://api.github.com/repos/nihui/realcugan-ncnn-vulkan/releases/latest" | python3 -c "import json,sys; d=json.load(sys.stdin); print(next((a[\'browser_download_url\'] for a in d.get(\'assets\',[]) if \'macos\' in a.get(\'name\',\'\').lower() and a.get(\'name\',\'\').lower().endswith(\'.zip\')), \'\'))")',
+        'if [ -n "$CUG_URL" ]; then',
+        '  curl -fSL "$CUG_URL" -o "$TMP_CUG/cug.zip" && ditto -xk "$TMP_CUG/cug.zip" "$TMP_CUG/out"',
+        '  mkdir -p "$LOCAL_TOOLS_DIR/bin/realcugan"',
+        '  CUG_BIN=$(find "$TMP_CUG/out" -type f -name "realcugan-ncnn-vulkan" | head -n 1)',
+        '  if [ -n "$CUG_BIN" ]; then cp "$CUG_BIN" "$LOCAL_TOOLS_DIR/bin/realcugan/" && chmod +x "$LOCAL_TOOLS_DIR/bin/realcugan/realcugan-ncnn-vulkan"; fi',
+        '  find "$TMP_CUG/out" -type d -name "models-*" -exec sh -c \'ditto "$1" "$2/$(basename "$1")"\' _ {} "$LOCAL_TOOLS_DIR/bin/realcugan" \\;',
+        'fi',
+        'rm -rf "$TMP_CUG"',
+        ''
+      );
+    }
+
+    if (wantWaifu2x) {
+      lines.push(
+        '# --- Waifu2x 2K Upscaler (waifu2x-ncnn-vulkan) ---',
+        'TMP_W2X=$(mktemp -d)',
+        'W2X_URL=$(curl -fsSL "https://api.github.com/repos/nihui/waifu2x-ncnn-vulkan/releases/latest" | python3 -c "import json,sys; d=json.load(sys.stdin); print(next((a[\'browser_download_url\'] for a in d.get(\'assets\',[]) if \'macos\' in a.get(\'name\',\'\').lower() and a.get(\'name\',\'\').lower().endswith(\'.zip\')), \'\'))")',
+        'if [ -n "$W2X_URL" ]; then',
+        '  curl -fSL "$W2X_URL" -o "$TMP_W2X/w2x.zip" && ditto -xk "$TMP_W2X/w2x.zip" "$TMP_W2X/out"',
+        '  mkdir -p "$LOCAL_TOOLS_DIR/bin/waifu2x"',
+        '  W2X_BIN=$(find "$TMP_W2X/out" -type f -name "waifu2x-ncnn-vulkan" | head -n 1)',
+        '  if [ -n "$W2X_BIN" ]; then cp "$W2X_BIN" "$LOCAL_TOOLS_DIR/bin/waifu2x/" && chmod +x "$LOCAL_TOOLS_DIR/bin/waifu2x/waifu2x-ncnn-vulkan"; fi',
+        '  find "$TMP_W2X/out" -type d -name "models-*" -exec sh -c \'ditto "$1" "$2/$(basename "$1")"\' _ {} "$LOCAL_TOOLS_DIR/bin/waifu2x" \\;',
+        'fi',
+        'rm -rf "$TMP_W2X"',
+        ''
+      );
+    }
+
+    if (wantMpv) {
+      lines.push(
+        '# --- mpv + GLSL Shaders (Anime4K / FSRCNNX) ---',
+        'mkdir -p "$LOCAL_TOOLS_DIR/shaders"',
+        'if command -v brew >/dev/null 2>&1; then',
+        '  HOMEBREW_NO_AUTO_UPDATE=1 brew install mpv || true',
+        'fi',
+        ''
+      );
+    }
+
     lines.push(
       'xattr -cr "$LOCAL_TOOLS_DIR/bin" 2>/dev/null || true',
       'echo ""',
@@ -17211,6 +17593,46 @@
         accept: '.component,.zip,.dmg',
         hint: `Optional: Drop Universal or ${archTag} .component AU plugins or select ~/Library/Audio/Plug-Ins/Components.`,
       },
+      {
+        id: 'realesrgan',
+        title: 'Real-ESRGAN (2K Upscaler)',
+        required: false,
+        section: 'upscalers',
+        accept: '.zip,.tar,.gz,.tgz,.py,*',
+        hint: 'Optional: realesrgan-ncnn-vulkan binary + sibling models/ folder (realesr-animevideov3 recommended for cartoons).',
+      },
+      {
+        id: 'realcugan',
+        title: 'Real-CUGAN (2K Upscaler)',
+        required: false,
+        section: 'upscalers',
+        accept: '.zip,.tar,.gz,.tgz,.py,*',
+        hint: 'Optional: realcugan-ncnn-vulkan binary + sibling models-pro/ or models-se/ folder.',
+      },
+      {
+        id: 'waifu2x',
+        title: 'Waifu2x (2K Upscaler)',
+        required: false,
+        section: 'upscalers',
+        accept: '.zip,.tar,.gz,.tgz,.py,*',
+        hint: 'Optional: waifu2x-ncnn-vulkan binary + sibling models-cunet/ or models-upconv_7_* folder.',
+      },
+      {
+        id: 'mpv_shaders',
+        title: 'GPU Shaders (mpv / libplacebo)',
+        required: false,
+        section: 'upscalers',
+        accept: '.glsl,.zip,*',
+        hint: 'Optional: Drop Anime4K / FSRCNNX .glsl shaders or register the mpv binary. FFmpeg libplacebo is used automatically when available.',
+      },
+      {
+        id: 'apple_metalfx',
+        title: 'Apple MetalFX / VideoToolbox',
+        required: false,
+        section: 'upscalers',
+        accept: '*',
+        hint: 'macOS only: Native GPU spatial scaler compiled on demand via Xcode Command Line Tools (xcode-select --install).',
+      },
     ];
   }
 
@@ -17320,8 +17742,16 @@
     const tools = reg.tools || {};
     const slotsMeta = getToolSlotsMeta(hw);
     el.toolsSlotsList.innerHTML = '';
+    let addedUpscalerDivider = false;
 
     for (const meta of slotsMeta) {
+      if (meta.section === 'upscalers' && !addedUpscalerDivider) {
+        addedUpscalerDivider = true;
+        const div = document.createElement('div');
+        div.className = 'tools-section-divider';
+        div.innerHTML = '<span class="material-symbols-rounded">auto_awesome</span><span>Video Upscalers (2K)</span>';
+        el.toolsSlotsList.appendChild(div);
+      }
       const entry = tools[meta.id] || {};
       const card = document.createElement('div');
       card.className = 'tool-slot-card';
@@ -17430,6 +17860,10 @@
         matchering: Boolean(el.toolsScriptChkMatchering?.checked),
         rife: Boolean(el.toolsScriptChkRife?.checked),
         plugins: Boolean(el.toolsScriptChkPlugins?.checked),
+        realesrgan: Boolean(el.toolsScriptChkRealesrgan?.checked),
+        realcugan: Boolean(el.toolsScriptChkRealcugan?.checked),
+        waifu2x: Boolean(el.toolsScriptChkWaifu2x?.checked),
+        mpv: Boolean(el.toolsScriptChkMpv?.checked),
       },
       hw,
       localDir
@@ -17449,6 +17883,9 @@
 
   function closeToolsSetupModal() {
     if (el.toolsSetupModal) el.toolsSetupModal.classList.add('hidden');
+    if (el.upscale2kModal && !el.upscale2kModal.classList.contains('hidden')) {
+      refreshSystemStatusSnapshot().then(() => renderUpscale2kEngines());
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -21351,6 +21788,9 @@
       if (state.videoContextClipId && !el.videoClipContextMenu.contains(e.target)) {
         closeVideoClipContextMenu();
       }
+      if (state.sourceContextSourceId && el.sourceContextMenu && !el.sourceContextMenu.contains(e.target)) {
+        closeSourceContextMenu();
+      }
       if (state.audioContextClipId && el.audioClipContextMenu && !el.audioClipContextMenu.contains(e.target)) {
         closeAudioClipContextMenu();
       }
@@ -22362,9 +22802,62 @@
       el.toolsScriptChkMatchering,
       el.toolsScriptChkRife,
       el.toolsScriptChkPlugins,
+      el.toolsScriptChkRealesrgan,
+      el.toolsScriptChkRealcugan,
+      el.toolsScriptChkWaifu2x,
+      el.toolsScriptChkMpv,
     ].forEach((chk) => {
       if (chk) chk.onchange = renderToolsAutoScript;
     });
+    if (el.ctxSourceJumpTimelineBtn) {
+      el.ctxSourceJumpTimelineBtn.onclick = () => {
+        const sid = state.sourceContextSourceId;
+        closeSourceContextMenu();
+        jumpTimelineToSource(sid);
+      };
+    }
+    if (el.ctxSourceUpscale2kBtn) {
+      el.ctxSourceUpscale2kBtn.onclick = () => {
+        const sid = state.sourceContextSourceId;
+        closeSourceContextMenu();
+        const src = getSourceById(sid);
+        if (src) openUpscale2kModal(src);
+      };
+    }
+    if (el.ctxSourceDownscale2kBtn) {
+      el.ctxSourceDownscale2kBtn.onclick = () => {
+        const sid = state.sourceContextSourceId;
+        closeSourceContextMenu();
+        if (sid) startSourceScale2k(sid, 'downscale', 'ffmpeg');
+      };
+    }
+    if (el.closeUpscale2kModalBtn) el.closeUpscale2kModalBtn.onclick = closeUpscale2kModal;
+    if (el.cancelUpscale2kBtn) el.cancelUpscale2kBtn.onclick = closeUpscale2kModal;
+    if (el.upscale2kOpenToolsBtn) {
+      el.upscale2kOpenToolsBtn.onclick = () => openToolsSetupModal();
+    }
+    if (el.confirmUpscale2kBtn) {
+      el.confirmUpscale2kBtn.onclick = () => {
+        const sid = state.upscale2kSourceId;
+        const eng = state.selectedUpscale2kEngine || loadRememberedUpscale2kEngine();
+        closeUpscale2kModal();
+        if (sid) startSourceScale2k(sid, 'upscale', eng);
+      };
+    }
+    if (el.upscale2kModal) {
+      el.upscale2kModal.addEventListener('mousedown', (e) => {
+        if (e.target === el.upscale2kModal) closeUpscale2kModal();
+      });
+    }
+    if (el.scale2kStatusBadge) {
+      el.scale2kStatusBadge.onclick = async () => {
+        const active = Array.from(state.activeScale2kJobs.values()).find((j) => j && (j.status === 'queued' || j.status === 'running'));
+        if (!active || !state.project) return;
+        try {
+          await apiJson(`/api/projects/${encodeURIComponent(state.project.id)}/scale-2k/${encodeURIComponent(active.id)}/cancel`, { method: 'POST' });
+        } catch {}
+      };
+    }
     if (el.copyAutoScriptBtn) {
       el.copyAutoScriptBtn.onclick = async () => {
         const txt = el.toolsAutoScriptPre?.textContent || '';
@@ -22628,16 +23121,21 @@
         closeLutDeleteConfirmPopover();
         return;
       }
-      if (e.key === 'Escape' && (state.a0MenuOpen || state.fxMenuOpen || state.textMenuOpen || state.interpQueueOpen || state.tagPopoverProjectId || state.videoContextClipId || state.audioContextClipId || state.fxContextFilterId || state.activeTextContextId)) {
+      if (e.key === 'Escape' && (state.a0MenuOpen || state.fxMenuOpen || state.textMenuOpen || state.interpQueueOpen || state.tagPopoverProjectId || state.videoContextClipId || state.sourceContextSourceId || state.audioContextClipId || state.fxContextFilterId || state.activeTextContextId)) {
         closeA0MenuPopover();
         closeFxMenuPopover();
         closeTextMenuPopover();
         closeInterpQueuePopover();
         closeProjectTagPopover();
         closeVideoClipContextMenu();
+        closeSourceContextMenu();
         closeAudioClipContextMenu();
         closeFxClipContextMenu();
         closeTextClipContextMenu();
+        return;
+      }
+      if (e.key === 'Escape' && el.upscale2kModal && !el.upscale2kModal.classList.contains('hidden')) {
+        closeUpscale2kModal();
         return;
       }
       if (e.key === 'Escape' && el.cancelExportConfirmModal && !el.cancelExportConfirmModal.classList.contains('hidden')) {

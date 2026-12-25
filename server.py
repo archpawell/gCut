@@ -103,7 +103,11 @@ DEFAULT_EXPORT_CHUNK_MAX_CLIPS = 30
 ZIP_STORED_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.m4a', '.mp3', '.jpg', '.jpeg', '.png', '.webp'}
 GITHUB_REPO_URL = 'https://github.com/archpawell/gCut.git'
 REMOTE_VERSION_URL = 'https://raw.githubusercontent.com/archpawell/gCut/main/version.json'
-TOOL_SLOTS = ('ffmpeg', 'ffprobe', 'demucs', 'matchering', 'vst3_dir', 'au_dir')
+TOOL_SLOTS = (
+    'ffmpeg', 'ffprobe', 'demucs', 'matchering', 'vst3_dir', 'au_dir',
+    'realesrgan', 'realcugan', 'waifu2x', 'mpv_shaders', 'apple_metalfx',
+)
+UPSCALER_SLOTS = ('realesrgan', 'realcugan', 'waifu2x', 'mpv_shaders', 'apple_metalfx')
 TOOL_ARCHIVE_EXTS = {'.zip', '.7z', '.tar', '.gz', '.tgz', '.xz', '.bz2', '.dmg'}
 ALLOWED_MASTER_FORMATS = {'m4a', 'mp3', 'wav'}
 ALLOWED_MASTER_UPLOAD_EXTS = {'.m4a', '.mp3', '.wav', '.mp4', '.mov', '.mkv', '.aac', '.flac', '.ogg'}
@@ -120,6 +124,11 @@ reverse_jobs_lock = threading.Lock()
 reverse_jobs = {}
 reverse_queue = queue.Queue()
 reverse_worker_started = False
+scale2k_jobs_lock = threading.Lock()
+scale2k_jobs = {}
+scale2k_job_runtime = {}
+scale2k_queue = queue.Queue()
+scale2k_worker_started = False
 tool_registry_lock = threading.Lock()
 master_jobs_lock = threading.Lock()
 master_jobs = {}
@@ -286,6 +295,7 @@ def get_local_tools_paths():
         'binDir': os.path.join(root, 'bin'),
         'appsDir': os.path.join(root, 'apps'),
         'pluginsDir': os.path.join(root, 'plugins'),
+        'shadersDir': os.path.join(root, 'shaders'),
         'registryFile': os.path.join(root, 'registry.json'),
     }
 
@@ -786,6 +796,105 @@ def verify_tool_target(tool_id, target_path, host_hw=None):
     if not os.path.isfile(target_path):
         return {'verified': False, 'error': 'Selected tool path is not a binary file'}
 
+    if tool_id in ('realesrgan', 'realcugan', 'waifu2x'):
+        _prepare_mac_executable(target_path)
+        prefix_cmd = [sys.executable, target_path] if target_path.lower().endswith('.py') else [target_path]
+        last_err = ''
+        for flags in (['-h'], ['--help']):
+            try:
+                res = subprocess.run(
+                    prefix_cmd + flags,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=30,
+                    check=False,
+                )
+                out_text = (res.stdout.decode('utf-8', errors='replace') + '\n' + res.stderr.decode('utf-8', errors='replace')).strip()
+                first_line = next((ln.strip() for ln in out_text.splitlines() if ln.strip()), '')
+                if res.returncode in (0, 1, 2, 255) and first_line:
+                    mdir = None
+                    mname = None
+                    if tool_id == 'realesrgan':
+                        mdir, mname, _ = find_realesrgan_model(target_path)
+                    elif tool_id == 'realcugan':
+                        mdir, mname = find_realcugan_model(target_path)
+                    elif tool_id == 'waifu2x':
+                        mdir, mname = find_waifu2x_model(target_path)
+                    ver_txt = '{} (model: {})'.format(first_line[:90], mname) if mname else first_line[:120]
+                    warn_txt = arch_val.get('warning')
+                    if not mdir:
+                        warn_txt = 'Binary verified, but model files (.param/.bin) were not found nearby.'
+                    return {
+                        'verified': True,
+                        'arch': arch_info['arch'],
+                        'rosettaWarning': arch_val['rosettaWarning'],
+                        'warning': warn_txt,
+                        'version': ver_txt,
+                        'modelDir': mdir,
+                        'modelName': mname,
+                        'isAppBundle': False,
+                    }
+                last_err = first_line or 'Exited with code {}'.format(res.returncode)
+            except PermissionError as exc:
+                raise _NeedsManualFallbackError('Permission denied executing {}: {}'.format(target_path, exc))
+            except Exception as exc:
+                last_err = str(exc)
+        return {
+            'verified': False,
+            'arch': arch_info['arch'],
+            'error': 'Verification failed: {}'.format(last_err or 'Unable to run binary'),
+        }
+
+    if tool_id == 'mpv_shaders':
+        if os.path.isdir(target_path):
+            shaders = [f for f in os.listdir(target_path) if f.lower().endswith('.glsl')]
+            if shaders:
+                return {
+                    'verified': True,
+                    'arch': 'universal',
+                    'rosettaWarning': False,
+                    'warning': None,
+                    'version': '{} .glsl shader(s)'.format(len(shaders)),
+                    'isAppBundle': False,
+                }
+            return {'verified': False, 'error': 'No .glsl shader files found in directory.'}
+        if target_path.lower().endswith('.glsl') and os.path.isfile(target_path):
+            return {
+                'verified': True,
+                'arch': 'universal',
+                'rosettaWarning': False,
+                'warning': None,
+                'version': 'GLSL Shader ({})'.format(os.path.basename(target_path)),
+                'isAppBundle': False,
+            }
+        _prepare_mac_executable(target_path)
+        prefix_cmd = [sys.executable, target_path] if target_path.lower().endswith('.py') else [target_path]
+        try:
+            res = subprocess.run(prefix_cmd + ['--version'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=False)
+            out_text = (res.stdout.decode('utf-8', errors='replace') + '\n' + res.stderr.decode('utf-8', errors='replace')).strip()
+            first_line = next((ln.strip() for ln in out_text.splitlines() if ln.strip()), '')
+            if res.returncode == 0 and first_line:
+                return {'verified': True, 'arch': arch_info['arch'], 'rosettaWarning': arch_val['rosettaWarning'], 'warning': arch_val['warning'], 'version': first_line[:120], 'isAppBundle': False}
+        except PermissionError as exc:
+            raise _NeedsManualFallbackError('Permission denied executing {}: {}'.format(target_path, exc))
+        except Exception as exc:
+            return {'verified': False, 'error': str(exc)}
+        return {'verified': False, 'error': 'Verification failed for mpv / shaders target.'}
+
+    if tool_id == 'apple_metalfx':
+        if sys.platform != 'darwin':
+            return {'verified': False, 'arch': arch_info['arch'], 'error': 'Apple MetalFX / VideoToolbox is available on macOS only.'}
+        _prepare_mac_executable(target_path)
+        return {
+            'verified': True,
+            'arch': arch_info['arch'],
+            'rosettaWarning': arch_val['rosettaWarning'],
+            'warning': arch_val['warning'],
+            'version': 'macOS MetalFX / CoreImage Helper',
+            'isAppBundle': False,
+        }
+
     _prepare_mac_executable(target_path)
     flag_sets = [['-version']] if tool_id in ('ffmpeg', 'ffprobe') else [['--help'], ['--version'], ['-h']]
     prefix_cmd = [sys.executable, target_path] if target_path.lower().endswith('.py') else [target_path]
@@ -864,18 +973,467 @@ realesrgan_path = None
 realesrgan_model_dir = None
 realesrgan_model_name = None
 realesrgan_model_scale = 2
+realcugan_path = None
+realcugan_model_dir = None
+realcugan_model_name = None
+waifu2x_path = None
+waifu2x_model_dir = None
+waifu2x_model_name = None
+mpv_path = None
+apple_metalfx_path = None
+_libplacebo_cache = {'path': None, 'supported': False}
+
+APPLE_METALFX_SWIFT_SOURCE = r'''
+import Foundation
+import AVFoundation
+import CoreImage
+import CoreVideo
+import Metal
+#if canImport(MetalFX)
+import MetalFX
+#endif
+
+let args = CommandLine.arguments
+guard args.count >= 5 else {
+    fputs("Usage: gcut-metalfx-upscale <input> <output_mp4> <target_w> <target_h>\n", stderr)
+    exit(2)
+}
+let inUrl = URL(fileURLWithPath: args[1])
+let outUrl = URL(fileURLWithPath: args[2])
+let outW = max(2, (Int(args[3]) ?? 2560) & ~1)
+let outH = max(2, (Int(args[4]) ?? 1440) & ~1)
+try? FileManager.default.removeItem(at: outUrl)
+
+let asset = AVAsset(url: inUrl)
+guard let track = asset.tracks(withMediaType: .video).first else {
+    fputs("No video track found\n", stderr)
+    exit(1)
+}
+let reader = try AVAssetReader(asset: asset)
+let readSettings: [String: Any] = [
+    kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+    kCVPixelBufferMetalCompatibilityKey as String: true,
+]
+let readerOutput = AVAssetReaderTrackOutput(track: track, outputSettings: readSettings)
+readerOutput.alwaysCopiesSampleData = false
+reader.add(readerOutput)
+
+let writer = try AVAssetWriter(outputURL: outUrl, fileType: .mp4)
+let writeSettings: [String: Any] = [
+    AVVideoCodecKey: AVVideoCodecType.h264,
+    AVVideoWidthKey: outW,
+    AVVideoHeightKey: outH,
+    AVVideoCompressionPropertiesKey: [
+        AVVideoAverageBitRateKey: 28_000_000,
+        AVVideoMaxKeyFrameIntervalKey: 12,
+        AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+    ],
+]
+let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: writeSettings)
+writerInput.expectsMediaDataInRealTime = false
+let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+    assetWriterInput: writerInput,
+    sourcePixelBufferAttributes: [
+        kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+        kCVPixelBufferWidthKey as String: outW,
+        kCVPixelBufferHeightKey as String: outH,
+        kCVPixelBufferMetalCompatibilityKey as String: true,
+    ]
+)
+writer.add(writerInput)
+
+guard reader.startReading() else { fputs("Failed reading video\n", stderr); exit(1) }
+guard writer.startWriting() else { fputs("Failed writing video\n", stderr); exit(1) }
+writer.startSession(atSourceTime: .zero)
+
+let device = MTLCreateSystemDefaultDevice()
+let ciCtx = device != nil ? CIContext(mtlDevice: device!) : CIContext()
+let queue = device?.makeCommandQueue()
+var useMetalFx = false
+#if canImport(MetalFX)
+var fxScaler: MTLFXSpatialScaler? = nil
+var texCache: CVMetalTextureCache? = nil
+if #available(macOS 13.0, *), let dev = device {
+    let nat = track.naturalSize.applying(track.preferredTransform)
+    let inW = max(2, Int(abs(nat.width)))
+    let inH = max(2, Int(abs(nat.height)))
+    let desc = MTLFXSpatialScalerDescriptor()
+    desc.inputWidth = inW
+    desc.inputHeight = inH
+    desc.outputWidth = outW
+    desc.outputHeight = outH
+    desc.colorTextureFormat = .bgra8Unorm
+    desc.outputTextureFormat = .bgra8Unorm
+    desc.colorProcessingMode = .perceptual
+    if MTLFXSpatialScalerDescriptor.supportsDevice(dev), let scaler = desc.makeSpatialScaler(device: dev) {
+        fxScaler = scaler
+        CVMetalTextureCacheCreate(nil, nil, dev, nil, &texCache)
+        useMetalFx = (texCache != nil)
+    }
+}
+#endif
+
+let semaphore = DispatchSemaphore(value: 0)
+let workQueue = DispatchQueue(label: "gcut.metalfx")
+let natSize = track.naturalSize.applying(track.preferredTransform)
+let sx = CGFloat(outW) / max(1.0, abs(natSize.width))
+let sy = CGFloat(outH) / max(1.0, abs(natSize.height))
+let scaleFit = min(sx, sy)
+let padX = (CGFloat(outW) - abs(natSize.width) * scaleFit) * 0.5
+let padY = (CGFloat(outH) - abs(natSize.height) * scaleFit) * 0.5
+var frameCount = 0
+
+writerInput.requestMediaDataWhenReady(on: workQueue) {
+    while writerInput.isReadyForMoreMediaData {
+        guard let sample = readerOutput.copyNextSampleBuffer() else {
+            writerInput.markAsFinished()
+            semaphore.signal()
+            return
+        }
+        guard let srcBuf = CMSampleBufferGetImageBuffer(sample) else { continue }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+        guard let pool = adaptor.pixelBufferPool else { continue }
+        var dstBufOpt: CVPixelBuffer? = nil
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dstBufOpt)
+        guard let dstBuf = dstBufOpt else { continue }
+        var encodedByFx = false
+        #if canImport(MetalFX)
+        if #available(macOS 13.0, *), useMetalFx, let scaler = fxScaler, let cache = texCache, let cmdQ = queue {
+            let srcW = CVPixelBufferGetWidth(srcBuf)
+            let srcH = CVPixelBufferGetHeight(srcBuf)
+            var srcTexRef: CVMetalTexture? = nil
+            var dstTexRef: CVMetalTexture? = nil
+            CVMetalTextureCacheCreateTextureFromImage(nil, cache, srcBuf, nil, .bgra8Unorm, srcW, srcH, 0, &srcTexRef)
+            CVMetalTextureCacheCreateTextureFromImage(nil, cache, dstBuf, nil, .bgra8Unorm, outW, outH, 0, &dstTexRef)
+            if let sRef = srcTexRef, let dRef = dstTexRef,
+               let sTex = CVMetalTextureGetTexture(sRef), let dTex = CVMetalTextureGetTexture(dRef),
+               let cmd = cmdQ.makeCommandBuffer() {
+                scaler.colorTexture = sTex
+                scaler.outputTexture = dTex
+                scaler.encode(commandBuffer: cmd)
+                cmd.commit()
+                cmd.waitUntilCompleted()
+                encodedByFx = true
+            }
+        }
+        #endif
+        if !encodedByFx {
+            var ciImg = CIImage(cvPixelBuffer: srcBuf)
+            if let f = CIFilter(name: "CILanczosScaleTransform") {
+                f.setValue(ciImg, forKey: kCIInputImageKey)
+                f.setValue(scaleFit, forKey: kCIInputScaleKey)
+                f.setValue(1.0, forKey: kCIInputAspectRatioKey)
+                if let o = f.outputImage { ciImg = o }
+            }
+            if let s = CIFilter(name: "CISharpenLuminance") {
+                s.setValue(ciImg, forKey: kCIInputImageKey)
+                s.setValue(0.35, forKey: kCIInputSharpnessKey)
+                if let o = s.outputImage { ciImg = o }
+            }
+            ciImg = ciImg.transformed(by: CGAffineTransform(translationX: padX, y: padY))
+            let bg = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: outW, height: outH))
+            ciCtx.render(ciImg.composited(over: bg), to: dstBuf)
+        }
+        adaptor.append(dstBuf, withPresentationTime: pts)
+        frameCount += 1
+        if frameCount % 24 == 0 {
+            fputs("progress_frames=\(frameCount)\n", stderr)
+        }
+    }
+}
+semaphore.wait()
+let finSem = DispatchSemaphore(value: 0)
+writer.finishWriting { finSem.signal() }
+finSem.wait()
+if writer.status != .completed {
+    fputs("Writer failed: \(writer.error?.localizedDescription ?? "unknown")\n", stderr)
+    exit(1)
+}
+'''
+
+
+def _find_ncnn_tool_binary(tool_id, bin_name, env_var=''):
+    if env_var:
+        env_p = str(os.environ.get(env_var) or '').strip()
+        if env_p and os.path.isfile(env_p):
+            return env_p
+    paths = get_local_tools_paths()
+    reg_file = paths['registryFile']
+    try:
+        if os.path.isfile(reg_file):
+            with tool_registry_lock:
+                with open(reg_file, 'r', encoding='utf-8') as f:
+                    reg = json.load(f)
+            entry = ((reg.get('tools') or {}).get(tool_id)) if isinstance(reg, dict) else None
+            if isinstance(entry, dict) and entry.get('path') and os.path.isfile(str(entry['path'])):
+                return str(entry['path'])
+    except Exception:
+        pass
+    names = [bin_name + '.exe', bin_name, bin_name + '.py'] if sys.platform == 'win32' else [bin_name, bin_name + '.py']
+    for base_d in (os.path.join(paths['binDir'], tool_id), paths['binDir'], os.path.join(APP_DIR, 'bin'), APP_DIR):
+        for nm in names:
+            cand = os.path.join(base_d, nm)
+            if os.path.isfile(cand):
+                return cand
+    return find_binary(bin_name)
+
+
+def _find_realcugan_model(bin_path=None):
+    preferred = ('models-pro', 'models-se', 'models-nose')
+    dirs = []
+    if bin_path:
+        rb = os.path.dirname(os.path.realpath(bin_path))
+        b = os.path.dirname(os.path.abspath(bin_path))
+        dirs.extend([rb, b])
+    paths = get_local_tools_paths()
+    dirs.extend([os.path.join(paths['binDir'], 'realcugan'), paths['binDir'], '/opt/homebrew/share/realcugan-ncnn-vulkan'])
+    for d in dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        for sub in preferred:
+            cand = os.path.join(d, sub)
+            if _is_valid_rife_model_dir(cand):
+                return cand, sub
+    return None, None
+
+
+def _find_waifu2x_model(bin_path=None):
+    preferred = ('models-cunet', 'models-upconv_7_anime_style_art_rgb', 'models-upconv_7_photo')
+    dirs = []
+    if bin_path:
+        rb = os.path.dirname(os.path.realpath(bin_path))
+        b = os.path.dirname(os.path.abspath(bin_path))
+        dirs.extend([rb, b])
+    paths = get_local_tools_paths()
+    dirs.extend([os.path.join(paths['binDir'], 'waifu2x'), paths['binDir'], '/opt/homebrew/share/waifu2x-ncnn-vulkan'])
+    for d in dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        for sub in preferred:
+            cand = os.path.join(d, sub)
+            if _is_valid_rife_model_dir(cand):
+                return cand, sub
+    return None, None
+
+
+def _find_mpv_binary():
+    paths = get_local_tools_paths()
+    reg_file = paths['registryFile']
+    try:
+        if os.path.isfile(reg_file):
+            with tool_registry_lock:
+                with open(reg_file, 'r', encoding='utf-8') as f:
+                    reg = json.load(f)
+            entry = ((reg.get('tools') or {}).get('mpv_shaders')) if isinstance(reg, dict) else None
+            if isinstance(entry, dict) and entry.get('path'):
+                ep = str(entry['path'])
+                if os.path.isfile(ep) and not ep.lower().endswith('.glsl'):
+                    return ep
+    except Exception:
+        pass
+    return find_binary('mpv')
+
+
+def _find_mpv_shaders():
+    paths = get_local_tools_paths()
+    dirs = [paths['shadersDir'], os.path.join(get_home_dir(), '.config', 'mpv', 'shaders')]
+    reg_file = paths['registryFile']
+    try:
+        if os.path.isfile(reg_file):
+            with tool_registry_lock:
+                with open(reg_file, 'r', encoding='utf-8') as f:
+                    reg = json.load(f)
+            entry = ((reg.get('tools') or {}).get('mpv_shaders')) if isinstance(reg, dict) else None
+            if isinstance(entry, dict) and entry.get('path'):
+                ep = str(entry['path'])
+                if os.path.isfile(ep) and ep.lower().endswith('.glsl'):
+                    return [ep]
+                if os.path.isdir(ep):
+                    dirs.insert(0, ep)
+    except Exception:
+        pass
+    found = []
+    for d in dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        for fn in sorted(os.listdir(d)):
+            if fn.lower().endswith('.glsl'):
+                found.append(os.path.join(d, fn))
+    return found
+
+
+def _ffmpeg_has_libplacebo():
+    if not ffmpeg_path:
+        return False
+    if _libplacebo_cache['path'] == ffmpeg_path:
+        return bool(_libplacebo_cache['supported'])
+    supported = False
+    try:
+        res = subprocess.run(
+            [ffmpeg_path, '-hide_banner', '-filters'],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        out = res.stdout.decode('utf-8', errors='replace')
+        supported = bool(re.search(r'\blibplacebo\b', out))
+    except Exception:
+        supported = False
+    _libplacebo_cache['path'] = ffmpeg_path
+    _libplacebo_cache['supported'] = supported
+    return supported
+
+
+def _get_apple_metalfx_bin_path():
+    return os.path.join(get_local_tools_paths()['binDir'], 'gcut-metalfx-upscale')
+
+
+def _find_apple_metalfx_binary():
+    if sys.platform != 'darwin':
+        return None
+    cand = _get_apple_metalfx_bin_path()
+    if os.path.isfile(cand):
+        return cand
+    return None
+
+
+def _ensure_apple_metalfx_binary():
+    if sys.platform != 'darwin':
+        raise RuntimeError('Apple MetalFX / VideoToolbox upscaler is available on macOS only.')
+    bin_p = _get_apple_metalfx_bin_path()
+    if os.path.isfile(bin_p) and os.access(bin_p, os.X_OK):
+        return bin_p
+    swiftc = shutil.which('swiftc')
+    if not swiftc:
+        raise RuntimeError('Xcode Command Line Tools (swiftc) not found. Install via: xcode-select --install')
+    paths = get_local_tools_paths()
+    os.makedirs(paths['binDir'], exist_ok=True)
+    swift_src = os.path.join(paths['binDir'], 'gcut-metalfx-upscale.swift')
+    with open(swift_src, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(APPLE_METALFX_SWIFT_SOURCE.lstrip())
+    res = subprocess.run(
+        [swiftc, '-O', swift_src, '-o', bin_p],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=180,
+        check=False,
+    )
+    if res.returncode != 0 or not os.path.isfile(bin_p):
+        err_txt = (res.stderr or res.stdout).decode('utf-8', errors='replace').strip()
+        raise RuntimeError('Failed compiling MetalFX helper: {}'.format(err_txt[:400] or 'swiftc failed'))
+    os.chmod(bin_p, 0o755)
+    refresh_tool_binaries(reprobe_hw=False)
+    return bin_p
+
+
+def build_upscalers_snapshot():
+    shaders = _find_mpv_shaders()
+    has_placebo = _ffmpeg_has_libplacebo()
+    has_mpv = bool(mpv_path)
+    mpv_avail = bool(has_placebo or has_mpv)
+    if has_placebo and shaders:
+        mpv_detail = 'FFmpeg libplacebo + {} shader(s)'.format(len(shaders))
+    elif has_placebo:
+        mpv_detail = 'FFmpeg libplacebo (ewa_lanczos)'
+    elif has_mpv and shaders:
+        mpv_detail = 'mpv + {} shader(s)'.format(len(shaders))
+    elif has_mpv:
+        mpv_detail = 'mpv detected (add .glsl shaders optionally)'
+    else:
+        mpv_detail = 'Install mpv or FFmpeg with libplacebo'
+
+    swiftc_path = shutil.which('swiftc') if sys.platform == 'darwin' else None
+    mfx_avail = bool(sys.platform == 'darwin' and (apple_metalfx_path or swiftc_path))
+    if sys.platform != 'darwin':
+        mfx_detail = 'macOS only (Apple MetalFX / VideoToolbox)'
+    elif apple_metalfx_path:
+        mfx_detail = 'Native MetalFX helper ready'
+    elif swiftc_path:
+        mfx_detail = 'Ready to build via swiftc on first run'
+    else:
+        mfx_detail = 'Requires Xcode CLT (xcode-select --install)'
+
+    return {
+        'realesrgan': {
+            'id': 'realesrgan',
+            'available': bool(realesrgan_path and realesrgan_model_dir),
+            'path': realesrgan_path,
+            'modelDir': realesrgan_model_dir,
+            'modelName': realesrgan_model_name,
+            'detail': (
+                'Ready ({})'.format(realesrgan_model_name)
+                if (realesrgan_path and realesrgan_model_dir)
+                else ('Binary found — missing model files' if realesrgan_path else 'Not installed — configure in Tools Setup')
+            ),
+        },
+        'realcugan': {
+            'id': 'realcugan',
+            'available': bool(realcugan_path and realcugan_model_dir),
+            'path': realcugan_path,
+            'modelDir': realcugan_model_dir,
+            'modelName': realcugan_model_name,
+            'detail': (
+                'Ready ({})'.format(realcugan_model_name)
+                if (realcugan_path and realcugan_model_dir)
+                else ('Binary found — missing model files' if realcugan_path else 'Not installed — configure in Tools Setup')
+            ),
+        },
+        'waifu2x': {
+            'id': 'waifu2x',
+            'available': bool(waifu2x_path and waifu2x_model_dir),
+            'path': waifu2x_path,
+            'modelDir': waifu2x_model_dir,
+            'modelName': waifu2x_model_name,
+            'detail': (
+                'Ready ({})'.format(waifu2x_model_name)
+                if (waifu2x_path and waifu2x_model_dir)
+                else ('Binary found — missing model files' if waifu2x_path else 'Not installed — configure in Tools Setup')
+            ),
+        },
+        'mpv_shaders': {
+            'id': 'mpv_shaders',
+            'available': mpv_avail,
+            'path': mpv_path or (ffmpeg_path if has_placebo else None),
+            'modelDir': get_local_tools_paths()['shadersDir'] if shaders else None,
+            'modelName': os.path.basename(shaders[0]) if shaders else ('libplacebo' if has_placebo else None),
+            'detail': mpv_detail,
+        },
+        'apple_metalfx': {
+            'id': 'apple_metalfx',
+            'available': mfx_avail,
+            'path': apple_metalfx_path or swiftc_path,
+            'modelDir': None,
+            'modelName': 'MetalFX / CoreImage' if mfx_avail else None,
+            'detail': mfx_detail,
+        },
+    }
 
 
 def refresh_tool_binaries(reprobe_hw=False):
     global ffmpeg_path, ffprobe_path, rife_path, rife_model_dir
     global realesrgan_path, realesrgan_model_dir, realesrgan_model_name, realesrgan_model_scale
+    global realcugan_path, realcugan_model_dir, realcugan_model_name
+    global waifu2x_path, waifu2x_model_dir, waifu2x_model_name
+    global mpv_path, apple_metalfx_path
     prev_ffmpeg = ffmpeg_path
     ffmpeg_path = find_binary('ffmpeg')
     ffprobe_path = find_binary('ffprobe')
     rife_path = find_rife_binary()
     rife_model_dir = find_rife_model_dir(rife_path)
-    realesrgan_path = find_realesrgan_binary()
+    realesrgan_path = _find_ncnn_tool_binary('realesrgan', 'realesrgan-ncnn-vulkan', 'GCUT_REALESRGAN_PATH')
     realesrgan_model_dir, realesrgan_model_name, realesrgan_model_scale = find_realesrgan_model(realesrgan_path)
+    realcugan_path = _find_ncnn_tool_binary('realcugan', 'realcugan-ncnn-vulkan', 'GCUT_REALCUGAN_PATH')
+    realcugan_model_dir, realcugan_model_name = _find_realcugan_model(realcugan_path)
+    waifu2x_path = _find_ncnn_tool_binary('waifu2x', 'waifu2x-ncnn-vulkan', 'GCUT_WAIFU2X_PATH')
+    waifu2x_model_dir, waifu2x_model_name = _find_waifu2x_model(waifu2x_path)
+    mpv_path = _find_mpv_binary()
+    apple_metalfx_path = _find_apple_metalfx_binary()
+    if ffmpeg_path != prev_ffmpeg:
+        _libplacebo_cache['path'] = None
+        _libplacebo_cache['supported'] = False
     if reprobe_hw and ffmpeg_path and ffmpeg_path != prev_ffmpeg:
         probe_hardware_encoders()
 
@@ -937,6 +1495,53 @@ def _detect_default_tool_entry(tool_id, host_hw):
                     'verified': True,
                     'registeredAt': None,
                 }
+    if tool_id in ('realesrgan', 'realcugan', 'waifu2x'):
+        snap = build_upscalers_snapshot().get(tool_id) or {}
+        if snap.get('path'):
+            ainfo = inspect_binary_arch(snap['path'])
+            aval = validate_arch_for_host(ainfo, host_hw)
+            return {
+                'tool': tool_id,
+                'path': snap['path'],
+                'source': 'local_tools' if os.path.abspath(snap['path']).startswith(get_local_tools_paths()['root'] + os.sep) else 'system',
+                'arch': ainfo['arch'],
+                'rosettaWarning': aval.get('rosettaWarning', False),
+                'warning': None if snap.get('available') else snap.get('detail'),
+                'version': snap.get('detail') or 'Detected on host',
+                'verified': bool(snap.get('available') and aval['compatible']),
+                'registeredAt': None,
+            }
+        return None
+    if tool_id == 'mpv_shaders':
+        snap = build_upscalers_snapshot().get('mpv_shaders') or {}
+        if snap.get('available'):
+            return {
+                'tool': tool_id,
+                'path': snap.get('path'),
+                'source': 'system',
+                'arch': host_hw.get('arch', 'unknown'),
+                'rosettaWarning': False,
+                'warning': None,
+                'version': snap.get('detail'),
+                'verified': True,
+                'registeredAt': None,
+            }
+        return None
+    if tool_id == 'apple_metalfx':
+        snap = build_upscalers_snapshot().get('apple_metalfx') or {}
+        if snap.get('available'):
+            return {
+                'tool': tool_id,
+                'path': snap.get('path'),
+                'source': 'system',
+                'arch': host_hw.get('arch', 'unknown'),
+                'rosettaWarning': False,
+                'warning': None,
+                'version': snap.get('detail'),
+                'verified': True,
+                'registeredAt': None,
+            }
+        return None
     return None
 
 
@@ -1168,6 +1773,22 @@ def _pick_tool_artifact(tool_id, files, bundles):
         return [b for b in bundles if b.lower().endswith('.vst3')]
     if tool_id == 'au_dir':
         return [b for b in bundles if b.lower().endswith('.component')]
+    if tool_id == 'realesrgan':
+        return next((f for f in files if match_name(f, {'realesrgan-ncnn-vulkan', 'realesrgan-ncnn-vulkan.py'})), None) or (files[0] if len(files) == 1 else None)
+    if tool_id == 'realcugan':
+        return next((f for f in files if match_name(f, {'realcugan-ncnn-vulkan', 'realcugan-ncnn-vulkan.py'})), None) or (files[0] if len(files) == 1 else None)
+    if tool_id == 'waifu2x':
+        return next((f for f in files if match_name(f, {'waifu2x-ncnn-vulkan', 'waifu2x-ncnn-vulkan.py'})), None) or (files[0] if len(files) == 1 else None)
+    if tool_id == 'mpv_shaders':
+        mpv_hit = next((f for f in files if match_name(f, {'mpv'})), None)
+        if mpv_hit:
+            return mpv_hit
+        glsl_hit = next((f for f in files if f.lower().endswith('.glsl')), None)
+        if glsl_hit:
+            return glsl_hit
+        return files[0] if len(files) == 1 else None
+    if tool_id == 'apple_metalfx':
+        return next((f for f in files if match_name(f, {'gcut-metalfx-upscale'})), None) or (files[0] if len(files) == 1 else None)
     return None
 
 
@@ -1176,6 +1797,7 @@ def _install_tool_artifact(tool_id, artifact_path, orig_filename=''):
     os.makedirs(paths['binDir'], exist_ok=True)
     os.makedirs(paths['appsDir'], exist_ok=True)
     os.makedirs(paths['pluginsDir'], exist_ok=True)
+    os.makedirs(paths['shadersDir'], exist_ok=True)
 
     if os.path.isdir(artifact_path):
         leaf = os.path.basename(artifact_path.rstrip('/\\'))
@@ -1183,6 +1805,8 @@ def _install_tool_artifact(tool_id, artifact_path, orig_filename=''):
             dest_root = os.path.join(paths['pluginsDir'], 'vst3' if tool_id == 'vst3_dir' else 'au')
             os.makedirs(dest_root, exist_ok=True)
             dest = os.path.join(dest_root, leaf)
+        elif tool_id == 'mpv_shaders':
+            dest = os.path.join(paths['shadersDir'], leaf)
         else:
             dest = os.path.join(paths['appsDir'], leaf)
         if os.path.abspath(artifact_path) != os.path.abspath(dest):
@@ -1194,6 +1818,32 @@ def _install_tool_artifact(tool_id, artifact_path, orig_filename=''):
 
     leaf_name = os.path.basename(artifact_path)
     low = leaf_name.lower()
+    if tool_id in ('realesrgan', 'realcugan', 'waifu2x'):
+        tool_dir = os.path.join(paths['binDir'], tool_id)
+        os.makedirs(tool_dir, exist_ok=True)
+        dest = os.path.join(tool_dir, leaf_name)
+        if os.path.abspath(artifact_path) != os.path.abspath(dest):
+            shutil.copy2(artifact_path, dest)
+        src_parent = os.path.dirname(os.path.abspath(artifact_path))
+        if os.path.isdir(src_parent) and os.path.abspath(src_parent) != os.path.abspath(tool_dir):
+            try:
+                for entry in os.scandir(src_parent):
+                    if entry.is_dir(follow_symlinks=False) and entry.name.lower().startswith('model'):
+                        m_dst = os.path.join(tool_dir, entry.name)
+                        if os.path.exists(m_dst):
+                            shutil.rmtree(m_dst, ignore_errors=True)
+                        copy_dir_recursive(entry.path, m_dst)
+            except Exception:
+                pass
+        _prepare_mac_executable(dest)
+        return dest
+
+    if tool_id == 'mpv_shaders' and low.endswith('.glsl'):
+        dest = os.path.join(paths['shadersDir'], sanitize_filename_component(leaf_name).strip() or 'shader.glsl')
+        if os.path.abspath(artifact_path) != os.path.abspath(dest):
+            shutil.copy2(artifact_path, dest)
+        return dest
+
     if tool_id in ('ffmpeg', 'ffprobe'):
         ext = '.exe' if (low.endswith('.exe') or (sys.platform == 'win32' and '.exe' in (orig_filename or '').lower())) else ''
         target_name = tool_id + ext
@@ -1424,6 +2074,8 @@ def _is_stashed_local_tool_relpath(rel_path):
         or low.startswith('models/')
         or low.startswith('rife')
         or low.startswith('realesrgan')
+        or low.startswith('realcugan')
+        or low.startswith('waifu2x')
     )
 
 
@@ -5803,10 +6455,17 @@ def _build_segment_ffmpeg_spec(
         orig_dur = clip.get('origDurationFrames') or clip['durationFrames']
         full_dur_out = orig_dur * fps_mult
         tail_pad = ((int(math.ceil(1.0 / clip['speed'])) + 1) if clip['speed'] < 1.0 else 1) * fps_mult
+        clip_src_w = int(to_number((clip.get('source') or {}).get('width'), 0))
+        clip_src_h = int(to_number((clip.get('source') or {}).get('height'), 0))
+        scale_parts = []
+        if not (clip_src_w == out_w and clip_src_h == out_h):
+            scale_parts = [
+                'scale={}:{}:flags=lanczos:force_original_aspect_ratio=decrease'.format(out_w, out_h),
+                'pad={}:{}:(ow-iw)/2:(oh-ih)/2:black'.format(out_w, out_h),
+            ]
         parts.extend([
             'fps={}'.format(out_fps),
-            'scale={}:{}:flags=lanczos:force_original_aspect_ratio=decrease'.format(out_w, out_h),
-            'pad={}:{}:(ow-iw)/2:(oh-ih)/2:black'.format(out_w, out_h),
+        ] + scale_parts + [
             'setsar=1',
             'format=yuv420p',
             'tpad=stop_mode=clone:stop={}'.format(tail_pad),
@@ -9416,6 +10075,505 @@ def _enqueue_source_reverse(paths_obj, source, variant='orig', engine=None):
 
 
 # ---------------------------------------------------------------------------
+# 2K Video Upscale / Downscale Pipeline (Non-Destructive Source Replacement)
+# ---------------------------------------------------------------------------
+
+SCALE2K_W = 2560
+SCALE2K_H = 1440
+ALLOWED_SCALE2K_ENGINES = ('realesrgan', 'realcugan', 'waifu2x', 'mpv_shaders', 'apple_metalfx', 'ffmpeg')
+
+
+def _compute_2k_target_dims(w, h):
+    sw = max(2, int(to_number(w, 1920)))
+    sh = max(2, int(to_number(h, 1080)))
+    scale = min(float(SCALE2K_W) / float(sw), float(SCALE2K_H) / float(sh))
+    tw = max(2, (js_round(sw * scale) // 2) * 2)
+    th = max(2, (js_round(sh * scale) // 2) * 2)
+    return min(SCALE2K_W, tw), min(SCALE2K_H, th)
+
+
+def _run_ffmpeg_monitored_scale2k(job_id, ffmpeg_args, cancel_event, on_time_cb=None):
+    stderr_tail = ''
+    proc = subprocess.Popen(
+        [ffmpeg_path] + list(ffmpeg_args),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    with scale2k_jobs_lock:
+        rt = scale2k_job_runtime.get(job_id)
+        if rt is not None:
+            rt['proc'] = proc
+    if cancel_event is not None and cancel_event.is_set():
+        _terminate_process_gracefully(proc)
+    carry = ''
+    try:
+        while True:
+            chunk = proc.stderr.read(4096) if proc.stderr else b''
+            if not chunk:
+                break
+            txt = chunk.decode('utf-8', errors='replace')
+            stderr_tail = (stderr_tail + txt)[-6000:]
+            lines = re.split(r'[\r\n]+', carry + txt)
+            carry = lines.pop() if lines else ''
+            if on_time_cb:
+                for ln in lines:
+                    t = parse_ffmpeg_time_to_seconds(ln)
+                    if t is not None:
+                        on_time_cb(t)
+        proc.wait()
+        if carry and on_time_cb:
+            t = parse_ffmpeg_time_to_seconds(carry)
+            if t is not None:
+                on_time_cb(t)
+        return proc.returncode, stderr_tail
+    finally:
+        with scale2k_jobs_lock:
+            rt = scale2k_job_runtime.get(job_id)
+            if rt is not None and rt.get('proc') is proc:
+                rt['proc'] = None
+
+
+def _run_cancellable_scale2k_cmd(cmd, timeout_sec, cancel_event, job_id):
+    if cancel_event is not None and cancel_event.is_set():
+        raise _ExportCancelledError('2K scaling cancelled by user')
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    with scale2k_jobs_lock:
+        rt = scale2k_job_runtime.get(job_id)
+        if rt is not None:
+            rt['proc'] = proc
+    if cancel_event is not None and cancel_event.is_set():
+        _terminate_process_gracefully(proc)
+    try:
+        out, err = proc.communicate(timeout=timeout_sec)
+        if cancel_event is not None and cancel_event.is_set():
+            raise _ExportCancelledError('2K scaling cancelled by user')
+        return proc.returncode, out.decode('utf-8', errors='replace'), err.decode('utf-8', errors='replace')
+    except subprocess.TimeoutExpired:
+        _terminate_process_gracefully(proc)
+        raise RuntimeError('Upscaler timed out')
+    finally:
+        with scale2k_jobs_lock:
+            rt = scale2k_job_runtime.get(job_id)
+            if rt is not None and rt.get('proc') is proc:
+                rt['proc'] = None
+
+
+def _run_scale2k_ffmpeg_downscale(src_path, tmp_out, tw, th, info, cancel_event, job_id, progress_cb):
+    dur = max(0.05, float(info.get('durationSec') or 1.0))
+    args = [
+        '-y', '-hide_banner',
+        '-i', src_path,
+        '-vf', 'scale={}:{}:flags=lanczos+accurate_rnd,setsar=1,format=yuv420p'.format(tw, th),
+        '-c:v', 'libx264', '-preset', 'medium', '-crf', '12', '-g', '12',
+        '-pix_fmt', 'yuv420p',
+    ]
+    args.extend(['-c:a', 'copy'] if info.get('hasAudio') else ['-an'])
+    args.extend(['-movflags', '+faststart', tmp_out])
+    code, stderr_tail = _run_ffmpeg_monitored_scale2k(job_id, args, cancel_event, on_time_cb=lambda s: progress_cb(min(98, max(2, js_round((s / dur) * 96.0)))))
+    if code != 0 and info.get('hasAudio'):
+        args_re = [
+            '-y', '-hide_banner', '-i', src_path,
+            '-vf', 'scale={}:{}:flags=lanczos+accurate_rnd,setsar=1,format=yuv420p'.format(tw, th),
+            '-c:v', 'libx264', '-preset', 'medium', '-crf', '12', '-g', '12', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-b:a', '256k', '-ar', str(SAMPLE_RATE), '-ac', '2',
+            '-movflags', '+faststart', tmp_out,
+        ]
+        code, stderr_tail = _run_ffmpeg_monitored_scale2k(job_id, args_re, cancel_event, on_time_cb=lambda s: progress_cb(min(98, max(2, js_round((s / dur) * 96.0)))))
+    if code != 0 or not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) == 0:
+        raise RuntimeError(stderr_tail.strip()[-400:] or 'FFmpeg 2K downscale failed')
+
+
+def _run_scale2k_ncnn_video(src_path, tmp_out, tw, th, info, engine, cancel_event, job_id, progress_cb):
+    snap = build_upscalers_snapshot().get(engine) or {}
+    bin_path = snap.get('path')
+    model_dir = snap.get('modelDir')
+    model_name = snap.get('modelName')
+    if not bin_path or not os.path.isfile(bin_path) or not model_dir:
+        raise RuntimeError('{} binary or model files are not configured in Mastering Tools Setup.'.format(engine))
+
+    fps = float(info.get('sourceFps') or 24.0)
+    dur = max(0.05, float(info.get('durationSec') or 1.0))
+    total_frames = max(1, int(info.get('totalFrames') or js_round(dur * fps)))
+    chunk_size = 72
+    work_dir = tempfile.mkdtemp(prefix='gcut_2k_{}_'.format(engine))
+    chunk_paths = []
+    try:
+        a_frame = 0
+        chunk_idx = 0
+        while a_frame < total_frames:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _ExportCancelledError('2K scaling cancelled by user')
+            b_frame = min(total_frames, a_frame + chunk_size)
+            in_dir = os.path.join(work_dir, 'in_{}'.format(chunk_idx))
+            out_dir = os.path.join(work_dir, 'out_{}'.format(chunk_idx))
+            os.makedirs(in_dir, exist_ok=True)
+            os.makedirs(out_dir, exist_ok=True)
+
+            ext_cmd = [
+                ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+                '-i', src_path,
+                '-vf', 'select=between(n\\,{}\\,{}),setpts=N/FRAME_RATE/TB'.format(a_frame, b_frame - 1),
+                '-vsync', '0',
+                os.path.join(in_dir, '%08d.png'),
+            ]
+            rc, _o, e = _run_cancellable_scale2k_cmd(ext_cmd, 300, cancel_event, job_id)
+            in_pngs = sorted(f for f in os.listdir(in_dir) if f.lower().endswith('.png'))
+            if rc != 0 or not in_pngs:
+                raise RuntimeError('Failed extracting frames for 2K upscale: {}'.format(e[:300]))
+
+            prefix = [sys.executable, bin_path] if bin_path.lower().endswith('.py') else [bin_path]
+            if engine == 'realesrgan':
+                up_scale = '4' if 'x4' in str(model_name or '') else '2'
+                ncnn_cmd = prefix + ['-i', in_dir, '-o', out_dir, '-m', model_dir, '-n', model_name or 'realesr-animevideov3', '-s', up_scale, '-f', 'png']
+            elif engine == 'realcugan':
+                ncnn_cmd = prefix + ['-i', in_dir, '-o', out_dir, '-s', '2', '-n', '-1', '-m', model_dir, '-f', 'png']
+            else:
+                ncnn_cmd = prefix + ['-i', in_dir, '-o', out_dir, '-s', '2', '-n', '1', '-m', model_dir, '-f', 'png']
+
+            rc, _o, e = _run_cancellable_scale2k_cmd(ncnn_cmd, 1800, cancel_event, job_id)
+            out_pngs = sorted(f for f in os.listdir(out_dir) if f.lower().endswith('.png'))
+            if rc != 0 or not out_pngs:
+                raise RuntimeError('{} failed: {}'.format(engine, (e or _o)[:350]))
+
+            chunk_mp4 = os.path.join(work_dir, 'chunk_{:05d}.mp4'.format(chunk_idx))
+            enc_cmd = [
+                ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+                '-framerate', '{:.6f}'.format(fps),
+                '-i', os.path.join(out_dir, '%08d.png'),
+                '-vf', 'scale={}:{}:flags=lanczos+accurate_rnd,setsar=1,format=yuv420p'.format(tw, th),
+                '-c:v', 'libx264', '-preset', 'medium', '-crf', '12', '-g', '12',
+                '-pix_fmt', 'yuv420p',
+                chunk_mp4,
+            ]
+            rc, _o, e = _run_cancellable_scale2k_cmd(enc_cmd, 600, cancel_event, job_id)
+            if rc != 0 or not os.path.isfile(chunk_mp4):
+                raise RuntimeError('Failed encoding upscaled chunk: {}'.format(e[:300]))
+            chunk_paths.append(chunk_mp4)
+            shutil.rmtree(in_dir, ignore_errors=True)
+            shutil.rmtree(out_dir, ignore_errors=True)
+            progress_cb(min(92, 5 + js_round((b_frame / float(total_frames)) * 87.0)))
+            chunk_idx += 1
+            a_frame = b_frame
+
+        concat_txt = os.path.join(work_dir, 'chunks.txt')
+        with open(concat_txt, 'w', encoding='utf-8', newline='\n') as f:
+            for cp in chunk_paths:
+                f.write(_format_ffmpeg_concat_line(cp))
+        mux_cmd = [ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', concat_txt]
+        if info.get('hasAudio'):
+            mux_cmd.extend(['-i', src_path, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'copy'])
+        else:
+            mux_cmd.extend(['-map', '0:v:0', '-c:v', 'copy', '-an'])
+        mux_cmd.extend(['-movflags', '+faststart', tmp_out])
+        rc, _o, e = _run_cancellable_scale2k_cmd(mux_cmd, 600, cancel_event, job_id)
+        if (rc != 0 or not os.path.isfile(tmp_out)) and info.get('hasAudio'):
+            mux_re = [
+                ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+                '-f', 'concat', '-safe', '0', '-i', concat_txt,
+                '-i', src_path, '-map', '0:v:0', '-map', '1:a:0',
+                '-c:v', 'copy', '-c:a', 'aac', '-b:a', '256k', '-ar', str(SAMPLE_RATE), '-ac', '2',
+                '-movflags', '+faststart', tmp_out,
+            ]
+            rc, _o, e = _run_cancellable_scale2k_cmd(mux_re, 600, cancel_event, job_id)
+        if rc != 0 or not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) == 0:
+            raise RuntimeError('Failed muxing upscaled 2K video: {}'.format(e[:300]))
+        progress_cb(99)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _run_scale2k_mpv_shaders(src_path, tmp_out, tw, th, info, cancel_event, job_id, progress_cb):
+    shaders = _find_mpv_shaders()
+    dur = max(0.05, float(info.get('durationSec') or 1.0))
+    if _ffmpeg_has_libplacebo():
+        lp = 'libplacebo=w={}:h={}:upscaler=ewa_lanczos'.format(tw, th)
+        if shaders:
+            esc = shaders[0].replace('\\', '/').replace(':', '\\:').replace("'", "\\'")
+            lp += ":custom_shader_path='{}'".format(esc)
+        args = [
+            '-y', '-hide_banner', '-i', src_path,
+            '-vf', '{},setsar=1,format=yuv420p'.format(lp),
+            '-c:v', 'libx264', '-preset', 'medium', '-crf', '12', '-g', '12', '-pix_fmt', 'yuv420p',
+        ]
+        args.extend(['-c:a', 'aac', '-b:a', '256k', '-ar', str(SAMPLE_RATE), '-ac', '2'] if info.get('hasAudio') else ['-an'])
+        args.extend(['-movflags', '+faststart', tmp_out])
+        code, stderr_tail = _run_ffmpeg_monitored_scale2k(job_id, args, cancel_event, on_time_cb=lambda s: progress_cb(min(98, max(2, js_round((s / dur) * 96.0)))))
+        if code != 0 or not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) == 0:
+            raise RuntimeError(stderr_tail.strip()[-400:] or 'FFmpeg libplacebo upscale failed')
+        return
+    if mpv_path:
+        work_dir = tempfile.mkdtemp(prefix='gcut_mpv2k_')
+        tmp_vid = os.path.join(work_dir, 'out.mp4')
+        try:
+            cmd = [
+                mpv_path, '--no-config', '--no-audio', '--vo=gpu',
+                '--vf=scale={}:{}'.format(tw, th),
+                '--ovc=libx264', '--ovcopts=crf=12,g=12,pix_fmt=yuv420p',
+                '--o=' + tmp_vid, src_path,
+            ]
+            if shaders:
+                cmd.insert(3, '--glsl-shaders=' + ':'.join(shaders))
+            rc, _o, e = _run_cancellable_scale2k_cmd(cmd, 1800, cancel_event, job_id)
+            if rc != 0 or not os.path.isfile(tmp_vid):
+                raise RuntimeError('mpv shader upscale failed: {}'.format(e[:350]))
+            mux_cmd = [ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error', '-i', tmp_vid]
+            if info.get('hasAudio'):
+                mux_cmd.extend(['-i', src_path, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '256k'])
+            else:
+                mux_cmd.extend(['-map', '0:v:0', '-c:v', 'copy', '-an'])
+            mux_cmd.extend(['-movflags', '+faststart', tmp_out])
+            rc, _o, e = _run_cancellable_scale2k_cmd(mux_cmd, 600, cancel_event, job_id)
+            if rc != 0 or not os.path.isfile(tmp_out):
+                raise RuntimeError('Failed muxing mpv 2K output: {}'.format(e[:300]))
+            progress_cb(99)
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        return
+    raise RuntimeError('Neither FFmpeg libplacebo nor mpv is available.')
+
+
+def _run_scale2k_apple_metalfx(src_path, tmp_out, tw, th, info, cancel_event, job_id, progress_cb):
+    bin_p = _ensure_apple_metalfx_binary()
+    work_dir = tempfile.mkdtemp(prefix='gcut_mfx_')
+    tmp_vid = os.path.join(work_dir, 'out.mp4')
+    try:
+        progress_cb(10)
+        rc, _o, e = _run_cancellable_scale2k_cmd([bin_p, src_path, tmp_vid, str(tw), str(th)], 1800, cancel_event, job_id)
+        if rc != 0 or not os.path.isfile(tmp_vid):
+            raise RuntimeError('Apple MetalFX upscale failed: {}'.format(e[:350]))
+        progress_cb(92)
+        mux_cmd = [ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error', '-i', tmp_vid]
+        if info.get('hasAudio'):
+            mux_cmd.extend(['-i', src_path, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '256k'])
+        else:
+            mux_cmd.extend(['-map', '0:v:0', '-c:v', 'copy', '-an'])
+        mux_cmd.extend(['-movflags', '+faststart', tmp_out])
+        rc, _o, e = _run_cancellable_scale2k_cmd(mux_cmd, 600, cancel_event, job_id)
+        if rc != 0 or not os.path.isfile(tmp_out):
+            raise RuntimeError('Failed muxing MetalFX 2K output: {}'.format(e[:300]))
+        progress_cb(99)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _scale2k_worker_loop():
+    while True:
+        job_id = scale2k_queue.get()
+        tmp_out = None
+        try:
+            with scale2k_jobs_lock:
+                job = scale2k_jobs.get(job_id)
+                rt = scale2k_job_runtime.get(job_id)
+                if not job or job.get('status') in ('completed', 'failed', 'cancelled'):
+                    continue
+                cancel_ev = rt['cancelEvent'] if rt else threading.Event()
+                if cancel_ev.is_set():
+                    job['status'] = 'cancelled'
+                    job['completedAt'] = iso_now()
+                    continue
+                job['status'] = 'running'
+                job['startedAt'] = iso_now()
+                job['percent'] = 2
+                proj_id = job['projectId']
+                source_id = job['sourceId']
+                mode = job['mode']
+                engine = job['engine']
+                src_path = job['inputPath']
+                orig_w = job['origWidth']
+                orig_h = job['origHeight']
+                tw = job['targetWidth']
+                th = job['targetHeight']
+
+            paths_obj = get_project_paths(proj_id)
+            if not paths_obj:
+                raise RuntimeError('Invalid project id')
+            ensure_project_dirs(paths_obj)
+            info = _probe_reverse_input_info(src_path)
+            tmp_out = os.path.join(paths_obj['sourcesDir'], '.tmp_2k_{}_{}.mp4'.format(source_id, secrets.token_hex(4)))
+
+            def on_prog(pct):
+                with scale2k_jobs_lock:
+                    j = scale2k_jobs.get(job_id)
+                    if j is not None and j.get('status') == 'running':
+                        j['percent'] = max(j.get('percent', 0), min(99, int(pct)))
+
+            if mode == 'downscale' or engine == 'ffmpeg':
+                _run_scale2k_ffmpeg_downscale(src_path, tmp_out, tw, th, info, cancel_ev, job_id, on_prog)
+            elif engine in ('realesrgan', 'realcugan', 'waifu2x'):
+                _run_scale2k_ncnn_video(src_path, tmp_out, tw, th, info, engine, cancel_ev, job_id, on_prog)
+            elif engine == 'mpv_shaders':
+                _run_scale2k_mpv_shaders(src_path, tmp_out, tw, th, info, cancel_ev, job_id, on_prog)
+            elif engine == 'apple_metalfx':
+                _run_scale2k_apple_metalfx(src_path, tmp_out, tw, th, info, cancel_ev, job_id, on_prog)
+            else:
+                raise ValueError('Unsupported 2K engine: {}'.format(engine))
+
+            if cancel_ev.is_set():
+                raise _ExportCancelledError('2K scaling cancelled by user')
+
+            orig_stem = sanitize_filename_component(os.path.splitext(os.path.basename(src_path))[0]).strip() or source_id
+            final_name = '{}_2k_{}.mp4'.format(orig_stem[:60], secrets.token_hex(3))
+            final_path = os.path.join(paths_obj['sourcesDir'], final_name)
+            os.replace(tmp_out, final_path)
+            tmp_out = None
+
+            probed = _probe_reverse_input_info(final_path)
+            thumb_path = os.path.join(paths_obj['cacheDir'], source_id + '.jpg')
+            try:
+                generate_thumbnail(final_path, thumb_path)
+            except Exception:
+                pass
+
+            try:
+                for fn in os.listdir(paths_obj['cacheDir']):
+                    if (fn.startswith(source_id + '_48fps_') or fn.startswith(source_id + '_rev_')) and fn.lower().endswith('.mp4'):
+                        fp = os.path.join(paths_obj['cacheDir'], fn)
+                        if os.path.isfile(fp) and not os.path.islink(fp):
+                            os.unlink(fp)
+            except Exception:
+                pass
+
+            updated_src = None
+            updated_proj = None
+            with project_write_lock:
+                proj = read_project_json(paths_obj)
+                if not proj:
+                    raise RuntimeError('Project deleted during 2K scaling')
+                src_obj = next((s for s in (proj.get('sources') or []) if isinstance(s, dict) and s.get('id') == source_id), None)
+                if not src_obj:
+                    raise RuntimeError('Source deleted during 2K scaling')
+                src_obj['path'] = final_path
+                src_obj['storageType'] = 'copied'
+                src_obj['origin'] = 'copied'
+                src_obj['width'] = int(probed.get('width') or tw)
+                src_obj['height'] = int(probed.get('height') or th)
+                src_obj['size'] = int(os.path.getsize(final_path))
+                if os.path.isfile(thumb_path):
+                    src_obj['thumbnailUrl'] = '/api/projects/{}/cache/{}?v={}'.format(
+                        urllib.parse.quote(proj_id), urllib.parse.quote(source_id + '.jpg'), int(time.time())
+                    )
+                src_obj['interpolated48'] = None
+                src_obj['interpolated48Engines'] = {}
+                src_obj['reversedCache'] = {}
+                src_obj['scaled2k'] = {
+                    'mode': mode,
+                    'engine': engine,
+                    'origWidth': int(orig_w),
+                    'origHeight': int(orig_h),
+                    'origPath': src_path,
+                    'createdAt': iso_now(),
+                }
+                proj['updatedAt'] = iso_now()
+                write_project_json_atomic(paths_obj, proj)
+                updated_src = copy.deepcopy(src_obj)
+                updated_proj = copy.deepcopy(proj)
+
+            with scale2k_jobs_lock:
+                j = scale2k_jobs.get(job_id)
+                if j is not None:
+                    j['status'] = 'completed'
+                    j['percent'] = 100
+                    j['source'] = updated_src
+                    j['project'] = updated_proj
+                    j['completedAt'] = iso_now()
+        except _ExportCancelledError:
+            if tmp_out and os.path.exists(tmp_out):
+                try:
+                    os.unlink(tmp_out)
+                except Exception:
+                    pass
+            with scale2k_jobs_lock:
+                j = scale2k_jobs.get(job_id)
+                if j is not None:
+                    j['status'] = 'cancelled'
+                    j['completedAt'] = iso_now()
+        except Exception as exc:
+            if tmp_out and os.path.exists(tmp_out):
+                try:
+                    os.unlink(tmp_out)
+                except Exception:
+                    pass
+            with scale2k_jobs_lock:
+                j = scale2k_jobs.get(job_id)
+                if j is not None:
+                    j['status'] = 'failed'
+                    j['error'] = str(exc)
+                    j['completedAt'] = iso_now()
+        finally:
+            scale2k_queue.task_done()
+
+
+def _ensure_scale2k_worker_started():
+    global scale2k_worker_started
+    if scale2k_worker_started:
+        return
+    t = threading.Thread(target=_scale2k_worker_loop, daemon=True)
+    t.start()
+    scale2k_worker_started = True
+
+
+def enqueue_scale2k_job(proj_id, paths_obj, source, mode, engine):
+    if mode not in ('upscale', 'downscale'):
+        raise ValueError('mode must be "upscale" or "downscale"')
+    src_path = source.get('path')
+    if not src_path or not os.path.isfile(str(src_path)):
+        raise ValueError('Source video file is missing on disk.')
+    w = int(to_number(source.get('width'), 0))
+    h = int(to_number(source.get('height'), 0))
+    if mode == 'upscale' and not (w < SCALE2K_W and h < SCALE2K_H):
+        raise ValueError('Video ({}×{}) is already 2K or larger.'.format(w, h))
+    if mode == 'downscale' and not (w > SCALE2K_W or h > SCALE2K_H):
+        raise ValueError('Video ({}×{}) is not larger than 2K.'.format(w, h))
+
+    eff_engine = 'ffmpeg' if mode == 'downscale' else str(engine or 'realesrgan').strip().lower()
+    if mode == 'upscale':
+        if eff_engine not in UPSCALER_SLOTS:
+            raise ValueError('Unknown upscaler engine: {}'.format(eff_engine))
+        snap = build_upscalers_snapshot().get(eff_engine) or {}
+        if not snap.get('available'):
+            raise ValueError('{} is not ready: {}'.format(eff_engine, snap.get('detail') or 'Not installed'))
+
+    tw, th = _compute_2k_target_dims(w, h)
+    with scale2k_jobs_lock:
+        _ensure_scale2k_worker_started()
+        for existing in scale2k_jobs.values():
+            if existing.get('projectId') == proj_id and existing.get('sourceId') == source['id'] and existing.get('status') in ('queued', 'running'):
+                return None, 'conflict'
+        job_id = generate_id('s2k', 6)
+        job = {
+            'id': job_id,
+            'projectId': proj_id,
+            'sourceId': source['id'],
+            'mode': mode,
+            'engine': eff_engine,
+            'inputPath': src_path,
+            'origWidth': w,
+            'origHeight': h,
+            'targetWidth': tw,
+            'targetHeight': th,
+            'status': 'queued',
+            'percent': 0,
+            'source': None,
+            'project': None,
+            'error': None,
+            'createdAt': iso_now(),
+            'startedAt': None,
+            'completedAt': None,
+        }
+        scale2k_jobs[job_id] = job
+        scale2k_job_runtime[job_id] = {'cancelEvent': threading.Event(), 'proc': None}
+        scale2k_queue.put(job_id)
+        pub = {k: v for k, v in job.items() if k != 'inputPath'}
+        return copy.deepcopy(pub), 'ok'
+
+
+# ---------------------------------------------------------------------------
 # Integrated Hardware-Aware Song Mastering Pipeline (5 Stages)
 # ---------------------------------------------------------------------------
 
@@ -10005,6 +11163,10 @@ RE_PROJECT_INTERPOLATE_JOB = re.compile(r'^/api/projects/([^/]+)/interpolate/([^
 RE_PROJECT_REVERSE = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/reverse$')
 RE_PROJECT_REVERSE_LIST = re.compile(r'^/api/projects/([^/]+)/reverse$')
 RE_PROJECT_REVERSE_JOB = re.compile(r'^/api/projects/([^/]+)/reverse/([^/]+)$')
+RE_PROJECT_SCALE2K = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/scale-2k$')
+RE_PROJECT_SCALE2K_LIST = re.compile(r'^/api/projects/([^/]+)/scale-2k$')
+RE_PROJECT_SCALE2K_JOB = re.compile(r'^/api/projects/([^/]+)/scale-2k/([^/]+)$')
+RE_PROJECT_SCALE2K_CANCEL = re.compile(r'^/api/projects/([^/]+)/scale-2k/([^/]+)/cancel$')
 RE_PROJECT_AI_MORPH_PROMOTE = re.compile(r'^/api/projects/([^/]+)/transitions/ai-morph/promote$')
 RE_PROJECT_AI_MORPH = re.compile(r'^/api/projects/([^/]+)/transitions/ai-morph$')
 RE_PROJECT_TEXT_ASSETS_CHECK = re.compile(r'^/api/projects/([^/]+)/text-assets/check$')
@@ -10279,6 +11441,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 'rifeModelName': os.path.basename(rife_model_dir) if rife_model_dir else None,
                 'realesrganFound': bool(realesrgan_path and realesrgan_model_dir),
                 'realesrganModelName': realesrgan_model_name,
+                'upscalers': build_upscalers_snapshot(),
                 'hwSupport': get_hw_support_snapshot(),
                 'hostHardware': detect_host_hardware(),
                 'localToolsDir': get_local_tools_paths()['root'],
@@ -10419,6 +11582,28 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             if not raw_j or raw_j.get('projectId') != proj_id:
                 return self.send_json(404, {'error': 'Reverse job not found'}, head_only=head_only)
             job = {k: v for k, v in raw_j.items() if k not in ('inputPath', 'cachePath', 'cacheFile')}
+            return self.send_json(200, {'job': job}, head_only=head_only)
+
+        m = RE_PROJECT_SCALE2K_LIST.match(req_path)
+        if m:
+            proj_id = urllib.parse.unquote(m.group(1))
+            with scale2k_jobs_lock:
+                jobs = [
+                    copy.deepcopy({k: v for k, v in j.items() if k != 'inputPath'})
+                    for j in scale2k_jobs.values()
+                    if j.get('projectId') == proj_id
+                ]
+            return self.send_json(200, {'jobs': jobs}, head_only=head_only)
+
+        m = RE_PROJECT_SCALE2K_JOB.match(req_path)
+        if m:
+            proj_id = urllib.parse.unquote(m.group(1))
+            job_id = urllib.parse.unquote(m.group(2))
+            with scale2k_jobs_lock:
+                raw_j = copy.deepcopy(scale2k_jobs.get(job_id))
+            if not raw_j or raw_j.get('projectId') != proj_id:
+                return self.send_json(404, {'error': '2K scaling job not found'}, head_only=head_only)
+            job = {k: v for k, v in raw_j.items() if k != 'inputPath'}
             return self.send_json(200, {'job': job}, head_only=head_only)
 
         m = RE_PROJECT_MASTER_AUDIO.match(req_path)
@@ -10870,6 +12055,20 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         m = RE_PROJECT_REVERSE.match(req_path)
         if m:
             return self._handle_reverse_source(
+                urllib.parse.unquote(m.group(1)),
+                urllib.parse.unquote(m.group(2)),
+            )
+
+        m = RE_PROJECT_SCALE2K_CANCEL.match(req_path)
+        if m:
+            return self._handle_cancel_scale2k(
+                urllib.parse.unquote(m.group(1)),
+                urllib.parse.unquote(m.group(2)),
+            )
+
+        m = RE_PROJECT_SCALE2K.match(req_path)
+        if m:
+            return self._handle_scale2k_source(
                 urllib.parse.unquote(m.group(1)),
                 urllib.parse.unquote(m.group(2)),
             )
@@ -11777,6 +12976,11 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     for sid, s in existing_sources_by_id.items()
                     if isinstance(s.get('reversedCache'), dict)
                 }
+                existing_scaled2k_by_id = {
+                    sid: s.get('scaled2k')
+                    for sid, s in existing_sources_by_id.items()
+                    if isinstance(s.get('scaled2k'), dict)
+                }
                 if isinstance(payload.get('sources'), list):
                     merged_sources = []
                     for s in payload['sources']:
@@ -11816,6 +13020,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                                             rvc['cacheFile'] = os.path.basename(str(rvc['cacheFile']))
                                         next_rev[rk] = rvc
                             s_copy['reversedCache'] = next_rev
+                        if sid in existing_scaled2k_by_id:
+                            s_copy['scaled2k'] = dict(existing_scaled2k_by_id[sid])
                         merged_sources.append(s_copy)
                     merged['sources'] = merged_sources
                 else:
@@ -14511,6 +15717,62 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             return self.send_json(202 if queued else 200, {'job': job})
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
+
+    def _handle_scale2k_source(self, proj_id, source_id):
+        if not ffmpeg_path:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'FFmpeg not found. Install via: brew install ffmpeg'})
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+        try:
+            body = self.read_json_body()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        try:
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+            normalize_project_data(project)
+            source = next((s for s in (project.get('sources') or []) if s.get('id') == source_id), None)
+            if not source:
+                return self.send_json(404, {'error': 'Source not found in project'})
+            if source.get('mediaType') != 'video':
+                return self.send_json(400, {'error': 'Only video sources can be scaled to 2K'})
+            refresh_tool_binaries(reprobe_hw=False)
+            mode = str(body.get('mode') or '').strip().lower()
+            engine = str(body.get('engine') or 'realesrgan').strip().lower()
+            job, status = enqueue_scale2k_job(proj_id, paths_obj, source, mode, engine)
+            if status == 'conflict':
+                return self.send_json(409, {'error': 'A 2K scaling job is already running for this source.'})
+            return self.send_json(202, {'job': job})
+        except ValueError as exc:
+            return self.send_json(400, {'error': str(exc)})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_cancel_scale2k(self, proj_id, job_id):
+        self._drain_request_body()
+        proc_to_stop = None
+        with scale2k_jobs_lock:
+            job = scale2k_jobs.get(job_id)
+            if not job or job.get('projectId') != proj_id:
+                return self.send_json(404, {'error': '2K scaling job not found'})
+            if job.get('status') not in ('queued', 'running'):
+                pub = {k: v for k, v in job.items() if k != 'inputPath'}
+                return self.send_json(200, {'ok': True, 'job': copy.deepcopy(pub)})
+            rt = scale2k_job_runtime.get(job_id)
+            if rt is not None:
+                rt['cancelEvent'].set()
+                proc_to_stop = rt.get('proc')
+            job['status'] = 'cancelled'
+            pub = {k: v for k, v in job.items() if k != 'inputPath'}
+        if proc_to_stop is not None:
+            _terminate_process_gracefully(proc_to_stop)
+        return self.send_json(200, {'ok': True, 'job': copy.deepcopy(pub)})
 
     def _handle_reverse_source(self, proj_id, source_id):
         if not ffmpeg_path:

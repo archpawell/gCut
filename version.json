@@ -1,11 +1,23 @@
 {
-  "version": "1.13.0",
+  "version": "1.14.0",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.14.0",
+      "type": "minor",
+      "date": "2026-12-25",
+      "title": "In-Use Sources Menu, 5 Local 2K Upscalers & 1:1 2K Export Pass-Through",
+      "changes": [
+        "Added a right-click context menu for in-use video items in Sources with Timeline (jumps playhead to the first clip using that video on Track 1), Upscale 2K (for videos under 2560×1440), and Downscale 2K (for videos above 2560×1440)",
+        "Added a 2K Upscaler engine picker modal supporting all 5 local macOS engines (Real-ESRGAN, Real-CUGAN, Waifu2x, GPU Shaders via mpv/FFmpeg libplacebo, and Apple MetalFX / VideoToolbox) and remembering the user's last choice",
+        "Extended Mastering Tools Setup with configuration slots, archive/model installation, and auto-download bash script options for Real-ESRGAN, Real-CUGAN, Waifu2x, mpv + Shaders, and Apple MetalFX",
+        "Kept original source files untouched on disk during 2K scaling: saves the visually-lossless 2K copy inside project sources/, switches the source cleanly while preserving timeline trims/effects/audio, adds a 2K badge, clears stale 48p/reversed caches, and skips rescale/pad during 2K exports when source dimensions already match"
+      ]
+    },
     {
       "version": "1.13.0",
       "type": "minor",
