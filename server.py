@@ -981,7 +981,7 @@ waifu2x_model_dir = None
 waifu2x_model_name = None
 mpv_path = None
 apple_metalfx_path = None
-_libplacebo_cache = {'path': None, 'supported': False}
+_libplacebo_cache = {'ffmpegPath': None, 'bin': None, 'checked': False}
 
 APPLE_METALFX_SWIFT_SOURCE = r'''
 import Foundation
@@ -1262,28 +1262,67 @@ def _find_mpv_shaders():
     return found
 
 
+def _vulkan_subproc_env():
+    if sys.platform != 'darwin':
+        return None
+    if os.environ.get('VK_ICD_FILENAMES') or os.environ.get('VK_DRIVER_FILES'):
+        return None
+    cands = [
+        '/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json',
+        '/usr/local/share/vulkan/icd.d/MoltenVK_icd.json',
+    ]
+    if mpv_path:
+        try:
+            mpv_prefix = os.path.dirname(os.path.dirname(os.path.realpath(mpv_path)))
+            cands.append(os.path.join(mpv_prefix, 'share', 'vulkan', 'icd.d', 'MoltenVK_icd.json'))
+        except Exception:
+            pass
+    for icd in cands:
+        if icd and os.path.isfile(icd):
+            env = dict(os.environ)
+            env['VK_ICD_FILENAMES'] = icd
+            return env
+    return None
+
+
+def _find_libplacebo_ffmpeg():
+    if _libplacebo_cache['checked'] and _libplacebo_cache['ffmpegPath'] == ffmpeg_path:
+        return _libplacebo_cache['bin']
+    cands = []
+    seen = set()
+    for p in (ffmpeg_path, '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', shutil.which('ffmpeg')):
+        if not p:
+            continue
+        ap = os.path.abspath(p)
+        if ap in seen or not os.path.isfile(p):
+            continue
+        seen.add(ap)
+        cands.append(p)
+    found_bin = None
+    for cand in cands:
+        try:
+            res = subprocess.run(
+                [cand, '-hide_banner', '-filters'],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+            out = res.stdout.decode('utf-8', errors='replace')
+            if re.search(r'\blibplacebo\b', out):
+                found_bin = cand
+                break
+        except Exception:
+            pass
+    _libplacebo_cache['ffmpegPath'] = ffmpeg_path
+    _libplacebo_cache['bin'] = found_bin
+    _libplacebo_cache['checked'] = True
+    return found_bin
+
+
 def _ffmpeg_has_libplacebo():
-    if not ffmpeg_path:
-        return False
-    if _libplacebo_cache['path'] == ffmpeg_path:
-        return bool(_libplacebo_cache['supported'])
-    supported = False
-    try:
-        res = subprocess.run(
-            [ffmpeg_path, '-hide_banner', '-filters'],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=10,
-            check=False,
-        )
-        out = res.stdout.decode('utf-8', errors='replace')
-        supported = bool(re.search(r'\blibplacebo\b', out))
-    except Exception:
-        supported = False
-    _libplacebo_cache['path'] = ffmpeg_path
-    _libplacebo_cache['supported'] = supported
-    return supported
+    return bool(_find_libplacebo_ffmpeg())
 
 
 def _get_apple_metalfx_bin_path():
@@ -1396,7 +1435,7 @@ def build_upscalers_snapshot():
         'mpv_shaders': {
             'id': 'mpv_shaders',
             'available': mpv_avail,
-            'path': mpv_path or (ffmpeg_path if has_placebo else None),
+            'path': mpv_path or _find_libplacebo_ffmpeg(),
             'modelDir': get_local_tools_paths()['shadersDir'] if shaders else None,
             'modelName': os.path.basename(shaders[0]) if shaders else ('libplacebo' if has_placebo else None),
             'detail': mpv_detail,
@@ -1432,8 +1471,9 @@ def refresh_tool_binaries(reprobe_hw=False):
     mpv_path = _find_mpv_binary()
     apple_metalfx_path = _find_apple_metalfx_binary()
     if ffmpeg_path != prev_ffmpeg:
-        _libplacebo_cache['path'] = None
-        _libplacebo_cache['supported'] = False
+        _libplacebo_cache['checked'] = False
+        _libplacebo_cache['bin'] = None
+        _libplacebo_cache['ffmpegPath'] = None
     if reprobe_hw and ffmpeg_path and ffmpeg_path != prev_ffmpeg:
         probe_hardware_encoders()
 
@@ -10138,13 +10178,14 @@ def _compute_2k_target_dims(w, h):
     return min(SCALE2K_W, tw), min(SCALE2K_H, th)
 
 
-def _run_ffmpeg_monitored_scale2k(job_id, ffmpeg_args, cancel_event, on_time_cb=None):
+def _run_ffmpeg_monitored_scale2k(job_id, ffmpeg_args, cancel_event, on_time_cb=None, bin_override=None, env=None):
     stderr_tail = ''
     proc = subprocess.Popen(
-        [ffmpeg_path] + list(ffmpeg_args),
+        [bin_override or ffmpeg_path] + list(ffmpeg_args),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
+        env=env,
     )
     with scale2k_jobs_lock:
         rt = scale2k_job_runtime.get(job_id)
@@ -10180,7 +10221,7 @@ def _run_ffmpeg_monitored_scale2k(job_id, ffmpeg_args, cancel_event, on_time_cb=
                 rt['proc'] = None
 
 
-def _run_cancellable_scale2k_cmd(cmd, timeout_sec, cancel_event, job_id):
+def _run_cancellable_scale2k_cmd(cmd, timeout_sec, cancel_event, job_id, env=None):
     if cancel_event is not None and cancel_event.is_set():
         raise _ExportCancelledError('2K scaling cancelled by user')
     proc = subprocess.Popen(
@@ -10188,6 +10229,7 @@ def _run_cancellable_scale2k_cmd(cmd, timeout_sec, cancel_event, job_id):
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env=env,
     )
     with scale2k_jobs_lock:
         rt = scale2k_job_runtime.get(job_id)
@@ -10342,37 +10384,65 @@ def _run_scale2k_ncnn_video(src_path, tmp_out, tw, th, info, engine, cancel_even
 def _run_scale2k_mpv_shaders(src_path, tmp_out, tw, th, info, cancel_event, job_id, progress_cb):
     shaders = _find_mpv_shaders()
     dur = max(0.05, float(info.get('durationSec') or 1.0))
-    if _ffmpeg_has_libplacebo():
-        lp = 'libplacebo=w={}:h={}:upscaler=ewa_lanczos'.format(tw, th)
-        if shaders:
-            esc = shaders[0].replace('\\', '/').replace(':', '\\:').replace("'", "\\'")
-            lp += ":custom_shader_path='{}'".format(esc)
-        args = [
-            '-y', '-hide_banner', '-i', src_path,
-            '-vf', '{},setsar=1,format=yuv420p'.format(lp),
-            '-c:v', 'libx264', '-preset', 'medium', '-crf', '12', '-g', '12', '-pix_fmt', 'yuv420p',
-        ]
-        args.extend(['-c:a', 'aac', '-b:a', '256k', '-ar', str(SAMPLE_RATE), '-ac', '2'] if info.get('hasAudio') else ['-an'])
-        args.extend(['-movflags', '+faststart', tmp_out])
-        code, stderr_tail = _run_ffmpeg_monitored_scale2k(job_id, args, cancel_event, on_time_cb=lambda s: progress_cb(min(98, max(2, js_round((s / dur) * 96.0)))))
-        if code != 0 or not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) == 0:
-            raise RuntimeError(stderr_tail.strip()[-400:] or 'FFmpeg libplacebo upscale failed')
-        return
+    sub_env = _vulkan_subproc_env()
+    shader_opt = ''
+    if shaders:
+        esc = shaders[0].replace('\\', '/').replace(':', '\\:').replace("'", "\\'")
+        shader_opt = ":custom_shader_path='{}'".format(esc)
+    lp_err = ''
+    lp_ffmpeg = _find_libplacebo_ffmpeg()
+    if lp_ffmpeg:
+        for use_shader in ([True, False] if shaders else [False]):
+            lp = 'libplacebo=w={}:h={}:upscaler=ewa_lanczos{}'.format(tw, th, shader_opt if use_shader else '')
+            args = [
+                '-y', '-hide_banner', '-i', src_path,
+                '-vf', '{},setsar=1,format=yuv420p'.format(lp),
+                '-c:v', 'libx264', '-preset', 'medium', '-crf', '12', '-g', '12', '-pix_fmt', 'yuv420p',
+            ]
+            args.extend(['-c:a', 'aac', '-b:a', '256k', '-ar', str(SAMPLE_RATE), '-ac', '2'] if info.get('hasAudio') else ['-an'])
+            args.extend(['-movflags', '+faststart', tmp_out])
+            code, stderr_tail = _run_ffmpeg_monitored_scale2k(
+                job_id,
+                args,
+                cancel_event,
+                on_time_cb=lambda s: progress_cb(min(98, max(2, js_round((s / dur) * 96.0)))),
+                bin_override=lp_ffmpeg,
+                env=sub_env,
+            )
+            if code == 0 and os.path.isfile(tmp_out) and os.path.getsize(tmp_out) > 0:
+                return
+            lp_err = stderr_tail.strip()[-350:]
+            try:
+                if os.path.exists(tmp_out):
+                    os.unlink(tmp_out)
+            except Exception:
+                pass
+        if not mpv_path:
+            raise RuntimeError(lp_err or 'FFmpeg libplacebo upscale failed')
     if mpv_path:
         work_dir = tempfile.mkdtemp(prefix='gcut_mpv2k_')
         tmp_vid = os.path.join(work_dir, 'out.mp4')
         try:
-            cmd = [
-                mpv_path, '--no-config', '--no-audio', '--vo=gpu',
-                '--vf=scale={}:{},format=yuv420p'.format(tw, th),
-                '--ovc=libx264', '--ovcopts=crf=12,g=12',
-                '--o=' + tmp_vid, src_path,
+            base_mpv = [
+                mpv_path, '--no-config', '--no-audio', '--no-terminal', '--hwdec=no',
+                '--ovc=libx264', '--ovcopts=crf=12,g=12', '--of=mp4',
+                '--o=' + tmp_vid,
             ]
-            if shaders:
-                cmd.insert(3, '--glsl-shaders=' + ':'.join(shaders))
-            rc, _o, e = _run_cancellable_scale2k_cmd(cmd, 1800, cancel_event, job_id)
-            if rc != 0 or not os.path.isfile(tmp_vid):
-                raise RuntimeError('mpv shader upscale failed: {}'.format(e[:350]))
+            # Attempt 2a: mpv lavfi libplacebo (+ shader if available)
+            vf_lp = '--vf=lavfi=[libplacebo=w={}:h={}:upscaler=ewa_lanczos{},setsar=1,format=yuv420p]'.format(tw, th, shader_opt)
+            rc, _o, e = _run_cancellable_scale2k_cmd(base_mpv + [vf_lp, src_path], 1800, cancel_event, job_id, env=sub_env)
+            if rc != 0 or not os.path.isfile(tmp_vid) or os.path.getsize(tmp_vid) == 0:
+                try:
+                    if os.path.exists(tmp_vid):
+                        os.unlink(tmp_vid)
+                except Exception:
+                    pass
+                # Attempt 2b: mpv lavfi lanczos + mild unsharp fallback (works even if mpv lacks libplacebo)
+                vf_fb = '--vf=lavfi=[scale={}:{}:flags=lanczos+accurate_rnd,unsharp=3:3:0.35:3:3:0.0,setsar=1,format=yuv420p]'.format(tw, th)
+                rc, _o, e = _run_cancellable_scale2k_cmd(base_mpv + [vf_fb, src_path], 1800, cancel_event, job_id, env=sub_env)
+            if rc != 0 or not os.path.isfile(tmp_vid) or os.path.getsize(tmp_vid) == 0:
+                diag = '\n'.join(p for p in (e.strip(), _o.strip()) if p)[-350:]
+                raise RuntimeError('mpv shader upscale failed: {}'.format(diag or lp_err or 'unknown error'))
             mux_cmd = [ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error', '-i', tmp_vid]
             if info.get('hasAudio'):
                 mux_cmd.extend(['-i', src_path, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '256k'])
@@ -10380,8 +10450,8 @@ def _run_scale2k_mpv_shaders(src_path, tmp_out, tw, th, info, cancel_event, job_
                 mux_cmd.extend(['-map', '0:v:0', '-c:v', 'copy', '-an'])
             mux_cmd.extend(['-movflags', '+faststart', tmp_out])
             rc, _o, e = _run_cancellable_scale2k_cmd(mux_cmd, 600, cancel_event, job_id)
-            if rc != 0 or not os.path.isfile(tmp_out):
-                raise RuntimeError('Failed muxing mpv 2K output: {}'.format(e[:300]))
+            if rc != 0 or not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) == 0:
+                raise RuntimeError('Failed muxing mpv 2K output: {}'.format((e or _o)[:300]))
             progress_cb(99)
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)

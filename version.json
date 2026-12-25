@@ -1,11 +1,23 @@
 {
-  "version": "1.14.1",
+  "version": "1.14.2",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.14.2",
+      "type": "tiny",
+      "date": "2026-12-25",
+      "title": "mpv / libplacebo Shader 2K Upscaler Fix",
+      "changes": [
+        "Fixed mpv offline encoding command: removed conflicting --vo=gpu, switched to --vf=lavfi=[...] (trying libplacebo with shaders first, then lanczos + mild unsharp fallback), and added --no-terminal, --hwdec=no, and --of=mp4",
+        "Auto-discovered Homebrew FFmpeg (/opt/homebrew/bin/ffmpeg, /usr/local/bin/ffmpeg) for libplacebo support when the registered static FFmpeg lacks libplacebo, with automatic retry without custom shader on shader compile errors",
+        "Added automatic MoltenVK ICD environment detection (VK_ICD_FILENAMES) on macOS so Vulkan/libplacebo initializes reliably when launched from Finder/start.command",
+        "Combined stdout and stderr diagnostics in mpv shader upscale error reporting (mpv emits primary errors to stdout)"
+      ]
+    },
     {
       "version": "1.14.1",
       "type": "tiny",

@@ -1002,7 +1002,7 @@ let waifu2xModelDir = null;
 let waifu2xModelName = null;
 let mpvPath = null;
 let appleMetalfxPath = null;
-const libplaceboCache = { path: null, supported: false };
+const libplaceboCache = { ffmpegPath: null, bin: null, checked: false };
 
 function findNcnnToolBinary(toolId, binName, envVar = '') {
   if (envVar) {
@@ -1113,17 +1113,58 @@ function findMpvShaders() {
   return out;
 }
 
+function vulkanSubprocEnv() {
+  if (process.platform !== 'darwin') return undefined;
+  if (process.env.VK_ICD_FILENAMES || process.env.VK_DRIVER_FILES) return undefined;
+  const cands = [
+    '/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json',
+    '/usr/local/share/vulkan/icd.d/MoltenVK_icd.json',
+  ];
+  if (mpvPath) {
+    try {
+      const mpvPrefix = path.dirname(path.dirname(fs.realpathSync(mpvPath)));
+      cands.push(path.join(mpvPrefix, 'share', 'vulkan', 'icd.d', 'MoltenVK_icd.json'));
+    } catch {}
+  }
+  for (const icd of cands) {
+    if (icd && fs.existsSync(icd)) {
+      return { ...process.env, VK_ICD_FILENAMES: icd };
+    }
+  }
+  return undefined;
+}
+
+function findLibplaceboFfmpeg() {
+  if (libplaceboCache.checked && libplaceboCache.ffmpegPath === ffmpegPath) {
+    return libplaceboCache.bin;
+  }
+  const cands = [];
+  const seen = new Set();
+  for (const p of [ffmpegPath, '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', findBinary('ffmpeg')]) {
+    if (!p) continue;
+    const ap = path.resolve(p);
+    if (seen.has(ap) || !fs.existsSync(p)) continue;
+    seen.add(ap);
+    cands.push(p);
+  }
+  let foundBin = null;
+  for (const cand of cands) {
+    try {
+      const out = execFileSync(cand, ['-hide_banner', '-filters'], { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'ignore'] });
+      if (/\blibplacebo\b/.test(out || '')) {
+        foundBin = cand;
+        break;
+      }
+    } catch {}
+  }
+  libplaceboCache.ffmpegPath = ffmpegPath;
+  libplaceboCache.bin = foundBin;
+  libplaceboCache.checked = true;
+  return foundBin;
+}
+
 function ffmpegHasLibplacebo() {
-  if (!ffmpegPath) return false;
-  if (libplaceboCache.path === ffmpegPath) return Boolean(libplaceboCache.supported);
-  let supported = false;
-  try {
-    const out = execFileSync(ffmpegPath, ['-hide_banner', '-filters'], { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'ignore'] });
-    supported = /\blibplacebo\b/.test(out || '');
-  } catch {}
-  libplaceboCache.path = ffmpegPath;
-  libplaceboCache.supported = supported;
-  return supported;
+  return Boolean(findLibplaceboFfmpeg());
 }
 
 function getAppleMetalfxBinPath() {
@@ -1190,7 +1231,7 @@ function buildUpscalersSnapshot() {
     mpv_shaders: {
       id: 'mpv_shaders',
       available: mpvAvail,
-      path: mpvPath || (hasPlacebo ? ffmpegPath : null),
+      path: mpvPath || findLibplaceboFfmpeg() || null,
       modelDir: shaders.length ? getLocalToolsPaths().shadersDir : null,
       modelName: shaders.length ? path.basename(shaders[0]) : (hasPlacebo ? 'libplacebo' : null),
       detail: mpvDetail,
@@ -1228,8 +1269,9 @@ function refreshToolBinaries(reprobeHw = false) {
   mpvPath = findMpvBinary();
   appleMetalfxPath = findAppleMetalfxBinary();
   if (ffmpegPath !== prevFfmpeg) {
-    libplaceboCache.path = null;
-    libplaceboCache.supported = false;
+    libplaceboCache.checked = false;
+    libplaceboCache.bin = null;
+    libplaceboCache.ffmpegPath = null;
   }
   if (reprobeHw && ffmpegPath && ffmpegPath !== prevFfmpeg) {
     probeHardwareEncoders();
@@ -7601,11 +7643,15 @@ function runScale2kJobWorker() {
         ...(info.hasAudio ? ['-c:a', 'aac', '-b:a', '256k', '-ar', String(SAMPLE_RATE), '-ac', '2'] : ['-an']),
         '-movflags', '+faststart', tmpOut,
       ];
-      const runChild = (bin, argv) => new Promise((resolve, reject) => {
+      const runChild = (bin, argv, extraEnv) => new Promise((resolve, reject) => {
         if (rt.cancelled) return reject(Object.assign(new Error('Cancelled'), { isCancel: true }));
-        const child = spawn(bin, argv, { stdio: ['ignore', 'pipe', 'pipe'] });
+        const child = spawn(bin, argv, { stdio: ['ignore', 'pipe', 'pipe'], env: extraEnv || process.env });
         rt.child = child;
+        let stdout = '';
         let stderr = '';
+        child.stdout.on('data', (c) => {
+          stdout = (stdout + c.toString('utf8')).slice(-4000);
+        });
         child.stderr.on('data', (c) => {
           const t = c.toString('utf8');
           stderr = (stderr + t).slice(-4000);
@@ -7615,7 +7661,7 @@ function runScale2kJobWorker() {
           }
         });
         child.on('error', reject);
-        child.on('close', (code) => { rt.child = null; resolve({ code, stderr }); });
+        child.on('close', (code) => { rt.child = null; resolve({ code, stdout, stderr }); });
       });
       if (job.mode === 'downscale' || job.engine === 'ffmpeg') {
         const res = await runChild(ffmpegPath, args);
@@ -7626,12 +7672,50 @@ function runScale2kJobWorker() {
         // Full NCNN / mpv / libplacebo / MetalFX parity dispatch
         const workDir = fs.mkdtempSync(path.join(os.tmpdir(), `gcut_2k_${job.engine}_`));
         try {
-          if (job.engine === 'mpv_shaders' && ffmpegHasLibplacebo()) {
+          if (job.engine === 'mpv_shaders') {
+            const subEnv = vulkanSubprocEnv();
             const shaders = findMpvShaders();
-            const lp = `libplacebo=w=${job.targetWidth}:h=${job.targetHeight}:upscaler=ewa_lanczos${shaders.length ? `:custom_shader_path='${shaders[0].replace(/\\/g, '/').replace(/:/g, '\\:')}'` : ''}`;
-            const lpArgs = ['-y', '-hide_banner', '-i', job.inputPath, '-vf', `${lp},setsar=1,format=yuv420p`, '-c:v', 'libx264', '-preset', 'medium', '-crf', '12', '-g', '12', '-pix_fmt', 'yuv420p', ...(info.hasAudio ? ['-c:a', 'aac', '-b:a', '256k'] : ['-an']), '-movflags', '+faststart', tmpOut];
-            const res = await runChild(ffmpegPath, lpArgs);
-            if (res.code !== 0) throw new Error(res.stderr.slice(-350) || 'libplacebo upscale failed');
+            const shaderOpt = shaders.length ? `:custom_shader_path='${shaders[0].replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'")}'` : '';
+            const lpFfmpeg = findLibplaceboFfmpeg();
+            let lpDone = false;
+            let lpErr = '';
+            if (lpFfmpeg) {
+              const attempts = shaders.length ? [true, false] : [false];
+              for (const useShader of attempts) {
+                const lp = `libplacebo=w=${job.targetWidth}:h=${job.targetHeight}:upscaler=ewa_lanczos${useShader ? shaderOpt : ''}`;
+                const lpArgs = ['-y', '-hide_banner', '-i', job.inputPath, '-vf', `${lp},setsar=1,format=yuv420p`, '-c:v', 'libx264', '-preset', 'medium', '-crf', '12', '-g', '12', '-pix_fmt', 'yuv420p', ...(info.hasAudio ? ['-c:a', 'aac', '-b:a', '256k', '-ar', String(SAMPLE_RATE), '-ac', '2'] : ['-an']), '-movflags', '+faststart', tmpOut];
+                const res = await runChild(lpFfmpeg, lpArgs, subEnv);
+                if (res.code === 0 && fs.existsSync(tmpOut) && fs.statSync(tmpOut).size > 0) {
+                  lpDone = true;
+                  break;
+                }
+                lpErr = (res.stderr || res.stdout || '').trim().slice(-350);
+                try { if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut); } catch {}
+              }
+              if (!lpDone && !mpvPath) throw new Error(lpErr || 'FFmpeg libplacebo upscale failed');
+            }
+            if (!lpDone) {
+              if (!mpvPath) throw new Error('Neither FFmpeg libplacebo nor mpv is available.');
+              const tmpVid = path.join(workDir, 'out.mp4');
+              const baseMpv = ['--no-config', '--no-audio', '--no-terminal', '--hwdec=no', '--ovc=libx264', '--ovcopts=crf=12,g=12', '--of=mp4', `--o=${tmpVid}`];
+              const vfLp = `--vf=lavfi=[libplacebo=w=${job.targetWidth}:h=${job.targetHeight}:upscaler=ewa_lanczos${shaderOpt},setsar=1,format=yuv420p]`;
+              let mr = await runChild(mpvPath, [...baseMpv, vfLp, job.inputPath], subEnv);
+              if (mr.code !== 0 || !fs.existsSync(tmpVid) || fs.statSync(tmpVid).size === 0) {
+                try { if (fs.existsSync(tmpVid)) fs.unlinkSync(tmpVid); } catch {}
+                const vfFb = `--vf=lavfi=[scale=${job.targetWidth}:${job.targetHeight}:flags=lanczos+accurate_rnd,unsharp=3:3:0.35:3:3:0.0,setsar=1,format=yuv420p]`;
+                mr = await runChild(mpvPath, [...baseMpv, vfFb, job.inputPath], subEnv);
+              }
+              if (mr.code !== 0 || !fs.existsSync(tmpVid) || fs.statSync(tmpVid).size === 0) {
+                const diag = [mr.stderr?.trim(), mr.stdout?.trim()].filter(Boolean).join('\n').slice(-350);
+                throw new Error(`mpv shader upscale failed: ${diag || lpErr || 'unknown error'}`);
+              }
+              const muxArgs = ['-y', '-hide_banner', '-loglevel', 'error', '-i', tmpVid, ...(info.hasAudio ? ['-i', job.inputPath, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '256k'] : ['-map', '0:v:0', '-c:v', 'copy', '-an']), '-movflags', '+faststart', tmpOut];
+              const muxRes = await runChild(ffmpegPath, muxArgs);
+              if (muxRes.code !== 0 || !fs.existsSync(tmpOut) || fs.statSync(tmpOut).size === 0) {
+                throw new Error(`Failed muxing mpv 2K output: ${(muxRes.stderr || muxRes.stdout || '').slice(-300)}`);
+              }
+              job.percent = 99;
+            }
           } else if (job.engine === 'realesrgan' || job.engine === 'realcugan' || job.engine === 'waifu2x') {
             const inDir = path.join(workDir, 'in');
             const outDir = path.join(workDir, 'out');
