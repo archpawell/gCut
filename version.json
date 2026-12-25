@@ -1,11 +1,20 @@
 {
-  "version": "1.12.1",
+  "version": "1.12.2",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.12.2",
+      "type": "tiny",
+      "date": "2026-12-25",
+      "title": "Animated Wait Emblem on AI Morph Timeline Junctions",
+      "changes": [
+        "Replaced the circular sparkle icon on AI Morph Bridge timeline junctions with the animated gCut loader emblem while generating or converting to a segment (with reduced-motion static fallback) and the static emblem once complete"
+      ]
+    },
     {
       "version": "1.12.1",
       "type": "tiny",

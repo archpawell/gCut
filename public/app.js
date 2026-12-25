@@ -10227,7 +10227,8 @@
           else if (t && t.type === 'ai_morph') boundaryFrame = endA + r / 2;
 
           const morphPairKey = getAiMorphPairKey(clipA.id, clipB.id);
-          const isMorphBusy = Boolean(t && t.type === 'ai_morph' && state.bridgeInflight.has(morphPairKey));
+          const isMorphPromoting = Boolean(t && t.type === 'ai_morph' && state.bridgePromotingPairKey === morphPairKey);
+          const isMorphBusy = Boolean(t && t.type === 'ai_morph' && (state.bridgeInflight.has(morphPairKey) || isMorphPromoting));
 
           const btn = document.createElement('button');
           btn.type = 'button';
@@ -10239,9 +10240,11 @@
               cls: isMorphBusy ? ['active', 'ai-morph', 'generating'] : ['active', 'ai-morph'],
               icon: 'auto_awesome',
               title: () =>
-                isMorphBusy
-                  ? `AI Morph Bridge (+${r}f — Generating…)`
-                  : `AI Morph Bridge (+${r}f • ${t?.bridgeEngineUsed === 'rife' ? 'RIFE AI' : t?.bridgeEngineUsed === 'ffmpeg' ? 'FFmpeg Flow' : 'Pending'})`,
+                isMorphPromoting
+                  ? `AI Morph Bridge (+${r}f — Converting to Segment…)`
+                  : isMorphBusy
+                    ? `AI Morph Bridge (+${r}f — Generating…)`
+                    : `AI Morph Bridge (+${r}f • ${t?.bridgeEngineUsed === 'rife' ? 'RIFE AI' : t?.bridgeEngineUsed === 'ffmpeg' ? 'FFmpeg Flow' : 'Pending'})`,
             },
             transform: { cls: ['active'], icon: 'blur_on', title: () => 'Transform (1f 50/50 Mix)' },
             dissolve: { cls: ['active', 'xfade'], icon: 'transition_dissolve', title: () => `Cross Dissolve (${r}f overlap)` },
@@ -10296,7 +10299,13 @@
           }
 
           btn.title = titleText;
-          btn.innerHTML = `<span class="material-symbols-rounded">${iconName}</span>`;
+          if (t && t.type === 'ai_morph') {
+            btn.innerHTML = isMorphBusy
+              ? '<picture class="gcut-loader tl-ai-morph-loader" aria-hidden="true"><source media="(prefers-reduced-motion: reduce)" srcset="/gcut_loader_still.png?v=20261225a" /><img src="/gcut_loader.webp?v=20261225a" alt="" class="gcut-loader-img" /></picture>'
+              : '<img src="/gcut_loader_still.png?v=20261225a" alt="" class="tl-ai-morph-icon" aria-hidden="true" />';
+          } else {
+            btn.innerHTML = `<span class="material-symbols-rounded">${iconName}</span>`;
+          }
           btn.addEventListener('mousedown', (e) => e.stopPropagation());
           btn.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -10367,7 +10376,13 @@
             btn.classList.add('open');
           }
           btn.title = titleText;
-          btn.innerHTML = `<span class="material-symbols-rounded">${iconName}</span>`;
+          if (t && t.type === 'ai_morph') {
+            btn.innerHTML = isMorphBusy
+              ? '<picture class="gcut-loader tl-ai-morph-loader" aria-hidden="true"><source media="(prefers-reduced-motion: reduce)" srcset="/gcut_loader_still.png?v=20261225a" /><img src="/gcut_loader.webp?v=20261225a" alt="" class="gcut-loader-img" /></picture>'
+              : '<img src="/gcut_loader_still.png?v=20261225a" alt="" class="tl-ai-morph-icon" aria-hidden="true" />';
+          } else {
+            btn.innerHTML = `<span class="material-symbols-rounded">${iconName}</span>`;
+          }
           btn.addEventListener('mousedown', (e) => e.stopPropagation());
           btn.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -15220,6 +15235,7 @@
     if (state.bridgePromotingPairKey === pairKey) return;
     const rampFrames = Math.max(2, Math.min(24, Math.round(Number(trans.rampFrames) || 8)));
     state.bridgePromotingPairKey = pairKey;
+    renderAllTimelineClips();
     refreshTransitionPopoverUI();
 
     try {
@@ -15292,6 +15308,7 @@
       if (state.bridgePromotingPairKey === pairKey) {
         state.bridgePromotingPairKey = null;
       }
+      renderAllTimelineClips();
       refreshTransitionPopoverUI();
     }
   }
