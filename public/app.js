@@ -14318,8 +14318,18 @@
             );
             // Regenerate 48p or reversed caches automatically if needed
             const updatedSrc = getSourceById(sourceId);
-            if (updatedSrc && getProjectTargetFps() === 48 && !isSourceNatively48(updatedSrc)) {
-              enqueueSource48(sourceId, getProjectInterpEngine());
+            if (updatedSrc && !isSourceNatively48(updatedSrc)) {
+              const t1Using = (state.project?.tracks?.track1 || []).filter((c) => c && c.sourceId === sourceId);
+              const neededEngines = new Set();
+              for (const c of t1Using) {
+                const cfg = getClipEffective48Config(c);
+                if (cfg.enabled && !cfg.keep24 && (cfg.engine === 'rife' || cfg.engine === 'ffmpeg')) {
+                  neededEngines.add(cfg.engine);
+                }
+              }
+              for (const eng of neededEngines) {
+                ensureSourceInterpolated48(sourceId, eng, { quiet: true });
+              }
             }
             const revClips = (state.project?.tracks?.track1 || []).filter((c) => c && c.sourceId === sourceId && c.reversed);
             if (revClips.length > 0) ensureReversedVideoForClips(revClips);

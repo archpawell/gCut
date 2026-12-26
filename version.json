@@ -1,11 +1,21 @@
 {
-  "version": "1.15.0",
+  "version": "1.15.1",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.15.1",
+      "type": "tiny",
+      "date": "2026-12-26",
+      "title": "Post-2K 48 fps Auto-Reinterpolation Fix",
+      "changes": [
+        "Fixed 'enqueueSource48 is not defined' error displayed after completing a 2K upscale (including Apple MetalFX) or downscale on a 48 fps project",
+        "Replaced the missing call with ensureSourceInterpolated48() per effective clip engine (respecting forced per-clip RIFE/FFmpeg settings and skipping Keep 24p clips)"
+      ]
+    },
     {
       "version": "1.15.0",
       "type": "minor",
