@@ -12,7 +12,7 @@
     rel="stylesheet"
   />
   <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261222f" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=20261226f" />
+  <link rel="stylesheet" href="/styles.css?v=20261226g" />
 </head>
 <body>
   <!-- Startup Loading Splash (#8) -->
@@ -40,7 +40,7 @@
           <img id="brandLogoImg" src="/LOGO_B.png?v=20261224a" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.17.0</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.17.1</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -70,7 +70,7 @@
         </picture>
         <span id="reverseStatusText">Reversing 0%</span>
       </div>
-      <button id="scale2kStatusBadge" type="button" class="interp-badge scale2k-badge hidden" title="Scaling video to 2K — click to cancel" aria-label="2K scaling progress">
+      <button id="scale2kStatusBadge" type="button" class="interp-badge scale2k-badge hidden" title="Click to view 2K scaling queue" aria-label="2K scaling queue">
         <picture class="gcut-loader gcut-loader-xs" aria-hidden="true">
           <source media="(prefers-reduced-motion: reduce)" srcset="/gcut_loader_still.png?v=20261225a" />
           <img src="/gcut_loader.webp?v=20261225a" alt="" class="gcut-loader-img" />
@@ -2937,6 +2937,30 @@
     <div id="interpQueueList" class="interp-queue-list"></div>
   </div>
 
+  <!-- 2K Scaling Queue Pop-Up -->
+  <div id="scale2kQueuePopover" class="interp-queue-popover scale2k-queue-popover hidden" role="dialog" aria-label="2K Scaling Queue">
+    <div class="interp-queue-header">
+      <div class="interp-queue-title scale2k-queue-title">
+        <span class="material-symbols-rounded">auto_awesome</span>
+        <strong>2K Scaling Queue</strong>
+      </div>
+      <button id="closeScale2kQueueBtn" type="button" class="icon-btn icon-btn-sm" title="Close">
+        <span class="material-symbols-rounded">close</span>
+      </button>
+    </div>
+    <div id="scale2kQueueList" class="interp-queue-list"></div>
+    <div id="scale2kQueueFooter" class="scale2k-queue-footer">
+      <button id="scale2kCleanQueueBtn" type="button" class="scale2k-queue-action-btn is-clean" title="Remove queued items and let the currently processing item finish">
+        <span class="material-symbols-rounded">layers_clear</span>
+        <span>Clean Queue</span>
+      </button>
+      <button id="scale2kCancelAllBtn" type="button" class="scale2k-queue-action-btn is-cancel-all" title="Cancel all items including the one currently processing">
+        <span class="material-symbols-rounded">cancel</span>
+        <span>Cancel All</span>
+      </button>
+    </div>
+  </div>
+
   <!-- Project Tag Assignment Popover -->
   <div id="projectTagAssignPopover" class="project-tag-popover hidden" role="dialog" aria-label="Assign Project Tags">
     <div class="project-tag-popover-header">
@@ -3057,6 +3081,6 @@
   </div>
 
   <script src="/text-renderer.js?v=20261224a"></script>
-  <script src="/app.js?v=20261226f"></script>
+  <script src="/app.js?v=20261226g"></script>
 </body>
 </html>

@@ -8372,7 +8372,7 @@ app.post('/api/projects/:id/sources/:sourceId/scale-2k', (req, res) => {
     const { tw, th } = compute2kTargetDims(w, h);
     const jobId = `s2k_${crypto.randomBytes(6).toString('hex')}`;
     const job = {
-      id: jobId, projectId: req.params.id, sourceId: source.id, mode, engine: effEngine, inputPath: source.path,
+      id: jobId, projectId: req.params.id, sourceId: source.id, sourceName: String(source.name || ''), mode, engine: effEngine, inputPath: source.path,
       origWidth: w, origHeight: h, targetWidth: tw, targetHeight: th, status: 'queued', percent: 0,
       source: null, project: null, error: null, createdAt: new Date().toISOString(), startedAt: null, completedAt: null,
     };
@@ -8405,6 +8405,44 @@ app.get('/api/projects/:id/scale-2k/:jobId', (req, res) => {
   res.json({ job: pub });
 });
 
+app.post('/api/projects/:id/scale-2k/cancel-queued', (req, res) => {
+  const cancelledIds = [];
+  let runningJobId = null;
+  const nowTs = new Date().toISOString();
+  for (const [jobId, j] of scale2kJobs.entries()) {
+    if (!j || j.projectId !== req.params.id) continue;
+    if (j.status === 'running') {
+      runningJobId = jobId;
+    } else if (j.status === 'queued') {
+      const rt = scale2kJobRuntime.get(jobId);
+      if (rt) rt.cancelled = true;
+      j.status = 'cancelled';
+      j.completedAt = nowTs;
+      cancelledIds.push(jobId);
+    }
+  }
+  res.json({ ok: true, cancelledCount: cancelledIds.length, cancelledIds, runningJobId });
+});
+
+app.post('/api/projects/:id/scale-2k/cancel-all', (req, res) => {
+  const cancelledIds = [];
+  const nowTs = new Date().toISOString();
+  for (const [jobId, j] of scale2kJobs.entries()) {
+    if (!j || j.projectId !== req.params.id) continue;
+    if (j.status === 'queued' || j.status === 'running') {
+      const rt = scale2kJobRuntime.get(jobId);
+      if (rt) {
+        rt.cancelled = true;
+        if (rt.child) terminateExportChildGracefully(rt.child);
+      }
+      j.status = 'cancelled';
+      j.completedAt = nowTs;
+      cancelledIds.push(jobId);
+    }
+  }
+  res.json({ ok: true, cancelledCount: cancelledIds.length, cancelledIds });
+});
+
 app.post('/api/projects/:id/scale-2k/:jobId/cancel', (req, res) => {
   const j = scale2kJobs.get(req.params.jobId);
   if (!j || j.projectId !== req.params.id) return res.status(404).json({ error: '2K scaling job not found' });
@@ -8413,7 +8451,10 @@ app.post('/api/projects/:id/scale-2k/:jobId/cancel', (req, res) => {
     rt.cancelled = true;
     if (rt.child) terminateExportChildGracefully(rt.child);
   }
-  if (j.status === 'queued' || j.status === 'running') j.status = 'cancelled';
+  if (j.status === 'queued' || j.status === 'running') {
+    j.status = 'cancelled';
+    j.completedAt = new Date().toISOString();
+  }
   const { inputPath, ...pub } = j;
   res.json({ ok: true, job: pub });
 });

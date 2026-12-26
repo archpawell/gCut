@@ -1,11 +1,23 @@
 {
-  "version": "1.17.0",
+  "version": "1.17.1",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.17.1",
+      "type": "tiny",
+      "date": "2026-12-26",
+      "title": "2K Scaling Queue Pop-Up & Queue Cancellation Controls",
+      "changes": [
+        "Clicking the 2K scaling badge in the top bar now opens a dedicated 2K Scaling Queue pop-up showing every running, queued, and recently finished job with live progress and engine label",
+        "Added a per-item 'X' cancel button on every active queue row to cancel any queued or currently processing 2K job individually",
+        "Added a yellow 'Clean Queue' button at the bottom of the pop-up to cancel all waiting items while letting the currently processing job finish",
+        "Added a red 'Cancel All' button at the bottom of the pop-up to cancel all waiting items including the job currently processing, backed by atomic cancel-queued and cancel-all endpoints in both server.py and server.js"
+      ]
+    },
     {
       "version": "1.17.0",
       "type": "minor",

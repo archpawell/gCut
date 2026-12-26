@@ -10723,6 +10723,8 @@ def _run_scale2k_ffmpeg_downscale(src_path, tmp_out, tw, th, info, cancel_event,
             '-movflags', '+faststart', tmp_out,
         ]
         code, stderr_tail = _run_ffmpeg_monitored_scale2k(job_id, args_re, cancel_event, on_time_cb=lambda s: progress_cb(min(98, max(2, js_round((s / dur) * 96.0)))))
+    if cancel_event.is_set():
+        raise _ExportCancelledError('2K scaling cancelled by user')
     if code != 0 or not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) == 0:
         raise RuntimeError(stderr_tail.strip()[-400:] or 'FFmpeg 2K downscale failed')
 
@@ -11113,8 +11115,12 @@ def _scale2k_worker_loop():
             with scale2k_jobs_lock:
                 j = scale2k_jobs.get(job_id)
                 if j is not None:
-                    j['status'] = 'failed'
-                    j['error'] = str(exc)
+                    if cancel_ev.is_set() or j.get('status') == 'cancelled':
+                        j['status'] = 'cancelled'
+                        j['error'] = None
+                    else:
+                        j['status'] = 'failed'
+                        j['error'] = str(exc)
                     j['completedAt'] = iso_now()
         finally:
             scale2k_queue.task_done()
@@ -11161,6 +11167,7 @@ def enqueue_scale2k_job(proj_id, paths_obj, source, mode, engine):
             'id': job_id,
             'projectId': proj_id,
             'sourceId': source['id'],
+            'sourceName': str(source.get('name') or ''),
             'mode': mode,
             'engine': eff_engine,
             'inputPath': src_path,
@@ -11779,6 +11786,8 @@ RE_PROJECT_SCALE2K = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/scale-2
 RE_PROJECT_SELECT_VERSION = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/select-version$')
 RE_PROJECT_SCALE2K_LIST = re.compile(r'^/api/projects/([^/]+)/scale-2k$')
 RE_PROJECT_SCALE2K_JOB = re.compile(r'^/api/projects/([^/]+)/scale-2k/([^/]+)$')
+RE_PROJECT_SCALE2K_CANCEL_QUEUED = re.compile(r'^/api/projects/([^/]+)/scale-2k/cancel-queued$')
+RE_PROJECT_SCALE2K_CANCEL_ALL = re.compile(r'^/api/projects/([^/]+)/scale-2k/cancel-all$')
 RE_PROJECT_SCALE2K_CANCEL = re.compile(r'^/api/projects/([^/]+)/scale-2k/([^/]+)/cancel$')
 RE_PROJECT_AI_MORPH_PROMOTE = re.compile(r'^/api/projects/([^/]+)/transitions/ai-morph/promote$')
 RE_PROJECT_AI_MORPH = re.compile(r'^/api/projects/([^/]+)/transitions/ai-morph$')
@@ -12674,6 +12683,18 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             return self._handle_reverse_source(
                 urllib.parse.unquote(m.group(1)),
                 urllib.parse.unquote(m.group(2)),
+            )
+
+        m = RE_PROJECT_SCALE2K_CANCEL_QUEUED.match(req_path)
+        if m:
+            return self._handle_cancel_scale2k_queued(
+                urllib.parse.unquote(m.group(1)),
+            )
+
+        m = RE_PROJECT_SCALE2K_CANCEL_ALL.match(req_path)
+        if m:
+            return self._handle_cancel_scale2k_all(
+                urllib.parse.unquote(m.group(1)),
             )
 
         m = RE_PROJECT_SCALE2K_CANCEL.match(req_path)
@@ -16583,6 +16604,59 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
 
+    def _handle_cancel_scale2k_queued(self, proj_id):
+        self._drain_request_body()
+        cancelled_ids = []
+        running_id = None
+        now_ts = iso_now()
+        with scale2k_jobs_lock:
+            for job_id, job in scale2k_jobs.items():
+                if not job or job.get('projectId') != proj_id:
+                    continue
+                st = job.get('status')
+                if st == 'running':
+                    running_id = job_id
+                elif st == 'queued':
+                    rt = scale2k_job_runtime.get(job_id)
+                    if rt is not None:
+                        rt['cancelEvent'].set()
+                    job['status'] = 'cancelled'
+                    job['completedAt'] = now_ts
+                    cancelled_ids.append(job_id)
+        return self.send_json(200, {
+            'ok': True,
+            'cancelledCount': len(cancelled_ids),
+            'cancelledIds': cancelled_ids,
+            'runningJobId': running_id,
+        })
+
+    def _handle_cancel_scale2k_all(self, proj_id):
+        self._drain_request_body()
+        cancelled_ids = []
+        procs_to_stop = []
+        now_ts = iso_now()
+        with scale2k_jobs_lock:
+            for job_id, job in scale2k_jobs.items():
+                if not job or job.get('projectId') != proj_id:
+                    continue
+                if job.get('status') in ('queued', 'running'):
+                    rt = scale2k_job_runtime.get(job_id)
+                    if rt is not None:
+                        rt['cancelEvent'].set()
+                        p = rt.get('proc')
+                        if p is not None:
+                            procs_to_stop.append(p)
+                    job['status'] = 'cancelled'
+                    job['completedAt'] = now_ts
+                    cancelled_ids.append(job_id)
+        for p in procs_to_stop:
+            _terminate_process_gracefully(p)
+        return self.send_json(200, {
+            'ok': True,
+            'cancelledCount': len(cancelled_ids),
+            'cancelledIds': cancelled_ids,
+        })
+
     def _handle_cancel_scale2k(self, proj_id, job_id):
         self._drain_request_body()
         proc_to_stop = None
@@ -16598,6 +16672,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 rt['cancelEvent'].set()
                 proc_to_stop = rt.get('proc')
             job['status'] = 'cancelled'
+            job['completedAt'] = iso_now()
             pub = {k: v for k, v in job.items() if k != 'inputPath'}
         if proc_to_stop is not None:
             _terminate_process_gracefully(proc_to_stop)

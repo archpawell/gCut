@@ -337,6 +337,9 @@
     activeInterpolations: new Map(), // `${sourceId}::${engine}` -> { jobId, sourceId, status, percent, engine }
     activeReversals: new Map(), // `${sourceId}::${cacheKey}` -> { jobId, sourceId, cacheKey, status, percent }
     activeScale2kJobs: new Map(), // sourceId -> job
+    scale2kQueueOpen: false,
+    recentScale2kHistory: new Map(), // jobId -> job
+    suppressedScale2kCancelToasts: new Set(), // jobIds cancelled via queue UI
     sourceContextSourceId: null,
     upscale2kSourceId: null,
     selectedUpscale2kEngine: 'realesrgan',
@@ -379,6 +382,12 @@
     reverseStatusText: document.getElementById('reverseStatusText'),
     scale2kStatusBadge: document.getElementById('scale2kStatusBadge'),
     scale2kStatusText: document.getElementById('scale2kStatusText'),
+    scale2kQueuePopover: document.getElementById('scale2kQueuePopover'),
+    closeScale2kQueueBtn: document.getElementById('closeScale2kQueueBtn'),
+    scale2kQueueList: document.getElementById('scale2kQueueList'),
+    scale2kQueueFooter: document.getElementById('scale2kQueueFooter'),
+    scale2kCleanQueueBtn: document.getElementById('scale2kCleanQueueBtn'),
+    scale2kCancelAllBtn: document.getElementById('scale2kCancelAllBtn'),
     sourceContextMenu: document.getElementById('sourceContextMenu'),
     sourceCtxHeader: document.getElementById('sourceCtxHeader'),
     sourceCtxVersionsSection: document.getElementById('sourceCtxVersionsSection'),
@@ -3386,6 +3395,7 @@
     closeTransitionPopover();
     closeFxMenuPopover();
     closeTextMenuPopover();
+    closeScale2kQueuePopover();
     state.interpQueueOpen = true;
     renderInterpQueuePopover();
     el.interpQueuePopover.classList.remove('hidden');
@@ -4101,6 +4111,7 @@
     state.activeReversals.clear();
     syncReverseStatusBadgeUI();
     ensureReversedVideoForClips((state.project.tracks?.track1 || []).filter((c) => c && c.reversed));
+    resumeProjectScale2kJobs(project.id);
   }
 
   function normalizeClientTag(rawTag) {
@@ -5206,6 +5217,7 @@
     if (!state.project || state.previewSourceId || state.fullscreenActive) return;
     if (state.expandedPreviewActive) return;
     closeInterpQueuePopover();
+    closeScale2kQueuePopover();
     state.expandedPreviewActive = true;
     document.body.classList.add('is-expanded-preview');
     syncExpandedPreviewHud();
@@ -5236,6 +5248,7 @@
   function openProjectsModal() {
     exitExpandedPreviewMode();
     closeInterpQueuePopover();
+    closeScale2kQueuePopover();
     closeProjectTagPopover();
     hideInlineNewTagForm();
     state.projectTagFilter = '__all__';
@@ -11006,6 +11019,7 @@
     closeFxMenuPopover();
     closeTextMenuPopover();
     closeInterpQueuePopover();
+    closeScale2kQueuePopover();
     state.transitionPopover = { fromClipId, toClipId, edge };
     el.transitionPopover.classList.remove('hidden');
     refreshTransitionPopoverUI();
@@ -11039,6 +11053,7 @@
 
     closeFxMenuPopover();
     closeInterpQueuePopover();
+    closeScale2kQueuePopover();
     state.transitionPopover = { fromClipId: clipA.id, toClipId: clipB.id, edge: null };
     el.transitionPopover.classList.remove('hidden');
     refreshTransitionPopoverUI();
@@ -12354,6 +12369,7 @@
     closeVideoClipContextMenu();
     closeFxClipContextMenu();
     closeTransitionPopover();
+    closeScale2kQueuePopover();
 
     state.fxMenuTargetFrame = Math.max(0, Math.round(targetFrame || 0));
     el.fxMenuPopover.classList.remove('hidden');
@@ -12659,6 +12675,7 @@
     closeAudioClipContextMenu();
     closeTransitionPopover();
     closeTextClipContextMenu();
+    closeScale2kQueuePopover();
     state.textMenuTargetFrame = Math.max(0, Math.round(Number(targetFrame) || 0));
     state.textMenuOpen = true;
     el.textMenuPopover.classList.remove('hidden');
@@ -14868,18 +14885,269 @@
     if (state.upscale2kSourceId === src.id) renderUpscale2kEngines();
   }
 
+  function formatScale2kQueueEngineLabel(job) {
+    if (!job) return 'FFmpeg';
+    const eng = String(job.engine || 'ffmpeg').trim().toLowerCase();
+    if (eng === 'ffmpeg') return job.mode === 'downscale' ? 'Down 2K' : 'FFmpeg';
+    const map = {
+      realesrgan: 'Real-ESRGAN',
+      realcugan: 'Real-CUGAN',
+      waifu2x: 'Waifu2x',
+      mpv_shaders: 'GPU Shaders',
+      apple_metalfx: 'MetalFX',
+    };
+    return map[eng] || eng;
+  }
+
+  function recordScale2kHistory(job) {
+    if (!job || !job.id) return;
+    if (state.recentScale2kHistory.has(job.id)) {
+      state.recentScale2kHistory.delete(job.id);
+    }
+    state.recentScale2kHistory.set(job.id, { ...job });
+    while (state.recentScale2kHistory.size > 8) {
+      const oldestKey = state.recentScale2kHistory.keys().next().value;
+      if (oldestKey === undefined) break;
+      state.recentScale2kHistory.delete(oldestKey);
+    }
+  }
+
+  function closeScale2kQueuePopover() {
+    state.scale2kQueueOpen = false;
+    if (el.scale2kQueuePopover) el.scale2kQueuePopover.classList.add('hidden');
+  }
+
+  function renderScale2kQueuePopover() {
+    if (!el.scale2kQueueList) return;
+    const active = Array.from(state.activeScale2kJobs.values()).filter(
+      (j) => j && (j.status === 'queued' || j.status === 'running')
+    );
+    active.sort((a, b) => {
+      const ra = a.status === 'running' ? 0 : 1;
+      const rb = b.status === 'running' ? 0 : 1;
+      if (ra !== rb) return ra - rb;
+      return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+    });
+    const activeIds = new Set(active.map((j) => j.id));
+    const recent = Array.from(state.recentScale2kHistory.values())
+      .filter((j) => j && !activeIds.has(j.id))
+      .slice(-6)
+      .reverse();
+    const rows = active.concat(recent);
+
+    const queuedCount = active.filter((j) => j.status === 'queued').length;
+    if (el.scale2kCleanQueueBtn) {
+      el.scale2kCleanQueueBtn.disabled = queuedCount === 0;
+      el.scale2kCleanQueueBtn.title =
+        queuedCount > 0
+          ? `Remove ${queuedCount} queued item(s) — keep current job running`
+          : 'No queued items to clean';
+    }
+    if (el.scale2kCancelAllBtn) {
+      el.scale2kCancelAllBtn.disabled = active.length === 0;
+      el.scale2kCancelAllBtn.title =
+        active.length > 0
+          ? `Cancel all ${active.length} item(s) including the one currently processing`
+          : 'No active 2K scaling jobs';
+    }
+
+    if (rows.length === 0) {
+      el.scale2kQueueList.innerHTML = '<div class="interp-queue-empty">No 2K scaling jobs active.</div>';
+      return;
+    }
+
+    el.scale2kQueueList.innerHTML = rows
+      .map((j) => {
+        const src = getSourceById(j.sourceId);
+        const name = escapeHtml(src?.name || j.sourceName || j.sourceId || 'Clip');
+        const engText = escapeHtml(formatScale2kQueueEngineLabel(j));
+        const isActive = j.status === 'queued' || j.status === 'running';
+        const isRunning = j.status === 'running';
+        const isDone = j.status === 'completed';
+        const isCancelled = j.status === 'cancelled';
+        const isFailed = j.status === 'failed';
+        const pct = isDone
+          ? 100
+          : isCancelled
+            ? Math.max(0, Math.min(100, Math.round(Number(j.percent) || 0)))
+            : Math.max(0, Math.min(99, Math.round(Number(j.percent) || 0)));
+        const statusText = isDone
+          ? 'Done'
+          : isCancelled
+            ? 'Cancelled'
+            : isFailed
+              ? 'Failed'
+              : isRunning
+                ? `${pct}%`
+                : 'Queued';
+        const statusCls = isCancelled ? ' is-cancelled' : isFailed ? ' is-failed' : '';
+        const fillCls = isCancelled ? ' is-cancelled' : isFailed ? ' is-failed' : '';
+        const miniLoaderHtml = isRunning
+          ? '<picture class="gcut-loader gcut-loader-xs" aria-hidden="true"><source media="(prefers-reduced-motion: reduce)" srcset="/gcut_loader_still.png?v=20261225a" /><img src="/gcut_loader.webp?v=20261225a" alt="" class="gcut-loader-img" /></picture>'
+          : '';
+        const cancelBtnHtml = isActive
+          ? `<button type="button" class="scale2k-queue-cancel-btn" data-job-id="${escapeHtml(j.id)}" data-source-id="${escapeHtml(j.sourceId || '')}" title="Cancel ${name}" aria-label="Cancel ${name}"><span class="material-symbols-rounded">close</span></button>`
+          : '';
+        return `<div class="interp-queue-item" data-job-id="${escapeHtml(j.id)}" data-status="${escapeHtml(j.status || '')}">
+          <div class="interp-queue-row">
+            <span class="interp-queue-name-wrap">
+              ${miniLoaderHtml}
+              <span class="interp-queue-name" title="${name}">${name}</span>
+            </span>
+            <span class="interp-queue-meta">
+              <span class="interp-queue-eng scale2k-queue-eng">${engText}</span>
+              <span class="scale2k-queue-status${statusCls}">${statusText}</span>
+              ${cancelBtnHtml}
+            </span>
+          </div>
+          <div class="interp-queue-bar">
+            <div class="interp-queue-bar-fill scale2k-queue-bar-fill${fillCls}" style="width:${pct}%"></div>
+          </div>
+        </div>`;
+      })
+      .join('');
+  }
+
+  function toggleScale2kQueuePopover() {
+    if (!el.scale2kQueuePopover || !el.scale2kStatusBadge) return;
+    if (state.scale2kQueueOpen) {
+      closeScale2kQueuePopover();
+      return;
+    }
+    closeTransitionPopover();
+    closeFxMenuPopover();
+    closeTextMenuPopover();
+    closeInterpQueuePopover();
+    state.scale2kQueueOpen = true;
+    renderScale2kQueuePopover();
+    el.scale2kQueuePopover.classList.remove('hidden');
+    const r = el.scale2kStatusBadge.getBoundingClientRect();
+    const popW = el.scale2kQueuePopover.offsetWidth || 340;
+    const left = Math.max(8, Math.min(window.innerWidth - popW - 8, r.left));
+    el.scale2kQueuePopover.style.left = `${left}px`;
+    el.scale2kQueuePopover.style.top = `${Math.round(r.bottom + 6)}px`;
+  }
+
+  async function cancelSingleScale2kJob(jobId, sourceId) {
+    if (!state.project || !jobId) return;
+    const projectId = state.project.id;
+    const existing = state.activeScale2kJobs.get(sourceId) || Array.from(state.activeScale2kJobs.values()).find((j) => j && j.id === jobId);
+    const src = sourceId ? getSourceById(sourceId) : null;
+    const label = src?.name || existing?.sourceName || 'clip';
+    state.suppressedScale2kCancelToasts.add(jobId);
+    try {
+      const res = await apiJson(
+        `/api/projects/${encodeURIComponent(projectId)}/scale-2k/${encodeURIComponent(jobId)}/cancel`,
+        { method: 'POST' }
+      );
+      const finalJob = res?.job || (existing ? { ...existing, status: 'cancelled' } : { id: jobId, sourceId, sourceName: label, status: 'cancelled' });
+      const targetSid = finalJob.sourceId || sourceId;
+      if (targetSid && state.activeScale2kJobs.get(targetSid)?.id === jobId) {
+        state.activeScale2kJobs.delete(targetSid);
+      }
+      recordScale2kHistory(finalJob);
+      syncScale2kStatusBadgeUI();
+      renderSourcesList();
+      showToast(`Cancelled 2K scaling for "${label}".`, 'info');
+    } catch (err) {
+      state.suppressedScale2kCancelToasts.delete(jobId);
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function cleanScale2kQueue() {
+    if (!state.project) return;
+    const projectId = state.project.id;
+    try {
+      const res = await apiJson(
+        `/api/projects/${encodeURIComponent(projectId)}/scale-2k/cancel-queued`,
+        { method: 'POST' }
+      );
+      const cancelledIds = Array.isArray(res?.cancelledIds) ? res.cancelledIds : [];
+      const cancelledSet = new Set(cancelledIds);
+      for (const cid of cancelledIds) state.suppressedScale2kCancelToasts.add(cid);
+      for (const [sid, j] of Array.from(state.activeScale2kJobs.entries())) {
+        if (j && cancelledSet.has(j.id)) {
+          state.activeScale2kJobs.delete(sid);
+          recordScale2kHistory({ ...j, status: 'cancelled' });
+        }
+      }
+      syncScale2kStatusBadgeUI();
+      renderSourcesList();
+      if (cancelledIds.length > 0) {
+        showToast(`Cleared ${cancelledIds.length} queued 2K job(s); current job will finish.`, 'info');
+      } else {
+        showToast('No queued 2K jobs to clean.', 'info');
+      }
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function cancelAllScale2kJobs() {
+    if (!state.project) return;
+    const projectId = state.project.id;
+    try {
+      const res = await apiJson(
+        `/api/projects/${encodeURIComponent(projectId)}/scale-2k/cancel-all`,
+        { method: 'POST' }
+      );
+      const cancelledIds = Array.isArray(res?.cancelledIds) ? res.cancelledIds : [];
+      for (const cid of cancelledIds) state.suppressedScale2kCancelToasts.add(cid);
+      for (const [sid, j] of Array.from(state.activeScale2kJobs.entries())) {
+        if (j) recordScale2kHistory({ ...j, status: 'cancelled' });
+        state.activeScale2kJobs.delete(sid);
+      }
+      syncScale2kStatusBadgeUI();
+      renderSourcesList();
+      if (cancelledIds.length > 0) {
+        showToast(`Cancelled all ${cancelledIds.length} 2K scaling job(s).`, 'info');
+      }
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
   function syncScale2kStatusBadgeUI() {
     if (!el.scale2kStatusBadge || !el.scale2kStatusText) return;
     const jobs = Array.from(state.activeScale2kJobs.values()).filter((j) => j && (j.status === 'queued' || j.status === 'running'));
     if (jobs.length === 0) {
       el.scale2kStatusBadge.classList.add('hidden');
+      if (state.scale2kQueueOpen) closeScale2kQueuePopover();
+      state.recentScale2kHistory.clear();
       return;
     }
     const active = jobs.find((j) => j.status === 'running') || jobs[0];
     const pct = Math.max(0, Math.min(99, Math.round(Number(active.percent) || 0)));
     el.scale2kStatusText.textContent = `2K ${pct}%`;
-    el.scale2kStatusBadge.title = `${active.mode === 'downscale' ? 'Downscaling' : 'Upscaling'} to 2K (${active.engine}) — click to cancel`;
+    el.scale2kStatusBadge.title =
+      jobs.length > 1
+        ? `${jobs.length} clips in 2K scaling queue — click to manage queue`
+        : 'Click to view 2K scaling queue';
     el.scale2kStatusBadge.classList.remove('hidden');
+    if (state.scale2kQueueOpen) renderScale2kQueuePopover();
+  }
+
+  async function resumeProjectScale2kJobs(projectId) {
+    if (!projectId) return;
+    state.activeScale2kJobs.clear();
+    state.recentScale2kHistory.clear();
+    state.suppressedScale2kCancelToasts.clear();
+    closeScale2kQueuePopover();
+    try {
+      const data = await apiJson(`/api/projects/${encodeURIComponent(projectId)}/scale-2k`);
+      if (!state.project || state.project.id !== projectId) return;
+      for (const job of data?.jobs || []) {
+        if (job && (job.status === 'queued' || job.status === 'running') && job.sourceId) {
+          state.activeScale2kJobs.set(job.sourceId, job);
+          pollScale2kJob(projectId, job.sourceId, job.id);
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+    syncScale2kStatusBadgeUI();
+    renderSourcesList();
   }
 
   function pollScale2kJob(projectId, sourceId, jobId) {
@@ -14892,12 +15160,21 @@
           const data = await apiJson(`/api/projects/${encodeURIComponent(projectId)}/scale-2k/${encodeURIComponent(jobId)}`);
           const j = data?.job;
           if (!j) break;
-          state.activeScale2kJobs.set(sourceId, j);
-          syncScale2kStatusBadgeUI();
-          renderSourcesList();
-          if (j.status === 'completed') {
-            state.activeScale2kJobs.delete(sourceId);
+          if (state.recentScale2kHistory.has(j.id) && (j.status === 'queued' || j.status === 'running')) {
+            continue;
+          }
+          if (j.status === 'queued' || j.status === 'running') {
+            state.activeScale2kJobs.set(sourceId, j);
             syncScale2kStatusBadgeUI();
+            renderSourcesList();
+            continue;
+          }
+          if (state.activeScale2kJobs.get(sourceId)?.id === jobId) {
+            state.activeScale2kJobs.delete(sourceId);
+          }
+          recordScale2kHistory(j);
+          syncScale2kStatusBadgeUI();
+          if (j.status === 'completed') {
             if (j.project && state.project && state.project.id === projectId) {
               state.project = normalizeProjectModel(j.project);
             }
@@ -14936,11 +15213,11 @@
             break;
           }
           if (j.status === 'failed' || j.status === 'cancelled') {
-            state.activeScale2kJobs.delete(sourceId);
-            syncScale2kStatusBadgeUI();
             renderSourcesList();
             if (j.status === 'failed') {
               showToast(`2K scaling failed: ${j.error || 'Unknown error'}`, 'error');
+            } else if (state.suppressedScale2kCancelToasts.has(jobId)) {
+              state.suppressedScale2kCancelToasts.delete(jobId);
             } else {
               showToast('2K scaling cancelled.', 'info');
             }
@@ -14948,7 +15225,9 @@
           }
         }
       } catch (err) {
-        state.activeScale2kJobs.delete(sourceId);
+        if (state.activeScale2kJobs.get(sourceId)?.id === jobId) {
+          state.activeScale2kJobs.delete(sourceId);
+        }
         syncScale2kStatusBadgeUI();
         renderSourcesList();
         showToast(err.message, 'error');
@@ -23306,6 +23585,14 @@
         closeInterpQueuePopover();
       }
       if (
+        state.scale2kQueueOpen &&
+        el.scale2kQueuePopover &&
+        !el.scale2kQueuePopover.contains(e.target) &&
+        !(el.scale2kStatusBadge && el.scale2kStatusBadge.contains(e.target))
+      ) {
+        closeScale2kQueuePopover();
+      }
+      if (
         state.tagPopoverProjectId &&
         el.projectTagAssignPopover &&
         !el.projectTagAssignPopover.contains(e.target) &&
@@ -24168,13 +24455,29 @@
       });
     }
     if (el.scale2kStatusBadge) {
-      el.scale2kStatusBadge.onclick = async () => {
-        const active = Array.from(state.activeScale2kJobs.values()).find((j) => j && (j.status === 'queued' || j.status === 'running'));
-        if (!active || !state.project) return;
-        try {
-          await apiJson(`/api/projects/${encodeURIComponent(state.project.id)}/scale-2k/${encodeURIComponent(active.id)}/cancel`, { method: 'POST' });
-        } catch {}
+      el.scale2kStatusBadge.onclick = (e) => {
+        e.stopPropagation();
+        toggleScale2kQueuePopover();
       };
+    }
+    if (el.closeScale2kQueueBtn) {
+      el.closeScale2kQueueBtn.onclick = closeScale2kQueuePopover;
+    }
+    if (el.scale2kCleanQueueBtn) {
+      el.scale2kCleanQueueBtn.onclick = cleanScale2kQueue;
+    }
+    if (el.scale2kCancelAllBtn) {
+      el.scale2kCancelAllBtn.onclick = cancelAllScale2kJobs;
+    }
+    if (el.scale2kQueueList) {
+      el.scale2kQueueList.addEventListener('click', (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest('.scale2k-queue-cancel-btn') : null;
+        if (!btn) return;
+        e.stopPropagation();
+        const jobId = btn.dataset.jobId || '';
+        const sourceId = btn.dataset.sourceId || '';
+        if (jobId) cancelSingleScale2kJob(jobId, sourceId);
+      });
     }
     if (el.copyAutoScriptBtn) {
       el.copyAutoScriptBtn.onclick = async () => {
@@ -24592,11 +24895,12 @@
         closeLutDeleteConfirmPopover();
         return;
       }
-      if (e.key === 'Escape' && (state.a0MenuOpen || state.fxMenuOpen || state.textMenuOpen || state.interpQueueOpen || state.tagPopoverProjectId || state.videoContextClipId || state.sourceContextSourceId || state.colorMatchPopoverOpen || state.audioContextClipId || state.fxContextFilterId || state.activeTextContextId)) {
+      if (e.key === 'Escape' && (state.a0MenuOpen || state.fxMenuOpen || state.textMenuOpen || state.interpQueueOpen || state.scale2kQueueOpen || state.tagPopoverProjectId || state.videoContextClipId || state.sourceContextSourceId || state.colorMatchPopoverOpen || state.audioContextClipId || state.fxContextFilterId || state.activeTextContextId)) {
         closeA0MenuPopover();
         closeFxMenuPopover();
         closeTextMenuPopover();
         closeInterpQueuePopover();
+        closeScale2kQueuePopover();
         closeProjectTagPopover();
         closeVideoClipContextMenu();
         closeSourceContextMenu();
