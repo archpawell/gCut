@@ -343,6 +343,7 @@
     videoContextClipId: null,
     audioContextClipId: null,
     audioContextTrackKey: null,
+    openAudioFxGroupId: null,
     fxContextFilterId: null,
     pngResults: [],
     pngConverting: false,
@@ -914,6 +915,9 @@
     ctxKeep24Label: document.getElementById('ctxKeep24Label'),
     ctxReset48DefaultBtn: document.getElementById('ctxReset48DefaultBtn'),
     ctxReset48DefaultLabel: document.getElementById('ctxReset48DefaultLabel'),
+    ctxVideoScale2kDivider: document.getElementById('ctxVideoScale2kDivider'),
+    ctxVideoUpscale2kBtn: document.getElementById('ctxVideoUpscale2kBtn'),
+    ctxVideoDownscale2kBtn: document.getElementById('ctxVideoDownscale2kBtn'),
     ctxAddLinkA0Btn: document.getElementById('ctxAddLinkA0Btn'),
     ctxToggleA0MuteBtn: document.getElementById('ctxToggleA0MuteBtn'),
     ctxToggleA0MuteLabel: document.getElementById('ctxToggleA0MuteLabel'),
@@ -935,6 +939,13 @@
     ctxClearBeatsBtn: document.getElementById('ctxClearBeatsBtn'),
     ctxClearBeatsLabel: document.getElementById('ctxClearBeatsLabel'),
     ctxAudioBeatsDivider: document.getElementById('ctxAudioBeatsDivider'),
+    ctxAudioFxSection: document.getElementById('ctxAudioFxSection'),
+    ctxAudioFxCountBadge: document.getElementById('ctxAudioFxCountBadge'),
+    ctxAudioFxClearBtn: document.getElementById('ctxAudioFxClearBtn'),
+    ctxAudioFxMixRow: document.getElementById('ctxAudioFxMixRow'),
+    ctxAudioFxMixSlider: document.getElementById('ctxAudioFxMixSlider'),
+    ctxAudioFxMixVal: document.getElementById('ctxAudioFxMixVal'),
+    ctxAudioFxGroups: document.getElementById('ctxAudioFxGroups'),
     ctxToggleAudioMuteBtn: document.getElementById('ctxToggleAudioMuteBtn'),
     ctxToggleAudioMuteLabel: document.getElementById('ctxToggleAudioMuteLabel'),
     ctxDeleteAudioBtn: document.getElementById('ctxDeleteAudioBtn'),
@@ -1584,6 +1595,99 @@
     }
   }
 
+  const AUDIO_FX_GROUPS = [
+    {
+      id: 'devices',
+      label: 'Devices & Speakers',
+      icon: 'volume_up',
+      items: [
+        { id: 'headphones_bleed', name: 'Headphones Bleed', desc: 'Tinny high-passed leak from nearby earbuds' },
+        { id: 'cell_phone', name: 'Cell Phone Speaker', desc: 'Tight punchy smartphone speaker tone' },
+        { id: 'phone_call', name: 'Phone Call / Voicemail', desc: 'Narrow 300–3100 Hz telephony band' },
+        { id: 'walkie_talkie', name: 'Walkie-Talkie / Radio', desc: 'Compressed radio band with crunchy grit' },
+        { id: 'megaphone', name: 'Megaphone / Intercom', desc: 'Harsh PA horn peak with short slap echo' },
+        { id: 'old_tv', name: 'Old TV / Vintage Radio', desc: 'Warm midrange box with gentle flutter' },
+        { id: 'car_stereo_outside', name: 'Car Stereo (Outside)', desc: 'Steep muffled bass thumps through glass' },
+      ],
+    },
+    {
+      id: 'environments',
+      label: 'Obstacles, Distance & Environments',
+      icon: 'blur_on',
+      items: [
+        { id: 'underwater', name: 'Underwater', desc: 'Deep low-pass muffling with liquid wobble' },
+        { id: 'behind_door', name: 'Behind a Closed Door', desc: 'Muted next-room sound through walls' },
+        { id: 'inside_helmet', name: 'Inside a Helmet / Mask', desc: 'Boxy close cavity resonance and highs cut' },
+        { id: 'far_away', name: 'Far Away / Outdoors', desc: 'Distant air roll-off with soft reflection' },
+        { id: 'club_outside', name: 'Club Outside the Door', desc: 'Sub-bass thump and muffled room tail' },
+      ],
+    },
+    {
+      id: 'echo_space',
+      label: 'Echo & Space (Reverb / Delay)',
+      icon: 'graphic_eq',
+      items: [
+        { id: 'small_room', name: 'Small Room / Bathroom', desc: 'Short bright tiled-room reflections' },
+        { id: 'hall_cathedral', name: 'Hall / Cathedral', desc: 'Wide spacious long reverb tail' },
+        { id: 'cave_tunnel', name: 'Cave / Tunnel', desc: 'Dark cavernous multi-tap echoes' },
+        { id: 'canyon_echo', name: 'Canyon / Mountain Echo', desc: 'Repeating distant rhythmic echoes' },
+        { id: 'slapback_echo', name: 'Slapback Echo', desc: 'Crisp single 115 ms alley bounce' },
+      ],
+    },
+    {
+      id: 'character_fx',
+      label: 'Character, Mood & Stylized FX',
+      icon: 'auto_awesome',
+      items: [
+        { id: 'dream_flashback', name: 'Dream / Flashback', desc: 'Soft airy shimmer with lush tail' },
+        { id: 'ringing_ears', name: 'Dazed / Ringing Ears', desc: 'Deeply muffled stunned perception' },
+        { id: 'robot_cyborg', name: 'Robot / Cyborg', desc: 'Metallic comb flanger voice texture' },
+        { id: 'deep_voice', name: 'Deep Voice (Giant)', desc: 'Lower pitch preserving clip timing' },
+        { id: 'high_voice', name: 'High Voice (Tiny)', desc: 'Higher pitch preserving clip timing' },
+        { id: 'ghost_ethereal', name: 'Ghost / Ethereal', desc: 'Airy haunting chorus and long tail' },
+        { id: 'lofi_vhs', name: 'VHS / Lo-Fi Tape', desc: 'Rolled-off highs with subtle tape wobble' },
+      ],
+    },
+  ];
+  const AUDIO_FX_PRESET_MAP = new Map();
+  for (const grp of AUDIO_FX_GROUPS) {
+    for (const item of grp.items) {
+      AUDIO_FX_PRESET_MAP.set(item.id, { ...item, groupId: grp.id, groupLabel: grp.label });
+    }
+  }
+
+  function normalizeAudioFxList(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    const seen = new Set();
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const id = String(item.id || '').trim();
+      if (!AUDIO_FX_PRESET_MAP.has(id) || seen.has(id)) continue;
+      const num = Number(item.mix);
+      const mix = Number.isFinite(num) ? Math.max(0, Math.min(100, Math.round(num))) : 100;
+      if (mix <= 0) continue;
+      seen.add(id);
+      out.push({ id, mix });
+      if (out.length >= 6) break;
+    }
+    return out;
+  }
+
+  function cloneAudioFxList(raw) {
+    const clean = normalizeAudioFxList(raw);
+    return clean.length > 0 ? clean.map((fx) => ({ id: fx.id, mix: fx.mix })) : null;
+  }
+
+  function getAudioFxKey(raw) {
+    const clean = normalizeAudioFxList(raw);
+    return clean.map((fx) => `${fx.id}:${fx.mix}`).join('|');
+  }
+
+  function getAudioFxMeta(id) {
+    return AUDIO_FX_PRESET_MAP.get(id) || null;
+  }
+
   function normalizeProjectModel(project) {
     if (!project || typeof project !== 'object') return project;
     if (!project.tracks || typeof project.tracks !== 'object') {
@@ -1642,6 +1746,12 @@
         delete clip.beatBpm;
       }
     };
+    const normalizeClipAudioFx = (clip) => {
+      if (!clip || typeof clip !== 'object') return;
+      const fx = normalizeAudioFxList(clip.audioFx);
+      if (fx.length > 0) clip.audioFx = fx;
+      else delete clip.audioFx;
+    };
 
     project.tracks.track0 = Array.isArray(project.tracks.track0)
       ? project.tracks.track0.map((c) => {
@@ -1656,6 +1766,7 @@
           delete next.lockGroupId;
           delete next.avLockGroupId;
           normalizeClipBeatFields(next);
+          normalizeClipAudioFx(next);
           return next;
         })
       : [];
@@ -1671,6 +1782,7 @@
             if (avGid) next.avLockGroupId = avGid;
             else delete next.avLockGroupId;
             normalizeClipBeatFields(next);
+            normalizeClipAudioFx(next);
             return next;
           })
         : [];
@@ -7580,6 +7692,7 @@
       const clone = {
         ...it.clip,
         ...(Array.isArray(it.clip.beatTimesSec) ? { beatTimesSec: it.clip.beatTimesSec.slice() } : {}),
+        ...(cloneAudioFxList(it.clip.audioFx) ? { audioFx: cloneAudioFxList(it.clip.audioFx) } : {}),
         id: makeClipId(),
         timelineStartFrame: Math.max(0, Math.round((it.clip.timelineStartFrame || 0) + spanLen)),
       };
@@ -8026,6 +8139,7 @@
       state.project.tracks.track0.push({
         ...origA0,
         ...(Array.isArray(origA0.beatTimesSec) ? { beatTimesSec: origA0.beatTimesSec.slice() } : {}),
+        ...(cloneAudioFxList(origA0.audioFx) ? { audioFx: cloneAudioFxList(origA0.audioFx) } : {}),
         id: makeClipId(),
         linkedVideoClipId: clonedV.id,
       });
@@ -8051,6 +8165,7 @@
       const clonedA = {
         ...it.clip,
         ...(Array.isArray(it.clip.beatTimesSec) ? { beatTimesSec: it.clip.beatTimesSec.slice() } : {}),
+        ...(cloneAudioFxList(it.clip.audioFx) ? { audioFx: cloneAudioFxList(it.clip.audioFx) } : {}),
         id: makeClipId(),
         timelineStartFrame: Math.max(0, Math.round(cloneSpanStart + offset)),
         avLockGroupId: newAvGid,
@@ -8202,6 +8317,7 @@
         state.project.tracks.track0.push({
           ...origA0,
           ...(Array.isArray(origA0.beatTimesSec) ? { beatTimesSec: origA0.beatTimesSec.slice() } : {}),
+        ...(cloneAudioFxList(origA0.audioFx) ? { audioFx: cloneAudioFxList(origA0.audioFx) } : {}),
           id: makeClipId(),
           linkedVideoClipId: oldToNewId.get(orig.id),
         });
@@ -8723,6 +8839,7 @@
     const clone = {
       ...orig,
       ...(Array.isArray(orig.beatTimesSec) ? { beatTimesSec: orig.beatTimesSec.slice() } : {}),
+      ...(cloneAudioFxList(orig.audioFx) ? { audioFx: cloneAudioFxList(orig.audioFx) } : {}),
       id: makeClipId(),
       timelineStartFrame: nextStart,
       independentEdit: true,
@@ -8879,6 +8996,7 @@
         leftSeg: {
           ...clip,
           ...(Array.isArray(clip.beatTimesSec) ? { beatTimesSec: clip.beatTimesSec.slice() } : {}),
+          ...(cloneAudioFxList(clip.audioFx) ? { audioFx: cloneAudioFxList(clip.audioFx) } : {}),
           ...baseGrades,
           inFrame: splitSourceFrame,
           outFrame: clip.outFrame,
@@ -8887,6 +9005,7 @@
         rightSeg: {
           ...clip,
           ...(Array.isArray(clip.beatTimesSec) ? { beatTimesSec: clip.beatTimesSec.slice() } : {}),
+          ...(cloneAudioFxList(clip.audioFx) ? { audioFx: cloneAudioFxList(clip.audioFx) } : {}),
           ...baseGrades,
           id: makeClipId(),
           inFrame: clip.inFrame,
@@ -8985,6 +9104,7 @@
           const rightA0 = {
             ...linkedA0,
             ...(Array.isArray(linkedA0.beatTimesSec) ? { beatTimesSec: linkedA0.beatTimesSec.slice() } : {}),
+            ...(cloneAudioFxList(linkedA0.audioFx) ? { audioFx: cloneAudioFxList(linkedA0.audioFx) } : {}),
             id: makeClipId(),
             linkedVideoClipId: segs.rightSeg.id,
             fadeInSec: 0,
@@ -9943,6 +10063,15 @@
             mutedBadge.className = 'tl-badge';
             mutedBadge.textContent = 'MUTED';
             pills.appendChild(mutedBadge);
+          }
+          const afxList = normalizeAudioFxList(clip.audioFx);
+          if (afxList.length > 0) {
+            const fxBadge = document.createElement('span');
+            fxBadge.className = 'tl-audio-fx-badge';
+            const firstMeta = getAudioFxMeta(afxList[0].id);
+            fxBadge.textContent = afxList.length === 1 ? (firstMeta ? `FX: ${firstMeta.name.split(' / ')[0]}` : 'FX') : `FX ×${afxList.length}`;
+            fxBadge.title = afxList.map((f) => `${getAudioFxMeta(f.id)?.name || f.id} (${f.mix}%)`).join(' + ');
+            pills.appendChild(fxBadge);
           }
         }
         header.append(title, pills);
@@ -14020,8 +14149,9 @@
     state.sourceContextSourceId = src.id;
     const w = Math.round(Number(src.width) || 0);
     const h = Math.round(Number(src.height) || 0);
-    const canUp = w > 0 && h > 0 && w < 2560 && h < 1440;
-    const canDown = w > 2560 || h > 1440;
+    const alreadyScaled2k = Boolean(src.scaled2k && typeof src.scaled2k === 'object');
+    const canUp = !alreadyScaled2k && w > 0 && h > 0 && w < 2560 && h < 1440;
+    const canDown = !alreadyScaled2k && (w > 2560 || h > 1440);
     const isBusy = Boolean(state.activeScale2kJobs.get(src.id) && ['queued', 'running'].includes(state.activeScale2kJobs.get(src.id).status));
     if (el.sourceCtxHeader) {
       el.sourceCtxHeader.textContent = `${src.name} (${w}×${h})`;
@@ -14251,6 +14381,7 @@
     if (el.audioClipContextMenu) el.audioClipContextMenu.classList.add('hidden');
     state.audioContextClipId = null;
     state.audioContextTrackKey = null;
+    state.openAudioFxGroupId = null;
   }
 
   function closeFxClipContextMenu() {
@@ -14437,6 +14568,22 @@
           : '24p';
         el.ctxReset48DefaultLabel.textContent = `Use Project Default (${defText})`;
       }
+    }
+
+    const srcW = Math.round(Number(src?.width) || 0);
+    const srcH = Math.round(Number(src?.height) || 0);
+    const alreadyScaled2k = Boolean(src && src.scaled2k && typeof src.scaled2k === 'object');
+    const canUp2k = Boolean(src && !src.missing && src.mediaType === 'video' && !alreadyScaled2k && srcW > 0 && srcH > 0 && srcW < 2560 && srcH < 1440);
+    const canDown2k = Boolean(src && !src.missing && src.mediaType === 'video' && !alreadyScaled2k && (srcW > 2560 || srcH > 1440));
+    const scale2kBusy = Boolean(src && state.activeScale2kJobs.get(src.id) && ['queued', 'running'].includes(state.activeScale2kJobs.get(src.id).status));
+    if (el.ctxVideoScale2kDivider) el.ctxVideoScale2kDivider.classList.toggle('hidden', !canUp2k && !canDown2k);
+    if (el.ctxVideoUpscale2kBtn) {
+      el.ctxVideoUpscale2kBtn.classList.toggle('hidden', !canUp2k);
+      el.ctxVideoUpscale2kBtn.disabled = scale2kBusy;
+    }
+    if (el.ctxVideoDownscale2kBtn) {
+      el.ctxVideoDownscale2kBtn.classList.toggle('hidden', !canDown2k);
+      el.ctxVideoDownscale2kBtn.disabled = scale2kBusy;
     }
 
     const linkedA0s = getLinkedA0Clips(clip.id);
@@ -14657,11 +14804,150 @@
       }
     }
 
+    state.openAudioFxGroupId = null;
+    renderAudioClipContextFxUI(targetItems);
+
     el.audioClipContextMenu.classList.remove('hidden');
-    const menuW = el.audioClipContextMenu.offsetWidth || 250;
-    const menuH = el.audioClipContextMenu.offsetHeight || 160;
+    const menuW = el.audioClipContextMenu.offsetWidth || 288;
+    const menuH = el.audioClipContextMenu.offsetHeight || 220;
     el.audioClipContextMenu.style.left = `${Math.max(8, Math.min(window.innerWidth - menuW - 8, e.clientX))}px`;
     el.audioClipContextMenu.style.top = `${Math.max(8, Math.min(window.innerHeight - menuH - 8, e.clientY))}px`;
+  }
+
+  function clampAudioContextMenuPosition() {
+    if (!el.audioClipContextMenu || el.audioClipContextMenu.classList.contains('hidden')) return;
+    const rect = el.audioClipContextMenu.getBoundingClientRect();
+    const menuW = rect.width || 288;
+    const menuH = rect.height || 220;
+    const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, rect.left));
+    const top = Math.max(8, Math.min(window.innerHeight - menuH - 8, rect.top));
+    el.audioClipContextMenu.style.left = `${left}px`;
+    el.audioClipContextMenu.style.top = `${top}px`;
+  }
+
+  function getAudioContextTargetItemsForFx() {
+    const clipId = state.audioContextClipId;
+    if (!clipId || !state.project) return [];
+    if (state.audioContextTrackKey === 'track0') {
+      const a0Clip = (state.project.tracks?.track0 || []).find((c) => c && c.id === clipId);
+      return a0Clip ? [{ trackKey: 'track0', clip: a0Clip }] : [];
+    }
+    const found = findManualAudioClipById(clipId);
+    if (!found) return [];
+    const grp = getAudioClipLockGroup(found.clip);
+    const selIds = getSelectedAudioClipIds();
+    const ids = selIds.length >= 2 && selIds.includes(clipId)
+      ? selIds
+      : grp.length >= 2
+        ? grp.map((it) => it.clip.id)
+        : [found.clip.id];
+    const items = [];
+    for (const id of ids) {
+      const f = findManualAudioClipById(id);
+      if (f) items.push(f);
+    }
+    return items;
+  }
+
+  function toggleAudioFxOnContextTargets(presetId) {
+    const targetItems = getAudioContextTargetItemsForFx();
+    if (targetItems.length === 0 || !AUDIO_FX_PRESET_MAP.has(presetId)) return;
+    const primaryFx = normalizeAudioFxList(targetItems[0].clip.audioFx);
+    const alreadyActive = primaryFx.some((f) => f.id === presetId);
+    const defaultMix = primaryFx.length > 0 ? primaryFx[0].mix : 100;
+    pushUndoState();
+    for (const it of targetItems) {
+      const list = normalizeAudioFxList(it.clip.audioFx);
+      if (alreadyActive) {
+        const next = list.filter((f) => f.id !== presetId);
+        if (next.length > 0) it.clip.audioFx = next;
+        else delete it.clip.audioFx;
+      } else if (!list.some((f) => f.id === presetId)) {
+        if (list.length >= 6) {
+          showToast('Up to 6 sound filters can be stacked per clip.', 'warn');
+          break;
+        }
+        list.push({ id: presetId, mix: defaultMix });
+        it.clip.audioFx = list;
+      }
+      const poolEntry = state.audioNodePool.get(it.clip.id);
+      if (poolEntry) applyAudioClipFxToNodeEntry(poolEntry, it.clip);
+    }
+    renderAudioClipContextFxUI(targetItems);
+    renderAllTimelineClips();
+    scheduleAutoSave();
+    const meta = getAudioFxMeta(presetId);
+    showToast(`${meta ? meta.name : presetId} ${alreadyActive ? 'removed' : 'applied'}`, 'info');
+  }
+
+  function renderAudioClipContextFxUI(targetItems) {
+    if (!el.ctxAudioFxGroups) return;
+    const primaryFx = targetItems && targetItems.length > 0 ? normalizeAudioFxList(targetItems[0].clip.audioFx) : [];
+    const activeIds = new Set(primaryFx.map((f) => f.id));
+    if (el.ctxAudioFxCountBadge) {
+      el.ctxAudioFxCountBadge.textContent = String(primaryFx.length);
+      el.ctxAudioFxCountBadge.classList.toggle('hidden', primaryFx.length === 0);
+    }
+    if (el.ctxAudioFxClearBtn) {
+      el.ctxAudioFxClearBtn.classList.toggle('hidden', primaryFx.length === 0);
+    }
+    if (el.ctxAudioFxMixRow) {
+      el.ctxAudioFxMixRow.classList.toggle('hidden', primaryFx.length === 0);
+      const curMix = primaryFx.length > 0 ? primaryFx[0].mix : 100;
+      if (el.ctxAudioFxMixSlider) el.ctxAudioFxMixSlider.value = String(curMix);
+      if (el.ctxAudioFxMixVal) el.ctxAudioFxMixVal.textContent = `${curMix}%`;
+    }
+
+    el.ctxAudioFxGroups.innerHTML = '';
+    for (const grp of AUDIO_FX_GROUPS) {
+      const wrap = document.createElement('div');
+      wrap.className = 'audio-fx-group';
+      const isOpen = state.openAudioFxGroupId === grp.id;
+      const grpActiveCount = grp.items.filter((it) => activeIds.has(it.id)).length;
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `audio-fx-group-toggle${isOpen ? ' open' : ''}`;
+      btn.dataset.audioFxGroup = grp.id;
+      btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      btn.innerHTML =
+        `<span class="material-symbols-rounded audio-fx-group-icon">${grp.icon}</span>` +
+        `<span class="audio-fx-group-label">${grp.label}</span>` +
+        (grpActiveCount > 0 ? `<span class="audio-fx-group-count">${grpActiveCount}</span>` : '') +
+        `<span class="material-symbols-rounded audio-fx-group-chevron">chevron_right</span>`;
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        state.openAudioFxGroupId = isOpen ? null : grp.id;
+        renderAudioClipContextFxUI(getAudioContextTargetItemsForFx());
+        clampAudioContextMenuPosition();
+      };
+      wrap.appendChild(btn);
+
+      if (isOpen) {
+        const listEl = document.createElement('div');
+        listEl.className = 'audio-fx-group-list';
+        for (const preset of grp.items) {
+          const isAct = activeIds.has(preset.id);
+          const pBtn = document.createElement('button');
+          pBtn.type = 'button';
+          pBtn.className = `audio-fx-preset-btn${isAct ? ' active' : ''}`;
+          pBtn.dataset.audioFxPreset = preset.id;
+          pBtn.innerHTML =
+            `<span class="audio-fx-preset-text">` +
+              `<span class="audio-fx-preset-name">${preset.name}</span>` +
+              `<span class="audio-fx-preset-desc">${preset.desc}</span>` +
+            `</span>` +
+            (isAct ? `<span class="audio-fx-preset-check">✓</span>` : '');
+          pBtn.onclick = (ev) => {
+            ev.stopPropagation();
+            toggleAudioFxOnContextTargets(preset.id);
+          };
+          listEl.appendChild(pBtn);
+        }
+        wrap.appendChild(listEl);
+      }
+      el.ctxAudioFxGroups.appendChild(wrap);
+    }
   }
 
   async function detectBeatsForAudioClips(targetItems, mode = 'beats1') {
@@ -14827,6 +15113,282 @@
     return p;
   }
 
+  const audioFxIrCache = new WeakMap();
+  const audioFxCurveCache = new Map();
+
+  function getOrCreateAudioFxIr(ctx, irKey) {
+    let map = audioFxIrCache.get(ctx);
+    if (!map) {
+      map = new Map();
+      audioFxIrCache.set(ctx, map);
+    }
+    if (map.has(irKey)) return map.get(irKey);
+    const cfgMap = {
+      small_room: { dur: 0.45, decay: 3.4, lp: 4200 },
+      hall_cathedral: { dur: 2.3, decay: 2.2, lp: 5800 },
+      cave_tunnel: { dur: 2.6, decay: 1.9, lp: 2800 },
+      dream_flashback: { dur: 2.1, decay: 2.0, lp: 3800 },
+      ghost_ethereal: { dur: 2.8, decay: 1.7, lp: 5000 },
+      club_outside: { dur: 0.7, decay: 3.2, lp: 320 },
+      ringing_ears: { dur: 0.9, decay: 2.5, lp: 360 },
+      inside_helmet: { dur: 0.22, decay: 4.0, lp: 2400 },
+    };
+    const cfg = cfgMap[irKey] || cfgMap.small_room;
+    const len = Math.max(128, Math.floor(ctx.sampleRate * cfg.dur));
+    const buf = ctx.createBuffer(2, len, ctx.sampleRate);
+    for (let ch = 0; ch < 2; ch += 1) {
+      const data = buf.getChannelData(ch);
+      let prev = 0;
+      const alpha = Math.min(0.95, cfg.lp / (ctx.sampleRate * 0.5));
+      for (let i = 0; i < len; i += 1) {
+        const env = Math.pow(1 - i / len, cfg.decay);
+        const raw = (Math.random() * 2 - 1) * env;
+        prev = prev + alpha * (raw - prev);
+        data[i] = prev * 0.9;
+      }
+    }
+    map.set(irKey, buf);
+    return buf;
+  }
+
+  function makeDistortionCurve(amount) {
+    const key = Math.round(Number(amount) || 0);
+    if (audioFxCurveCache.has(key)) return audioFxCurveCache.get(key);
+    const n = 256;
+    const curve = new Float32Array(n);
+    const k = Math.max(1, key);
+    for (let i = 0; i < n; i += 1) {
+      const x = (i * 2) / n - 1;
+      curve[i] = ((3 + k) * x * 20 * (Math.PI / 180)) / (Math.PI + k * Math.abs(x));
+    }
+    audioFxCurveCache.set(key, curve);
+    return curve;
+  }
+
+  function connectAudioFxPreset(ctx, presetId, src, dst, nodes, oscillators) {
+    const reg = (n) => { nodes.push(n); return n; };
+    const mkBiquad = (type, freq, q = 0.707, gain = 0) => {
+      const b = reg(ctx.createBiquadFilter());
+      b.type = type; b.frequency.value = freq; b.Q.value = q; b.gain.value = gain;
+      return b;
+    };
+    const mkGain = (val) => { const g = reg(ctx.createGain()); g.gain.value = val; return g; };
+    const mkComp = (thr, ratio, atk = 0.008, rel = 0.08) => {
+      const c = reg(ctx.createDynamicsCompressor());
+      c.threshold.value = thr; c.ratio.value = ratio; c.attack.value = atk; c.release.value = rel;
+      return c;
+    };
+    const mkDelayLine = (delaySec, fbAmt, wetAmt) => {
+      const d = reg(ctx.createDelay(2.0)); d.delayTime.value = delaySec;
+      const fb = mkGain(fbAmt); const w = mkGain(wetAmt);
+      d.connect(fb); fb.connect(d); d.connect(w);
+      return { inNode: d, outNode: w };
+    };
+    const mkLfo = (freq, depth, param) => {
+      const osc = ctx.createOscillator(); osc.frequency.value = freq;
+      const lg = reg(ctx.createGain()); lg.gain.value = depth;
+      osc.connect(lg); lg.connect(param); osc.start();
+      oscillators.push(osc);
+    };
+    const mkConvolver = (irKey, wetVal, dryVal = 0.8) => {
+      const conv = reg(ctx.createConvolver());
+      conv.buffer = getOrCreateAudioFxIr(ctx, irKey);
+      const wg = mkGain(wetVal); const dg = mkGain(dryVal);
+      src.connect(dg); dg.connect(dst);
+      src.connect(conv); conv.connect(wg); wg.connect(dst);
+    };
+    const chain = (arr) => {
+      let cur = src;
+      for (const n of arr) { cur.connect(n); cur = n; }
+      cur.connect(dst);
+    };
+
+    switch (presetId) {
+      case 'headphones_bleed': {
+        const mono = mkGain(0.58); mono.channelCount = 1; mono.channelCountMode = 'explicit';
+        chain([mkBiquad('highpass', 1350, 1.4), mkBiquad('lowpass', 7500, 0.7), mkBiquad('peaking', 3400, 1.8, 6), mono]);
+        break;
+      }
+      case 'cell_phone':
+        chain([mkBiquad('highpass', 360, 1.2), mkBiquad('lowpass', 4600, 1.2), mkBiquad('peaking', 1850, 1.4, 5.5), mkComp(-17, 4), mkGain(0.95)]);
+        break;
+      case 'phone_call': {
+        const sh = reg(ctx.createWaveShaper()); sh.curve = makeDistortionCurve(8);
+        chain([mkBiquad('highpass', 320, 1.4), mkBiquad('lowpass', 3100, 1.4), mkBiquad('peaking', 1200, 1.2, 4), sh, mkComp(-18, 5)]);
+        break;
+      }
+      case 'walkie_talkie': {
+        const sh = reg(ctx.createWaveShaper()); sh.curve = makeDistortionCurve(28);
+        chain([mkBiquad('highpass', 520, 1.5), mkBiquad('lowpass', 2600, 1.5), mkBiquad('peaking', 1500, 1.6, 7), sh, mkComp(-22, 8, 0.004, 0.06), mkGain(0.9)]);
+        break;
+      }
+      case 'megaphone': {
+        const sh = reg(ctx.createWaveShaper()); sh.curve = makeDistortionCurve(22);
+        const h = mkBiquad('highpass', 680, 1.4); const l = mkBiquad('lowpass', 3400, 1.4); const pk = mkBiquad('peaking', 1900, 1.5, 8);
+        const cp = mkComp(-20, 7, 0.005, 0.07); const dl = mkDelayLine(0.095, 0.25, 0.32);
+        h.connect(l); l.connect(pk); pk.connect(sh); sh.connect(cp);
+        src.connect(h); cp.connect(dst); cp.connect(dl.inNode); dl.outNode.connect(dst);
+        break;
+      }
+      case 'old_tv': {
+        const d = reg(ctx.createDelay(0.1)); d.delayTime.value = 0.008;
+        mkLfo(3.2, 0.002, d.delayTime);
+        const sh = reg(ctx.createWaveShaper()); sh.curve = makeDistortionCurve(10);
+        chain([mkBiquad('highpass', 380, 1.1), mkBiquad('lowpass', 3500, 1.1), mkBiquad('peaking', 950, 1.1, 4), sh, d]);
+        break;
+      }
+      case 'car_stereo_outside':
+        chain([mkBiquad('lowpass', 260, 1.4), mkBiquad('peaking', 75, 1.0, 6.5), mkGain(0.88)]);
+        break;
+      case 'underwater': {
+        const lp = mkBiquad('lowpass', 400, 1.6);
+        mkLfo(0.45, 140, lp.frequency);
+        chain([lp, mkBiquad('peaking', 190, 1.3, 3.5), mkGain(0.92)]);
+        break;
+      }
+      case 'behind_door':
+        chain([mkBiquad('lowpass', 430, 1.4), mkBiquad('highpass', 65, 0.7), mkBiquad('peaking', 240, 1.1, 2.5), mkGain(0.75)]);
+        break;
+      case 'inside_helmet': {
+        const p1 = mkBiquad('highpass', 180, 0.7); const p2 = mkBiquad('lowpass', 3200, 1.2); const pk = mkBiquad('peaking', 820, 2.4, 6);
+        const cp = mkComp(-17, 3.5, 0.01, 0.09); const conv = reg(ctx.createConvolver()); conv.buffer = getOrCreateAudioFxIr(ctx, 'inside_helmet');
+        const wg = mkGain(0.32);
+        src.connect(p1); p1.connect(p2); p2.connect(pk); pk.connect(cp); cp.connect(dst); cp.connect(conv); conv.connect(wg); wg.connect(dst);
+        break;
+      }
+      case 'far_away': {
+        const h = mkBiquad('highpass', 240, 0.7); const l = mkBiquad('lowpass', 2400, 0.8); const dl = mkDelayLine(0.145, 0.2, 0.22);
+        const g = mkGain(0.55);
+        src.connect(h); h.connect(l); l.connect(g); l.connect(dl.inNode); dl.outNode.connect(g); g.connect(dst);
+        break;
+      }
+      case 'club_outside': {
+        const l = mkBiquad('lowpass', 280, 1.4); const pk = mkBiquad('peaking', 70, 0.9, 7);
+        const conv = reg(ctx.createConvolver()); conv.buffer = getOrCreateAudioFxIr(ctx, 'club_outside');
+        const wg = mkGain(0.45); const g = mkGain(0.82);
+        src.connect(l); l.connect(pk); pk.connect(g); pk.connect(conv); conv.connect(wg); wg.connect(g); g.connect(dst);
+        break;
+      }
+      case 'small_room':
+        mkConvolver('small_room', 0.42, 0.88);
+        break;
+      case 'hall_cathedral':
+        mkConvolver('hall_cathedral', 0.55, 0.78);
+        break;
+      case 'cave_tunnel':
+        mkConvolver('cave_tunnel', 0.65, 0.74);
+        break;
+      case 'canyon_echo': {
+        const dl = mkDelayLine(0.32, 0.52, 0.55);
+        const dg = mkGain(0.85);
+        src.connect(dg); dg.connect(dst); src.connect(dl.inNode); dl.outNode.connect(dst);
+        break;
+      }
+      case 'slapback_echo': {
+        const dl = mkDelayLine(0.115, 0.12, 0.42);
+        const dg = mkGain(0.88);
+        src.connect(dg); dg.connect(dst); src.connect(dl.inNode); dl.outNode.connect(dst);
+        break;
+      }
+      case 'dream_flashback': {
+        const l = mkBiquad('lowpass', 4800, 0.7);
+        const conv = reg(ctx.createConvolver()); conv.buffer = getOrCreateAudioFxIr(ctx, 'dream_flashback');
+        const wg = mkGain(0.58); const dg = mkGain(0.75);
+        src.connect(l); l.connect(dg); dg.connect(dst); l.connect(conv); conv.connect(wg); wg.connect(dst);
+        break;
+      }
+      case 'ringing_ears': {
+        const l = mkBiquad('lowpass', 320, 1.5); const conv = reg(ctx.createConvolver()); conv.buffer = getOrCreateAudioFxIr(ctx, 'ringing_ears');
+        const wg = mkGain(0.4); const g = mkGain(0.72);
+        src.connect(l); l.connect(g); l.connect(conv); conv.connect(wg); wg.connect(g); g.connect(dst);
+        break;
+      }
+      case 'robot_cyborg': {
+        const d = reg(ctx.createDelay(0.05)); d.delayTime.value = 0.008;
+        const fb = mkGain(0.65); d.connect(fb); fb.connect(d);
+        mkLfo(0.8, 0.003, d.delayTime);
+        const pk = mkBiquad('peaking', 1600, 1.8, 4);
+        const dg = mkGain(0.65); const wg = mkGain(0.55);
+        src.connect(dg); dg.connect(pk); src.connect(d); d.connect(wg); wg.connect(pk); pk.connect(dst);
+        break;
+      }
+      case 'deep_voice': {
+        const d = reg(ctx.createDelay(0.15)); d.delayTime.value = 0.03;
+        mkLfo(4.5, 0.015, d.delayTime);
+        chain([d, mkBiquad('lowshelf', 260, 0.8, 5), mkBiquad('highshelf', 2800, 0.7, -4)]);
+        break;
+      }
+      case 'high_voice': {
+        const d = reg(ctx.createDelay(0.15)); d.delayTime.value = 0.018;
+        mkLfo(8.0, 0.009, d.delayTime);
+        chain([d, mkBiquad('highshelf', 1600, 0.8, 5), mkBiquad('lowshelf', 280, 0.7, -5)]);
+        break;
+      }
+      case 'ghost_ethereal': {
+        const h = mkBiquad('highpass', 480, 0.8);
+        const conv = reg(ctx.createConvolver()); conv.buffer = getOrCreateAudioFxIr(ctx, 'ghost_ethereal');
+        const wg = mkGain(0.68); const dg = mkGain(0.65);
+        src.connect(h); h.connect(dg); dg.connect(dst); h.connect(conv); conv.connect(wg); wg.connect(dst);
+        break;
+      }
+      case 'lofi_vhs': {
+        const d = reg(ctx.createDelay(0.1)); d.delayTime.value = 0.01;
+        mkLfo(1.8, 0.003, d.delayTime);
+        const sh = reg(ctx.createWaveShaper()); sh.curve = makeDistortionCurve(9);
+        chain([mkBiquad('highpass', 110, 0.7), mkBiquad('lowpass', 4200, 0.8), sh, d]);
+        break;
+      }
+      default:
+        src.connect(dst);
+        break;
+    }
+  }
+
+  function applyAudioClipFxToNodeEntry(entry, clip) {
+    if (!entry || !state.audioCtx || !entry.fxInput || !entry.gainNode) return;
+    const fxList = normalizeAudioFxList(clip?.audioFx);
+    const key = fxList.map((f) => `${f.id}:${f.mix}`).join('|');
+    if (entry.lastAudioFxKey === key) return;
+    entry.lastAudioFxKey = key;
+
+    for (const osc of entry.fxOscillators || []) {
+      try { osc.stop(); } catch {}
+      try { osc.disconnect(); } catch {}
+    }
+    for (const n of entry.fxNodes || []) {
+      try { n.disconnect(); } catch {}
+    }
+    try { entry.fxInput.disconnect(); } catch {}
+    entry.fxOscillators = [];
+    entry.fxNodes = [];
+
+    if (fxList.length === 0) {
+      entry.fxInput.connect(entry.gainNode);
+      return;
+    }
+
+    let curNode = entry.fxInput;
+    for (const fx of fxList) {
+      const stageIn = state.audioCtx.createGain();
+      const stageOut = state.audioCtx.createGain();
+      const dryGain = state.audioCtx.createGain();
+      const wetGain = state.audioCtx.createGain();
+      const wetIn = state.audioCtx.createGain();
+      const w = Math.max(0, Math.min(1, fx.mix / 100));
+      dryGain.gain.value = 1 - w;
+      wetGain.gain.value = w;
+      entry.fxNodes.push(stageIn, stageOut, dryGain, wetGain, wetIn);
+      curNode.connect(stageIn);
+      stageIn.connect(dryGain);
+      dryGain.connect(stageOut);
+      stageIn.connect(wetIn);
+      connectAudioFxPreset(state.audioCtx, fx.id, wetIn, wetGain, entry.fxNodes, entry.fxOscillators);
+      wetGain.connect(stageOut);
+      curNode = stageOut;
+    }
+    curNode.connect(entry.gainNode);
+  }
+
   function releaseClipAudioNode(nodeEntry) {
     try {
       stopReversedAudioSource(nodeEntry.clipId);
@@ -14834,7 +15396,14 @@
       nodeEntry.audioEl.removeAttribute('src');
       nodeEntry.audioEl.load();
       nodeEntry.sourceNode.disconnect();
-      for (const k of ['upmix', 'splitter', 'merger', 'normalGain', 'swapGain', 'gainNode']) {
+      for (const osc of nodeEntry.fxOscillators || []) {
+        try { osc.stop(); } catch {}
+        try { osc.disconnect(); } catch {}
+      }
+      for (const n of nodeEntry.fxNodes || []) {
+        try { n.disconnect(); } catch {}
+      }
+      for (const k of ['upmix', 'splitter', 'merger', 'normalGain', 'swapGain', 'fxInput', 'gainNode']) {
         try {
           nodeEntry[k]?.disconnect();
         } catch {
@@ -15177,18 +15746,20 @@
           upmix.channelInterpretation = 'speakers';
           const splitter = state.audioCtx.createChannelSplitter(2);
           const merger = state.audioCtx.createChannelMerger(2);
+          const fxInput = state.audioCtx.createGain();
+          fxInput.gain.value = 1;
           const gainNode = state.audioCtx.createGain();
           gainNode.gain.value = 0;
           sourceNode.connect(normalGain);
-          normalGain.connect(gainNode);
+          normalGain.connect(fxInput);
           sourceNode.connect(upmix);
           upmix.connect(splitter);
           splitter.connect(merger, 0, 1);
           splitter.connect(merger, 1, 0);
           merger.connect(swapGain);
-          swapGain.connect(gainNode);
+          swapGain.connect(fxInput);
           gainNode.connect(state.masterGain);
-          state.audioNodePool.set(clip.id, {
+          const entryObj = {
             clipId: clip.id,
             sourceId: src.id,
             audioEl,
@@ -15198,11 +15769,19 @@
             merger,
             normalGain,
             swapGain,
+            fxInput,
+            fxNodes: [],
+            fxOscillators: [],
+            lastAudioFxKey: null,
             gainNode,
             lastMirrored: null,
             lastGain: 0,
             lastPlaybackRate: 1,
-          });
+          };
+          applyAudioClipFxToNodeEntry(entryObj, clip);
+          state.audioNodePool.set(clip.id, entryObj);
+        } else if (state.audioNodePool.has(clip.id)) {
+          applyAudioClipFxToNodeEntry(state.audioNodePool.get(clip.id), clip);
         }
         if (clip.reversed && state.audioCtx) ensureReversedAudioBuffer(src.id);
       }
@@ -16856,6 +17435,9 @@
       for (const clip of state.project.tracks[tk] || []) {
         const entry = state.audioNodePool.get(clip.id);
         if (!entry) continue;
+        if (getAudioFxKey(clip.audioFx) !== entry.lastAudioFxKey) {
+          applyAudioClipFxToNodeEntry(entry, clip);
+        }
         const startSec = (clip.timelineStartFrame || 0) / FPS;
         const durSec = getClipDurationFrames(clip, tk) / FPS;
         const endSec = startSec + durSec;
@@ -21598,6 +22180,67 @@
         if (!clip) return;
         resetTrack1Clips48Override(getVideoContextTargetClips(clip));
       };
+    }
+    if (el.ctxVideoUpscale2kBtn) {
+      el.ctxVideoUpscale2kBtn.onclick = () => {
+        const clipId = state.videoContextClipId;
+        closeVideoClipContextMenu();
+        const clip = (state.project?.tracks?.track1 || []).find((c) => c.id === clipId);
+        const src = clip ? getSourceById(clip.sourceId) : null;
+        if (src) openUpscale2kModal(src);
+      };
+    }
+    if (el.ctxVideoDownscale2kBtn) {
+      el.ctxVideoDownscale2kBtn.onclick = () => {
+        const clipId = state.videoContextClipId;
+        closeVideoClipContextMenu();
+        const clip = (state.project?.tracks?.track1 || []).find((c) => c.id === clipId);
+        const src = clip ? getSourceById(clip.sourceId) : null;
+        if (src) startSourceScale2k(src.id, 'downscale', 'ffmpeg');
+      };
+    }
+    if (el.ctxAudioFxClearBtn) {
+      el.ctxAudioFxClearBtn.onclick = (ev) => {
+        ev.stopPropagation();
+        const targetItems = getAudioContextTargetItemsForFx();
+        if (targetItems.length === 0) return;
+        pushUndoState();
+        for (const it of targetItems) {
+          delete it.clip.audioFx;
+          const poolEntry = state.audioNodePool.get(it.clip.id);
+          if (poolEntry) applyAudioClipFxToNodeEntry(poolEntry, it.clip);
+        }
+        renderAudioClipContextFxUI(targetItems);
+        renderAllTimelineClips();
+        scheduleAutoSave();
+        showToast('Sound Filters cleared', 'info');
+      };
+    }
+    if (el.ctxAudioFxMixSlider) {
+      let audioFxMixUndoDone = false;
+      el.ctxAudioFxMixSlider.addEventListener('pointerdown', () => { audioFxMixUndoDone = false; });
+      el.ctxAudioFxMixSlider.addEventListener('input', (ev) => {
+        ev.stopPropagation();
+        const mixVal = Math.max(10, Math.min(100, Math.round(Number(el.ctxAudioFxMixSlider.value) || 100)));
+        if (el.ctxAudioFxMixVal) el.ctxAudioFxMixVal.textContent = `${mixVal}%`;
+        const targetItems = getAudioContextTargetItemsForFx();
+        if (targetItems.length === 0) return;
+        if (!audioFxMixUndoDone) {
+          pushUndoState();
+          audioFxMixUndoDone = true;
+        }
+        for (const it of targetItems) {
+          const list = normalizeAudioFxList(it.clip.audioFx);
+          if (list.length > 0) {
+            it.clip.audioFx = list.map((f) => ({ id: f.id, mix: mixVal }));
+            const poolEntry = state.audioNodePool.get(it.clip.id);
+            if (poolEntry) applyAudioClipFxToNodeEntry(poolEntry, it.clip);
+          }
+        }
+        renderAllTimelineClips();
+        scheduleAutoSave();
+      });
+      el.ctxAudioFxMixSlider.addEventListener('change', () => { audioFxMixUndoDone = false; });
     }
     if (el.ctxAddLinkA0Btn) {
       el.ctxAddLinkA0Btn.onclick = async () => {

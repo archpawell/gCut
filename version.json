@@ -1,11 +1,22 @@
 {
-  "version": "1.14.3",
+  "version": "1.15.0",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.15.0",
+      "type": "minor",
+      "date": "2026-12-26",
+      "title": "Audio Sound Filters (4 Groups, 24 Presets) & Timeline Video 2K Scaling",
+      "changes": [
+        "Added Sound Filters right-click menu on audio clips (A0/A1/A2/A3) organized into 4 expandable groups — Devices & Speakers, Obstacles, Distance & Environments, Echo & Space (Reverb / Delay), and Character, Mood & Stylized FX — with 24 local presets, stacking (up to 6), and a live Mix (10–100%) slider",
+        "Added real-time Web Audio FX preview (matching EQ, compression, saturation, reverb/delay, modulation, and pitch shifting) plus full FFmpeg export parity across standard/chunked MP4 export, Audio-only remux export, and Merge Locked Audio, with undo/redo, duplicate/split persistence, and clip FX badges",
+        "Added Upscale 2K and Downscale 2K options to the Track 1 timeline video right-click menu for videos that have not yet been scaled to 2K (hidden automatically once scaled)"
+      ]
+    },
     {
       "version": "1.14.3",
       "type": "tiny",

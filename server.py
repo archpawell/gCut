@@ -60,6 +60,99 @@ MAX_CUSTOM_FONT_BYTES = 12 * 1024 * 1024
 RE_SAFE_TEXT_ASSET_HASH = re.compile(r'^txta_[0-9a-f]{8,32}$')
 ALLOWED_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.wav', '.mp3', '.m4a'}
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.mkv'}
+AUDIO_FX_FFMPEG_MAP = {
+    # 1. Devices & Speakers
+    'headphones_bleed': 'highpass=f=1350:p=2,lowpass=f=7500:p=1,equalizer=f=3400:width_type=q:w=1.8:g=6,pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1,volume=0.58',
+    'cell_phone': 'highpass=f=360:p=2,lowpass=f=4600:p=2,equalizer=f=1850:width_type=q:w=1.4:g=5.5,acompressor=threshold=0.14:ratio=4:attack=8:release=80:makeup=1.35,volume=0.95',
+    'phone_call': 'highpass=f=320:p=2,lowpass=f=3100:p=2,equalizer=f=1200:width_type=q:w=1.2:g=4,acompressor=threshold=0.12:ratio=5:attack=6:release=70:makeup=1.4,acrusher=bits=10:mode=log:aa=1:samples=2:mix=0.25',
+    'walkie_talkie': 'highpass=f=520:p=2,lowpass=f=2600:p=2,equalizer=f=1500:width_type=q:w=1.6:g=7,acompressor=threshold=0.08:ratio=8:attack=4:release=60:makeup=1.8,acrusher=bits=7:mode=log:aa=1:samples=3:mix=0.45,alimiter=limit=0.85',
+    'megaphone': 'highpass=f=680:p=2,lowpass=f=3400:p=2,equalizer=f=1900:width_type=q:w=1.5:g=8,acompressor=threshold=0.09:ratio=7:attack=5:release=70:makeup=1.7,aecho=0.8:0.75:95:0.32,alimiter=limit=0.88',
+    'old_tv': 'highpass=f=380:p=2,lowpass=f=3500:p=2,equalizer=f=950:width_type=q:w=1.1:g=4,vibrato=f=3.2:d=0.08,acrusher=bits=11:mode=log:aa=1:samples=2:mix=0.2',
+    'car_stereo_outside': 'lowpass=f=260:p=2,equalizer=f=75:width_type=q:w=1.0:g=6.5,volume=0.88',
+    # 2. Obstacles, Distance & Environments
+    'underwater': 'lowpass=f=400:p=2,equalizer=f=190:width_type=q:w=1.3:g=3.5,aphaser=in_gain=0.7:out_gain=0.85:delay=3.5:decay=0.55:speed=0.45:type=t,volume=0.92',
+    'behind_door': 'lowpass=f=430:p=2,highpass=f=65:p=1,equalizer=f=240:width_type=q:w=1.1:g=2.5,volume=0.75',
+    'inside_helmet': 'highpass=f=180:p=1,lowpass=f=3200:p=2,equalizer=f=820:width_type=q:w=2.4:g=6,aecho=0.85:0.7:18|32:0.28|0.18,acompressor=threshold=0.14:ratio=3.5:attack=10:release=90:makeup=1.25',
+    'far_away': 'highpass=f=240:p=1,lowpass=f=2400:p=1,aecho=0.85:0.7:145:0.22,volume=0.55',
+    'club_outside': 'lowpass=f=280:p=2,equalizer=f=70:width_type=q:w=0.9:g=7,aecho=0.8:0.75:65|125:0.35|0.2,volume=0.82',
+    # 3. Echo & Space (Reverb / Delay)
+    'small_room': 'aecho=0.85:0.8:22|43|68:0.36|0.26|0.16,equalizer=f=2600:width_type=q:w=1.2:g=2.5',
+    'hall_cathedral': 'aecho=0.8:0.85:60|125|210|320:0.45|0.36|0.26|0.18,lowpass=f=6500:p=1',
+    'cave_tunnel': 'lowpass=f=3600:p=1,aecho=0.78:0.86:95|215|360|520:0.52|0.38|0.26|0.16',
+    'canyon_echo': 'aecho=0.85:0.88:320|640|960:0.55|0.35|0.2',
+    'slapback_echo': 'aecho=0.88:0.85:115:0.42',
+    # 4. Character, Mood & Stylized FX
+    'dream_flashback': 'lowpass=f=4800:p=1,aphaser=in_gain=0.75:out_gain=0.85:delay=2.5:decay=0.4:speed=0.6:type=t,aecho=0.8:0.88:75|165|270:0.44|0.32|0.22',
+    'ringing_ears': 'lowpass=f=320:p=2,equalizer=f=180:width_type=q:w=1.2:g=3,aecho=0.8:0.82:55|135:0.32|0.2,volume=0.72',
+    'robot_cyborg': 'flanger=delay=5:depth=2.5:regen=65:width=85:speed=0.8:shape=sinusoidal,aecho=0.8:0.85:12|24:0.55|0.35,equalizer=f=1600:width_type=q:w=1.8:g=4',
+    'deep_voice': 'asetrate=48000*0.7937,aresample=48000,atempo=1.2599',
+    'high_voice': 'asetrate=48000*1.3348,aresample=48000,atempo=0.7492',
+    'ghost_ethereal': 'highpass=f=480:p=1,aphaser=in_gain=0.7:out_gain=0.85:delay=3.0:decay=0.5:speed=0.55:type=t,aecho=0.75:0.88:90|195|330:0.48|0.35|0.22',
+    'lofi_vhs': 'highpass=f=110:p=1,lowpass=f=4200:p=1,vibrato=f=1.8:d=0.14,acrusher=bits=10:mode=log:aa=1:samples=2:mix=0.22',
+}
+
+
+def normalize_audio_fx_list(raw):
+    if not isinstance(raw, list):
+        return []
+    out = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        fx_id = str(item.get('id') or '').strip()
+        if fx_id not in AUDIO_FX_FFMPEG_MAP or fx_id in seen:
+            continue
+        mix = js_round(to_number(item.get('mix'), 100.0))
+        mix = max(0, min(100, mix))
+        if mix <= 0:
+            continue
+        seen.add(fx_id)
+        out.append({'id': fx_id, 'mix': int(mix)})
+        if len(out) >= 6:
+            break
+    return out
+
+
+def _append_audio_fx_filter_chain(in_pad, pre_parts, audio_fx_list, post_parts, out_pad, tag_prefix, filter_lines):
+    if not audio_fx_list:
+        filter_lines.append('{}{}{}'.format(in_pad, ','.join(pre_parts + post_parts), out_pad))
+        return
+    if all(int(fx.get('mix', 100)) >= 99 for fx in audio_fx_list):
+        chain = list(pre_parts)
+        for fx in audio_fx_list:
+            expr = AUDIO_FX_FFMPEG_MAP.get(fx['id'])
+            if expr:
+                chain.append(expr)
+                chain.append('aformat=sample_fmts=fltp:channel_layouts=stereo')
+        chain.extend(post_parts)
+        filter_lines.append('{}{}{}'.format(in_pad, ','.join(chain), out_pad))
+        return
+    cur_pad = '[{}__pre]'.format(tag_prefix)
+    filter_lines.append('{}{}{}'.format(in_pad, ','.join(pre_parts), cur_pad))
+    for k, fx in enumerate(audio_fx_list):
+        expr = AUDIO_FX_FFMPEG_MAP.get(fx['id'])
+        if not expr:
+            continue
+        mix = max(1, min(100, int(fx.get('mix', 100))))
+        nxt_pad = '[{}__s{}]'.format(tag_prefix, k)
+        if mix >= 99:
+            filter_lines.append('{}{},aformat=sample_fmts=fltp:channel_layouts=stereo{}'.format(cur_pad, expr, nxt_pad))
+        else:
+            w = mix / 100.0
+            d = 1.0 - w
+            p = '{}_{}'.format(tag_prefix, k)
+            filter_lines.append('{}asplit=2[{}_d][{}_w]'.format(cur_pad, p, p))
+            filter_lines.append('[{}_d]volume={:.3f}[{}_d2]'.format(p, d, p))
+            filter_lines.append('[{}_w]{},aformat=sample_fmts=fltp:channel_layouts=stereo,volume={:.3f}[{}_w2]'.format(p, expr, w, p))
+            filter_lines.append('[{}_d2][{}_w2]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,aformat=sample_fmts=fltp:channel_layouts=stereo{}'.format(p, p, nxt_pad))
+        cur_pad = nxt_pad
+    if post_parts:
+        filter_lines.append('{}{}{}'.format(cur_pad, ','.join(post_parts), out_pad))
+    else:
+        filter_lines.append('{}anull{}'.format(cur_pad, out_pad))
+
+
 MANUAL_AUDIO_TRACK_KEYS = ('track2', 'track3', 'track4')
 AUDIO_TRACK_KEYS = ('track0', 'track2', 'track3', 'track4')
 ALL_TRACK_KEYS = ('track1', 'track0', 'track2', 'track3', 'track4')
@@ -3669,6 +3762,15 @@ def normalize_project_data(project):
             clip.pop('beatTimesSec', None)
             clip.pop('beatBpm', None)
 
+    def normalize_clip_audio_fx(clip):
+        if not isinstance(clip, dict):
+            return
+        fx = normalize_audio_fx_list(clip.get('audioFx'))
+        if fx:
+            clip['audioFx'] = fx
+        else:
+            clip.pop('audioFx', None)
+
     raw_t0 = tracks.get('track0')
     norm_t0 = []
     if isinstance(raw_t0, list):
@@ -3690,6 +3792,7 @@ def normalize_project_data(project):
                 clip.pop('independentEdit', None)
                 clip.pop('linkedOffsetFrames', None)
             normalize_clip_beat_fields(clip)
+            normalize_clip_audio_fx(clip)
             norm_t0.append(clip)
     tracks['track0'] = norm_t0
 
@@ -3719,6 +3822,7 @@ def normalize_project_data(project):
                 else:
                     clip.pop('avLockGroupId', None)
                 normalize_clip_beat_fields(clip)
+                normalize_clip_audio_fx(clip)
                 norm_tk.append(clip)
         tracks[tk] = norm_tk
     sanitize_av_lock_groups(tracks)
@@ -5808,34 +5912,35 @@ def _build_audio_only_export_pipeline(
             fade_out = min(aj['fadeOutSec'], max(0.0, clip_dur_sec - fade_in))
             raw_start_frame = aj.get('timelineStartFrame', 0)
 
-            parts = [
+            pre_parts = [
                 'aresample={}'.format(SAMPLE_RATE),
                 'aformat=sample_fmts=fltp:channel_layouts=stereo',
                 'atrim=start_sample={}:end_sample={}'.format(start_sample, end_sample),
                 'asetpts=PTS-STARTPTS',
             ]
             if aj.get('mirrored'):
-                parts.append('pan=stereo|c0=c1|c1=c0')
+                pre_parts.append('pan=stereo|c0=c1|c1=c0')
             if aj['reversed']:
-                parts.extend(['areverse', 'asetpts=PTS-STARTPTS'])
+                pre_parts.extend(['areverse', 'asetpts=PTS-STARTPTS'])
             if abs(sp - 1.0) > 1e-4:
                 atempo_chain = build_atempo_chain(sp)
                 if atempo_chain:
-                    parts.append(atempo_chain)
+                    pre_parts.append(atempo_chain)
+            post_parts = []
             if abs(aj['volume'] - 1.0) > 1e-4:
-                parts.append('volume={:.3f}'.format(aj['volume']))
+                post_parts.append('volume={:.3f}'.format(aj['volume']))
             if fade_in > 0.001:
-                parts.append('afade=t=in:st=0:d={:.3f}'.format(fade_in))
+                post_parts.append('afade=t=in:st=0:d={:.3f}'.format(fade_in))
             if fade_out > 0.001:
                 fade_out_start = max(0.0, clip_dur_sec - fade_out)
-                parts.append('afade=t=out:st={:.3f}:d={:.3f}'.format(fade_out_start, fade_out))
+                post_parts.append('afade=t=out:st={:.3f}:d={:.3f}'.format(fade_out_start, fade_out))
             if raw_start_frame < 0:
                 skip_samples = (-raw_start_frame) * samples_per_frame
-                parts.extend(['atrim=start_sample={}'.format(skip_samples), 'asetpts=PTS-STARTPTS'])
+                post_parts.extend(['atrim=start_sample={}'.format(skip_samples), 'asetpts=PTS-STARTPTS'])
             elif raw_start_frame > 0:
                 delay_samples = raw_start_frame * samples_per_frame
                 if delay_samples > 0:
-                    parts.append('adelay={}S|{}S'.format(delay_samples, delay_samples))
+                    post_parts.append('adelay={}S|{}S'.format(delay_samples, delay_samples))
             ff_bounds = aj.get('ffBounds')
             if isinstance(ff_bounds, dict):
                 mute_exprs = []
@@ -5846,8 +5951,16 @@ def _build_audio_only_export_pipeline(
                 if ma_f is not None:
                     mute_exprs.append('gte(t,{:.6f})'.format(max(0.0, (ma_f - 0.05) / float(FPS))))
                 if mute_exprs:
-                    parts.append("volume=0:enable='{}'".format('+'.join(mute_exprs)))
-            filter_lines.append('{}{}{}'.format(in_pad, ','.join(parts), out_pad))
+                    post_parts.append("volume=0:enable='{}'".format('+'.join(mute_exprs)))
+            _append_audio_fx_filter_chain(
+                in_pad,
+                pre_parts,
+                normalize_audio_fx_list(aj.get('audioFx')),
+                post_parts,
+                out_pad,
+                'afxao_{}'.format(j),
+                filter_lines,
+            )
             a_seg_pads.append(out_pad)
 
         if len(a_seg_pads) > 1:
@@ -6376,6 +6489,7 @@ def _compute_export_chunk_hash(encoding_sig, chunk_duration_frames, chunk_clips,
             'fadeOutSec': round(float(aj['fadeOutSec']), 4),
             'localStartFrame': aj.get('localStartFrame', aj.get('timelineStartFrame', 0)),
             'ffBounds': aj.get('ffBounds'),
+            'audioFx': normalize_audio_fx_list(aj.get('audioFx')),
         })
 
     texts_sig = []
@@ -7387,39 +7501,40 @@ def _build_segment_ffmpeg_spec(
         fade_out = min(aj['fadeOutSec'], max(0.0, clip_dur_sec - fade_in))
         raw_start_frame = aj.get('localStartFrame', aj.get('timelineStartFrame', 0))
 
-        parts = [
+        pre_parts = [
             'aresample={}'.format(SAMPLE_RATE),
             'aformat=sample_fmts=fltp:channel_layouts=stereo',
             'atrim=start_sample={}:end_sample={}'.format(start_sample, end_sample),
             'asetpts=PTS-STARTPTS',
         ]
         if aj.get('mirrored'):
-            parts.append('pan=stereo|c0=c1|c1=c0')
+            pre_parts.append('pan=stereo|c0=c1|c1=c0')
         if aj['reversed']:
-            parts.extend(['areverse', 'asetpts=PTS-STARTPTS'])
+            pre_parts.extend(['areverse', 'asetpts=PTS-STARTPTS'])
         if abs(sp - 1.0) > 1e-4:
             atempo_chain = build_atempo_chain(sp)
             if atempo_chain:
-                parts.append(atempo_chain)
+                pre_parts.append(atempo_chain)
+        post_parts = []
         if abs(aj['volume'] - 1.0) > 1e-4:
-            parts.append('volume={:.3f}'.format(aj['volume']))
+            post_parts.append('volume={:.3f}'.format(aj['volume']))
         if fade_in > 0.001:
-            parts.append('afade=t=in:st=0:d={:.3f}'.format(fade_in))
+            post_parts.append('afade=t=in:st=0:d={:.3f}'.format(fade_in))
         if fade_out > 0.001:
             fade_out_start = max(0.0, clip_dur_sec - fade_out)
-            parts.append('afade=t=out:st={:.3f}:d={:.3f}'.format(fade_out_start, fade_out))
+            post_parts.append('afade=t=out:st={:.3f}:d={:.3f}'.format(fade_out_start, fade_out))
         if raw_start_frame < 0:
             skip_samples = (-raw_start_frame) * samples_per_frame
-            parts.extend(['atrim=start_sample={}'.format(skip_samples), 'asetpts=PTS-STARTPTS'])
+            post_parts.extend(['atrim=start_sample={}'.format(skip_samples), 'asetpts=PTS-STARTPTS'])
         elif raw_start_frame > 0:
             if mode == 'cache_chunk_mov':
                 delay_samples = raw_start_frame * samples_per_frame
                 if delay_samples > 0:
-                    parts.append('adelay={}S|{}S'.format(delay_samples, delay_samples))
+                    post_parts.append('adelay={}S|{}S'.format(delay_samples, delay_samples))
             else:
                 delay_ms = max(0, js_round((raw_start_frame / float(FPS)) * 1000.0))
                 if delay_ms > 0:
-                    parts.append('adelay={}|{}'.format(delay_ms, delay_ms))
+                    post_parts.append('adelay={}|{}'.format(delay_ms, delay_ms))
 
         ff_bounds = aj.get('ffBounds')
         if isinstance(ff_bounds, dict):
@@ -7431,9 +7546,17 @@ def _build_segment_ffmpeg_spec(
             if ma_f is not None:
                 mute_exprs.append('gte(t,{:.6f})'.format(max(0.0, (ma_f - 0.05) / float(FPS))))
             if mute_exprs:
-                parts.append("volume=0:enable='{}'".format('+'.join(mute_exprs)))
+                post_parts.append("volume=0:enable='{}'".format('+'.join(mute_exprs)))
 
-        filter_lines.append('{}{}{}'.format(in_pad, ','.join(parts), out_pad))
+        _append_audio_fx_filter_chain(
+            in_pad,
+            pre_parts,
+            normalize_audio_fx_list(aj.get('audioFx')),
+            post_parts,
+            out_pad,
+            'afxseg_{}'.format(j),
+            filter_lines,
+        )
         a_seg_pads.append(out_pad)
 
     has_output_audio = False
@@ -7617,6 +7740,7 @@ def build_export_pipeline(project, paths_obj, options):
                 'volume': vol,
                 'fadeInSec': max(0.0, to_number(clip.get('fadeInSec'), 0.0)),
                 'fadeOutSec': max(0.0, to_number(clip.get('fadeOutSec'), 0.0)),
+                'audioFx': normalize_audio_fx_list(clip.get('audioFx')),
             })
 
     track_muted = normalize_track_muted(project.get('trackMuted'))
@@ -7663,6 +7787,7 @@ def build_export_pipeline(project, paths_obj, options):
                 'volume': vol,
                 'fadeInSec': max(0.0, to_number(clip.get('fadeInSec'), 0.0)),
                 'fadeOutSec': max(0.0, to_number(clip.get('fadeOutSec'), 0.0)),
+                'audioFx': normalize_audio_fx_list(clip.get('audioFx')),
             })
 
     is_audio_only = bool(options.get('audioOnly'))
@@ -15485,35 +15610,44 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 fade_in = min(ae['fadeInSec'], clip_dur_sec)
                 fade_out = min(ae['fadeOutSec'], max(0.0, clip_dur_sec - fade_in))
 
-                parts = [
+                pre_parts = [
                     'aresample={}'.format(SAMPLE_RATE),
                     'aformat=sample_fmts=fltp:channel_layouts=stereo',
                     'atrim=start_sample={}:end_sample={}'.format(start_sample, end_sample),
                     'asetpts=PTS-STARTPTS',
                 ]
                 if c.get('mirrored'):
-                    parts.append('pan=stereo|c0=c1|c1=c0')
+                    pre_parts.append('pan=stereo|c0=c1|c1=c0')
                 if c.get('reversed'):
-                    parts.extend(['areverse', 'asetpts=PTS-STARTPTS'])
+                    pre_parts.extend(['areverse', 'asetpts=PTS-STARTPTS'])
                 if abs(sp - 1.0) > 1e-4:
                     atempo_chain = build_atempo_chain(sp)
                     if atempo_chain:
-                        parts.append(atempo_chain)
+                        pre_parts.append(atempo_chain)
+                post_parts = []
                 if abs(ae['volume'] - 1.0) > 1e-4:
-                    parts.append('volume={:.3f}'.format(ae['volume']))
+                    post_parts.append('volume={:.3f}'.format(ae['volume']))
                 if fade_in > 0.001:
-                    parts.append('afade=t=in:st=0:d={:.3f}'.format(fade_in))
+                    post_parts.append('afade=t=in:st=0:d={:.3f}'.format(fade_in))
                 if fade_out > 0.001:
                     fade_out_start = max(0.0, clip_dur_sec - fade_out)
-                    parts.append('afade=t=out:st={:.3f}:d={:.3f}'.format(fade_out_start, fade_out))
+                    post_parts.append('afade=t=out:st={:.3f}:d={:.3f}'.format(fade_out_start, fade_out))
 
                 rel_frames = it['startFrame'] - min_start_frame
                 if rel_frames > 0:
                     delay_samples = rel_frames * samples_per_frame
                     if delay_samples > 0:
-                        parts.append('adelay={}S|{}S'.format(delay_samples, delay_samples))
+                        post_parts.append('adelay={}S|{}S'.format(delay_samples, delay_samples))
 
-                filter_lines.append('{}{}{}'.format(in_pad, ','.join(parts), out_pad))
+                _append_audio_fx_filter_chain(
+                    in_pad,
+                    pre_parts,
+                    normalize_audio_fx_list(c.get('audioFx')),
+                    post_parts,
+                    out_pad,
+                    'afxmrg_{}'.format(j),
+                    filter_lines,
+                )
                 a_seg_pads.append(out_pad)
 
             if len(a_seg_pads) > 1:

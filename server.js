@@ -17,6 +17,96 @@ const SAMPLE_RATE = 48000;
 const MAX_IMPORT_BATCH = 10;
 const ALLOWED_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.wav', '.mp3', '.m4a']);
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv']);
+const AUDIO_FX_FFMPEG_MAP = {
+  // 1. Devices & Speakers
+  headphones_bleed: 'highpass=f=1350:p=2,lowpass=f=7500:p=1,equalizer=f=3400:width_type=q:w=1.8:g=6,pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1,volume=0.58',
+  cell_phone: 'highpass=f=360:p=2,lowpass=f=4600:p=2,equalizer=f=1850:width_type=q:w=1.4:g=5.5,acompressor=threshold=0.14:ratio=4:attack=8:release=80:makeup=1.35,volume=0.95',
+  phone_call: 'highpass=f=320:p=2,lowpass=f=3100:p=2,equalizer=f=1200:width_type=q:w=1.2:g=4,acompressor=threshold=0.12:ratio=5:attack=6:release=70:makeup=1.4,acrusher=bits=10:mode=log:aa=1:samples=2:mix=0.25',
+  walkie_talkie: 'highpass=f=520:p=2,lowpass=f=2600:p=2,equalizer=f=1500:width_type=q:w=1.6:g=7,acompressor=threshold=0.08:ratio=8:attack=4:release=60:makeup=1.8,acrusher=bits=7:mode=log:aa=1:samples=3:mix=0.45,alimiter=limit=0.85',
+  megaphone: 'highpass=f=680:p=2,lowpass=f=3400:p=2,equalizer=f=1900:width_type=q:w=1.5:g=8,acompressor=threshold=0.09:ratio=7:attack=5:release=70:makeup=1.7,aecho=0.8:0.75:95:0.32,alimiter=limit=0.88',
+  old_tv: 'highpass=f=380:p=2,lowpass=f=3500:p=2,equalizer=f=950:width_type=q:w=1.1:g=4,vibrato=f=3.2:d=0.08,acrusher=bits=11:mode=log:aa=1:samples=2:mix=0.2',
+  car_stereo_outside: 'lowpass=f=260:p=2,equalizer=f=75:width_type=q:w=1.0:g=6.5,volume=0.88',
+  // 2. Obstacles, Distance & Environments
+  underwater: 'lowpass=f=400:p=2,equalizer=f=190:width_type=q:w=1.3:g=3.5,aphaser=in_gain=0.7:out_gain=0.85:delay=3.5:decay=0.55:speed=0.45:type=t,volume=0.92',
+  behind_door: 'lowpass=f=430:p=2,highpass=f=65:p=1,equalizer=f=240:width_type=q:w=1.1:g=2.5,volume=0.75',
+  inside_helmet: 'highpass=f=180:p=1,lowpass=f=3200:p=2,equalizer=f=820:width_type=q:w=2.4:g=6,aecho=0.85:0.7:18|32:0.28|0.18,acompressor=threshold=0.14:ratio=3.5:attack=10:release=90:makeup=1.25',
+  far_away: 'highpass=f=240:p=1,lowpass=f=2400:p=1,aecho=0.85:0.7:145:0.22,volume=0.55',
+  club_outside: 'lowpass=f=280:p=2,equalizer=f=70:width_type=q:w=0.9:g=7,aecho=0.8:0.75:65|125:0.35|0.2,volume=0.82',
+  // 3. Echo & Space (Reverb / Delay)
+  small_room: 'aecho=0.85:0.8:22|43|68:0.36|0.26|0.16,equalizer=f=2600:width_type=q:w=1.2:g=2.5',
+  hall_cathedral: 'aecho=0.8:0.85:60|125|210|320:0.45|0.36|0.26|0.18,lowpass=f=6500:p=1',
+  cave_tunnel: 'lowpass=f=3600:p=1,aecho=0.78:0.86:95|215|360|520:0.52|0.38|0.26|0.16',
+  canyon_echo: 'aecho=0.85:0.88:320|640|960:0.55|0.35|0.2',
+  slapback_echo: 'aecho=0.88:0.85:115:0.42',
+  // 4. Character, Mood & Stylized FX
+  dream_flashback: 'lowpass=f=4800:p=1,aphaser=in_gain=0.75:out_gain=0.85:delay=2.5:decay=0.4:speed=0.6:type=t,aecho=0.8:0.88:75|165|270:0.44|0.32|0.22',
+  ringing_ears: 'lowpass=f=320:p=2,equalizer=f=180:width_type=q:w=1.2:g=3,aecho=0.8:0.82:55|135:0.32|0.2,volume=0.72',
+  robot_cyborg: 'flanger=delay=5:depth=2.5:regen=65:width=85:speed=0.8:shape=sinusoidal,aecho=0.8:0.85:12|24:0.55|0.35,equalizer=f=1600:width_type=q:w=1.8:g=4',
+  deep_voice: 'asetrate=48000*0.7937,aresample=48000,atempo=1.2599',
+  high_voice: 'asetrate=48000*1.3348,aresample=48000,atempo=0.7492',
+  ghost_ethereal: 'highpass=f=480:p=1,aphaser=in_gain=0.7:out_gain=0.85:delay=3.0:decay=0.5:speed=0.55:type=t,aecho=0.75:0.88:90|195|330:0.48|0.35|0.22',
+  lofi_vhs: 'highpass=f=110:p=1,lowpass=f=4200:p=1,vibrato=f=1.8:d=0.14,acrusher=bits=10:mode=log:aa=1:samples=2:mix=0.22',
+};
+
+function normalizeAudioFxList(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const id = String(item.id || '').trim();
+    if (!AUDIO_FX_FFMPEG_MAP[id] || seen.has(id)) continue;
+    const num = Number(item.mix);
+    const mix = Number.isFinite(num) ? Math.max(0, Math.min(100, Math.round(num))) : 100;
+    if (mix <= 0) continue;
+    seen.add(id);
+    out.push({ id, mix });
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+function appendAudioFxFilterChain(inPad, preParts, audioFxList, postParts, outPad, tagPrefix, filterLines) {
+  if (!audioFxList || audioFxList.length === 0) {
+    filterLines.push(`${inPad}${[...preParts, ...postParts].join(',')}${outPad}`);
+    return;
+  }
+  if (audioFxList.every((fx) => fx.mix >= 99)) {
+    const chain = [...preParts];
+    for (const fx of audioFxList) {
+      const expr = AUDIO_FX_FFMPEG_MAP[fx.id];
+      if (expr) {
+        chain.push(expr, 'aformat=sample_fmts=fltp:channel_layouts=stereo');
+      }
+    }
+    chain.push(...postParts);
+    filterLines.push(`${inPad}${chain.join(',')}${outPad}`);
+    return;
+  }
+  let curPad = `[${tagPrefix}__pre]`;
+  filterLines.push(`${inPad}${preParts.join(',')}${curPad}`);
+  audioFxList.forEach((fx, k) => {
+    const expr = AUDIO_FX_FFMPEG_MAP[fx.id];
+    if (!expr) return;
+    const mix = Math.max(1, Math.min(100, Math.round(Number(fx.mix) || 100)));
+    const nxtPad = `[${tagPrefix}__s${k}]`;
+    if (mix >= 99) {
+      filterLines.push(`${curPad}${expr},aformat=sample_fmts=fltp:channel_layouts=stereo${nxtPad}`);
+    } else {
+      const w = mix / 100;
+      const d = 1 - w;
+      const p = `${tagPrefix}_${k}`;
+      filterLines.push(`${curPad}asplit=2[${p}_d][${p}_w]`);
+      filterLines.push(`[${p}_d]volume=${d.toFixed(3)}[${p}_d2]`);
+      filterLines.push(`[${p}_w]${expr},aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${w.toFixed(3)}[${p}_w2]`);
+      filterLines.push(`[${p}_d2][${p}_w2]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,aformat=sample_fmts=fltp:channel_layouts=stereo${nxtPad}`);
+    }
+    curPad = nxtPad;
+  });
+  if (postParts.length > 0) filterLines.push(`${curPad}${postParts.join(',')}${outPad}`);
+  else filterLines.push(`${curPad}anull${outPad}`);
+}
+
 const MANUAL_AUDIO_TRACK_KEYS = ['track2', 'track3', 'track4'];
 const AUDIO_TRACK_KEYS = ['track0', 'track2', 'track3', 'track4'];
 const ALL_TRACK_KEYS = ['track1', 'track0', 'track2', 'track3', 'track4'];
@@ -2993,6 +3083,12 @@ function normalizeProjectData(project) {
       delete clip.beatBpm;
     }
   };
+  const normalizeClipAudioFx = (clip) => {
+    if (!clip || typeof clip !== 'object') return;
+    const fx = normalizeAudioFxList(clip.audioFx);
+    if (fx.length > 0) clip.audioFx = fx;
+    else delete clip.audioFx;
+  };
 
   project.tracks.track0 = Array.isArray(project.tracks.track0)
     ? project.tracks.track0.map((c) => {
@@ -3015,6 +3111,7 @@ function normalizeProjectData(project) {
           delete next.linkedOffsetFrames;
         }
         normalizeClipBeatFields(next);
+        normalizeClipAudioFx(next);
         return next;
       })
     : [];
@@ -3037,6 +3134,7 @@ function normalizeProjectData(project) {
           if (avGid) next.avLockGroupId = avGid;
           else delete next.avLockGroupId;
           normalizeClipBeatFields(next);
+          normalizeClipAudioFx(next);
           return next;
         })
       : [];
@@ -9723,6 +9821,7 @@ function computeExportChunkHash(encodingSig, chunkDurationFrames, chunkClips, ch
       fadeOutSec: Number(Number(aj.fadeOutSec).toFixed(4)),
       localStartFrame: aj.localStartFrame !== undefined ? aj.localStartFrame : aj.timelineStartFrame || 0,
       ffBounds: aj.ffBounds || null,
+      audioFx: normalizeAudioFxList(aj.audioFx),
     };
   });
 
@@ -10586,38 +10685,39 @@ function buildSegmentFfmpegSpec({
     const fadeOut = Math.min(aj.fadeOutSec, Math.max(0, clipDurSec - fadeIn));
     const rawStartFrame = aj.localStartFrame !== undefined ? aj.localStartFrame : aj.timelineStartFrame || 0;
 
-    const parts = [
+    const preParts = [
       `aresample=${SAMPLE_RATE}`,
       'aformat=sample_fmts=fltp:channel_layouts=stereo',
       `atrim=start_sample=${startSample}:end_sample=${endSample}`,
       'asetpts=PTS-STARTPTS',
     ];
-    if (aj.mirrored) parts.push('pan=stereo|c0=c1|c1=c0');
-    if (aj.reversed) parts.push('areverse', 'asetpts=PTS-STARTPTS');
+    if (aj.mirrored) preParts.push('pan=stereo|c0=c1|c1=c0');
+    if (aj.reversed) preParts.push('areverse', 'asetpts=PTS-STARTPTS');
     if (Math.abs(speed - 1) > 1e-4) {
       const atempoChain = buildAtempoChain(speed);
-      if (atempoChain) parts.push(atempoChain);
+      if (atempoChain) preParts.push(atempoChain);
     }
+    const postParts = [];
     if (Math.abs(aj.volume - 1) > 1e-4) {
-      parts.push(`volume=${aj.volume.toFixed(3)}`);
+      postParts.push(`volume=${aj.volume.toFixed(3)}`);
     }
     if (fadeIn > 0.001) {
-      parts.push(`afade=t=in:st=0:d=${fadeIn.toFixed(3)}`);
+      postParts.push(`afade=t=in:st=0:d=${fadeIn.toFixed(3)}`);
     }
     if (fadeOut > 0.001) {
       const fadeOutStart = Math.max(0, clipDurSec - fadeOut);
-      parts.push(`afade=t=out:st=${fadeOutStart.toFixed(3)}:d=${fadeOut.toFixed(3)}`);
+      postParts.push(`afade=t=out:st=${fadeOutStart.toFixed(3)}:d=${fadeOut.toFixed(3)}`);
     }
     if (rawStartFrame < 0) {
       const skipSamples = (-rawStartFrame) * samplesPerFrame;
-      parts.push(`atrim=start_sample=${skipSamples}`, 'asetpts=PTS-STARTPTS');
+      postParts.push(`atrim=start_sample=${skipSamples}`, 'asetpts=PTS-STARTPTS');
     } else if (rawStartFrame > 0) {
       if (mode === 'cache_chunk_mov') {
         const delaySamples = rawStartFrame * samplesPerFrame;
-        if (delaySamples > 0) parts.push(`adelay=${delaySamples}S|${delaySamples}S`);
+        if (delaySamples > 0) postParts.push(`adelay=${delaySamples}S|${delaySamples}S`);
       } else {
         const delayMs = Math.max(0, Math.round((rawStartFrame / FPS) * 1000));
-        if (delayMs > 0) parts.push(`adelay=${delayMs}|${delayMs}`);
+        if (delayMs > 0) postParts.push(`adelay=${delayMs}|${delayMs}`);
       }
     }
     if (aj.ffBounds && typeof aj.ffBounds === 'object') {
@@ -10630,9 +10730,9 @@ function buildSegmentFfmpegSpec({
       if (maF !== null && maF !== undefined) {
         muteExprs.push(`gte(t,${Math.max(0, (maF - 0.05) / FPS).toFixed(6)})`);
       }
-      if (muteExprs.length > 0) parts.push(`volume=0:enable='${muteExprs.join('+')}'`);
+      if (muteExprs.length > 0) postParts.push(`volume=0:enable='${muteExprs.join('+')}'`);
     }
-    filterLines.push(`${inPad}${parts.join(',')}${outPad}`);
+    appendAudioFxFilterChain(inPad, preParts, normalizeAudioFxList(aj.audioFx), postParts, outPad, `afxseg_${j}`, filterLines);
     aSegPads.push(outPad);
   });
 
@@ -10988,26 +11088,27 @@ function buildAudioOnlyExportPipeline({
       const fadeIn = Math.min(aj.fadeInSec, clipDurSec);
       const fadeOut = Math.min(aj.fadeOutSec, Math.max(0, clipDurSec - fadeIn));
       const rawStartFrame = aj.timelineStartFrame || 0;
-      const parts = [
+      const preParts = [
         `aresample=${SAMPLE_RATE}`,
         'aformat=sample_fmts=fltp:channel_layouts=stereo',
         `atrim=start_sample=${startSample}:end_sample=${endSample}`,
         'asetpts=PTS-STARTPTS',
       ];
-      if (aj.mirrored) parts.push('pan=stereo|c0=c1|c1=c0');
-      if (aj.reversed) parts.push('areverse', 'asetpts=PTS-STARTPTS');
+      if (aj.mirrored) preParts.push('pan=stereo|c0=c1|c1=c0');
+      if (aj.reversed) preParts.push('areverse', 'asetpts=PTS-STARTPTS');
       if (Math.abs(speed - 1) > 1e-4) {
         const atempoChain = buildAtempoChain(speed);
-        if (atempoChain) parts.push(atempoChain);
+        if (atempoChain) preParts.push(atempoChain);
       }
-      if (Math.abs(aj.volume - 1) > 1e-4) parts.push(`volume=${aj.volume.toFixed(3)}`);
-      if (fadeIn > 0.001) parts.push(`afade=t=in:st=0:d=${fadeIn.toFixed(3)}`);
-      if (fadeOut > 0.001) parts.push(`afade=t=out:st=${Math.max(0, clipDurSec - fadeOut).toFixed(3)}:d=${fadeOut.toFixed(3)}`);
+      const postParts = [];
+      if (Math.abs(aj.volume - 1) > 1e-4) postParts.push(`volume=${aj.volume.toFixed(3)}`);
+      if (fadeIn > 0.001) postParts.push(`afade=t=in:st=0:d=${fadeIn.toFixed(3)}`);
+      if (fadeOut > 0.001) postParts.push(`afade=t=out:st=${Math.max(0, clipDurSec - fadeOut).toFixed(3)}:d=${fadeOut.toFixed(3)}`);
       if (rawStartFrame < 0) {
-        parts.push(`atrim=start_sample=${(-rawStartFrame) * samplesPerFrame}`, 'asetpts=PTS-STARTPTS');
+        postParts.push(`atrim=start_sample=${(-rawStartFrame) * samplesPerFrame}`, 'asetpts=PTS-STARTPTS');
       } else if (rawStartFrame > 0) {
         const delaySamples = rawStartFrame * samplesPerFrame;
-        if (delaySamples > 0) parts.push(`adelay=${delaySamples}S|${delaySamples}S`);
+        if (delaySamples > 0) postParts.push(`adelay=${delaySamples}S|${delaySamples}S`);
       }
       if (aj.ffBounds && typeof aj.ffBounds === 'object') {
         const muteExprs = [];
@@ -11017,9 +11118,9 @@ function buildAudioOnlyExportPipeline({
         if (aj.ffBounds.muteAfterFrame !== null && aj.ffBounds.muteAfterFrame !== undefined) {
           muteExprs.push(`gte(t,${Math.max(0, (aj.ffBounds.muteAfterFrame - 0.05) / FPS).toFixed(6)})`);
         }
-        if (muteExprs.length > 0) parts.push(`volume=0:enable='${muteExprs.join('+')}'`);
+        if (muteExprs.length > 0) postParts.push(`volume=0:enable='${muteExprs.join('+')}'`);
       }
-      filterLines.push(`${inPad}${parts.join(',')}${outPad}`);
+      appendAudioFxFilterChain(inPad, preParts, normalizeAudioFxList(aj.audioFx), postParts, outPad, `afxao_${j}`, filterLines);
       aSegPads.push(outPad);
     });
     if (aSegPads.length > 1) {
@@ -11209,6 +11310,7 @@ function buildExportPipeline(project, pathsObj, options) {
         volume: vol,
         fadeInSec: Math.max(0, Number(clip.fadeInSec) || 0),
         fadeOutSec: Math.max(0, Number(clip.fadeOutSec) || 0),
+        audioFx: normalizeAudioFxList(clip.audioFx),
       });
     }
   }
@@ -11251,6 +11353,7 @@ function buildExportPipeline(project, pathsObj, options) {
         volume: vol,
         fadeInSec: Math.max(0, Number(clip.fadeInSec) || 0),
         fadeOutSec: Math.max(0, Number(clip.fadeOutSec) || 0),
+        audioFx: normalizeAudioFxList(clip.audioFx),
       });
     }
   }
@@ -13318,36 +13421,37 @@ app.post('/api/projects/:id/audio/merge-locked', async (req, res) => {
       const fadeIn = Math.min(ae.fadeInSec, clipDurSec);
       const fadeOut = Math.min(ae.fadeOutSec, Math.max(0, clipDurSec - fadeIn));
 
-      const parts = [
+      const preParts = [
         `aresample=${SAMPLE_RATE}`,
         'aformat=sample_fmts=fltp:channel_layouts=stereo',
         `atrim=start_sample=${startSample}:end_sample=${endSample}`,
         'asetpts=PTS-STARTPTS',
       ];
-      if (c.mirrored) parts.push('pan=stereo|c0=c1|c1=c0');
-      if (c.reversed) parts.push('areverse', 'asetpts=PTS-STARTPTS');
+      if (c.mirrored) preParts.push('pan=stereo|c0=c1|c1=c0');
+      if (c.reversed) preParts.push('areverse', 'asetpts=PTS-STARTPTS');
       if (Math.abs(sp - 1) > 1e-4) {
         const atempoChain = buildAtempoChain(sp);
-        if (atempoChain) parts.push(atempoChain);
+        if (atempoChain) preParts.push(atempoChain);
       }
+      const postParts = [];
       if (Math.abs(ae.volume - 1) > 1e-4) {
-        parts.push(`volume=${ae.volume.toFixed(3)}`);
+        postParts.push(`volume=${ae.volume.toFixed(3)}`);
       }
       if (fadeIn > 0.001) {
-        parts.push(`afade=t=in:st=0:d=${fadeIn.toFixed(3)}`);
+        postParts.push(`afade=t=in:st=0:d=${fadeIn.toFixed(3)}`);
       }
       if (fadeOut > 0.001) {
         const fadeOutStart = Math.max(0, clipDurSec - fadeOut);
-        parts.push(`afade=t=out:st=${fadeOutStart.toFixed(3)}:d=${fadeOut.toFixed(3)}`);
+        postParts.push(`afade=t=out:st=${fadeOutStart.toFixed(3)}:d=${fadeOut.toFixed(3)}`);
       }
 
       const relFrames = it.startFrame - minStartFrame;
       if (relFrames > 0) {
         const delaySamples = relFrames * samplesPerFrame;
-        if (delaySamples > 0) parts.push(`adelay=${delaySamples}S|${delaySamples}S`);
+        if (delaySamples > 0) postParts.push(`adelay=${delaySamples}S|${delaySamples}S`);
       }
 
-      filterLines.push(`${inPad}${parts.join(',')}${outPad}`);
+      appendAudioFxFilterChain(inPad, preParts, normalizeAudioFxList(c.audioFx), postParts, outPad, `afxmrg_${j}`, filterLines);
       aSegPads.push(outPad);
     });
 
