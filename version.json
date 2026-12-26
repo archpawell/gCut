@@ -1,11 +1,23 @@
 {
-  "version": "1.16.0",
+  "version": "1.17.0",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.17.0",
+      "type": "minor",
+      "date": "2026-12-26",
+      "title": "Timeline Resolution Badges, Compact 48 Pill, Seamless Slides, Static PNGs & Preview Screenshots",
+      "changes": [
+        "Replaced the '48p' badge on Track 1 video clips with compact '48' (keeping distinct RIFE magenta and FFmpeg cyan colors)",
+        "Added round resolution pills ('hd', 'fhd', '2k', '4k') on the upper-right of Track 1 clips left of '48' plus a 2px colored top border directly over each clip (hd #4285F4, fhd #34A853, 2k #FBBC04, 4k #EA4335)",
+        "Removed the black dividing line between frames during Slide and Whip Pan transitions in both live preview (integer pixel alignment, seamless aspect bleed, unified motion blur) and FFmpeg export (near-16:9 aspect fill and even-pixel crop coordinates)",
+        "Added static PNG image support as Sources (Finder drop, + Add disk browser, relink) with an IMG filter in Sources, full Track 1 placement (default 24 frames, minimum 1 frame, freely trimmable/stretchable, splittable, color-gradable, transition-compatible, 24p/48p exportable), and a Preview Screenshot button that auto-saves <video>_<frame>.png directly into Sources"
+      ]
+    },
     {
       "version": "1.16.0",
       "type": "minor",

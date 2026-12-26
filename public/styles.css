@@ -871,6 +871,14 @@ code {
   color: var(--accent-green);
 }
 
+.meta-badge.image {
+  color: #C58AF9;
+}
+
+[data-theme="light"] .meta-badge.image {
+  color: #7B1FA2;
+}
+
 .meta-badge.missing {
   background: var(--accent-red);
   color: #FFFFFF;
@@ -959,6 +967,22 @@ code {
 .stage-video.sliding {
   opacity: 1;
   z-index: 3;
+}
+
+.stage-image {
+  background: #000;
+  user-select: none;
+}
+
+.stage-video.sliding-seamless {
+  background: transparent;
+  inset: -1px;
+  width: calc(100% + 2px);
+  height: calc(100% + 2px);
+}
+
+.stage-video.sliding-cover {
+  object-fit: cover;
 }
 
 .stage-bridge-canvas {
@@ -2041,6 +2065,7 @@ code {
 .tl-clip.v1 {
   background: var(--accent-blue-soft);
   border-color: var(--accent-blue);
+  isolation: isolate;
 }
 
 .tl-clip.v1.has-linked-a0 {
@@ -4174,6 +4199,7 @@ body.is-fullscreen .expanded-preview-hud {
   border: 1px solid rgba(26, 115, 232, 0.25);
 }
 
+.transport-screenshot-btn,
 .transport-fullscreen-btn {
   width: 28px;
   height: 28px;
@@ -5456,7 +5482,7 @@ body.is-fullscreen .color-grading-panel {
   background: transparent;
   color: var(--text-secondary);
   font-family: inherit;
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 600;
   line-height: 1;
   padding: 5px 8px;
@@ -8335,3 +8361,36 @@ body.is-fullscreen .text-inspector-panel {
 .video-version-check.is-placeholder {
   visibility: hidden;
 }
+
+/* Resolution Badge Pills & 2px Top Bar on Track 1 Video Clips (v1.17.0) */
+.tl-clip-res-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.tl-clip-res-bar.is-hd { background: #4285F4; }
+.tl-clip-res-bar.is-fhd { background: #34A853; }
+.tl-clip-res-bar.is-2k { background: #FBBC04; }
+.tl-clip-res-bar.is-4k { background: #EA4335; }
+
+.tl-clip-res-badge {
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 5.5px;
+  border-radius: 999px;
+  letter-spacing: 0.02em;
+  text-transform: lowercase;
+  flex-shrink: 0;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+.tl-clip-res-badge.is-hd { background: #4285F4; color: #FFFFFF; }
+.tl-clip-res-badge.is-fhd { background: #34A853; color: #FFFFFF; }
+.tl-clip-res-badge.is-2k { background: #FBBC04; color: #1A1C1E; }
+.tl-clip-res-badge.is-4k { background: #EA4335; color: #FFFFFF; }

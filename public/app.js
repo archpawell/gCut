@@ -5,7 +5,8 @@
   const MAX_IMPORT_BATCH = 10;
   const MAX_PNG_BATCH = 50;
   const SNAP_PX_THRESHOLD = 8;
-  const ALLOWED_EXTENSIONS = ['.mp4', '.mov', '.mkv', '.wav', '.mp3', '.m4a'];
+  const ALLOWED_EXTENSIONS = ['.mp4', '.mov', '.mkv', '.png', '.wav', '.mp3', '.m4a'];
+  const MAX_IMAGE_CLIP_FRAMES = FPS * 3600;
   const MANUAL_AUDIO_TRACK_KEYS = ['track2', 'track3', 'track4'];
   const AUDIO_TRACK_KEYS = ['track0', 'track2', 'track3', 'track4'];
   const ALL_TRACK_KEYS = ['track1', 'track0', 'track2', 'track3', 'track4'];
@@ -98,6 +99,7 @@
       activatedAt: 0,
       lastPlaybackTime: -1,
       lastProgressAt: 0,
+      isImage: false,
     };
   }
   const THREE_CIRCLES_SVG =
@@ -123,7 +125,7 @@
   const SOURCES_USAGE_FILTER_STORAGE_KEY = 'gcut_sources_usage_filter';
   const SOURCES_TYPE_FILTER_STORAGE_KEY = 'gcut_sources_type_filter';
   const VALID_SOURCES_USAGE_FILTERS = new Set(['all', 'used', 'unused']);
-  const VALID_SOURCES_TYPE_FILTERS = new Set(['all', 'video', 'audio']);
+  const VALID_SOURCES_TYPE_FILTERS = new Set(['all', 'video', 'audio', 'image']);
 
   function loadSavedSourcesFilters() {
     let usage = 'all';
@@ -448,6 +450,8 @@
     fxChromaticBlueOffset: document.getElementById('fxChromaticBlueOffset'),
     videoPlayerA: document.getElementById('videoPlayerA'),
     videoPlayerB: document.getElementById('videoPlayerB'),
+    imagePlayerA: document.getElementById('imagePlayerA'),
+    imagePlayerB: document.getElementById('imagePlayerB'),
     previewBridgeCanvas: document.getElementById('previewBridgeCanvas'),
     previewTextUnderCanvas: document.getElementById('previewTextUnderCanvas'),
     previewTextOverCanvas: document.getElementById('previewTextOverCanvas'),
@@ -612,6 +616,7 @@
     trimLeftBtn: document.getElementById('trimLeftBtn'),
     splitBtn: document.getElementById('splitBtn'),
     trimRightBtn: document.getElementById('trimRightBtn'),
+    screenshotPreviewBtn: document.getElementById('screenshotPreviewBtn'),
     fullscreenBtn: document.getElementById('fullscreenBtn'),
 
     clipInspector: document.getElementById('clipInspector'),
@@ -627,6 +632,8 @@
     speedFineInput: document.getElementById('speedFineInput'),
     reverseToggleBtn: document.getElementById('reverseToggleBtn'),
     mirrorToggleBtn: document.getElementById('mirrorToggleBtn'),
+    imageDurationWrap: document.getElementById('imageDurationWrap'),
+    imageDurationFramesInput: document.getElementById('imageDurationFramesInput'),
     audioInspectorGroup: document.getElementById('audioInspectorGroup'),
     volumeRange: document.getElementById('volumeRange'),
     volumeMinusBtn: document.getElementById('volumeMinusBtn'),
@@ -3104,6 +3111,10 @@
   }
 
   function getClipEffective48Config(clip) {
+    const clipSrc = clip ? getSourceById(clip.sourceId) : null;
+    if (clipSrc && isImageSource(clipSrc)) {
+      return { enabled: false, engine: getProjectInterpEngine(), forced: false, keep24: false };
+    }
     const forced = getClipForced48Engine(clip);
     if (forced === 'keep24') {
       return { enabled: true, engine: 'keep24', forced: true, keep24: true };
@@ -3245,7 +3256,10 @@
       const projEng = getProjectInterpEngine();
       const uniqueIds = Array.from(new Set(changed.map((c) => c.sourceId)));
       for (const sid of uniqueIds) {
-        ensureSourceInterpolated48(sid, projEng, { quiet: true });
+        const srcObj = getSourceById(sid);
+        if (srcObj && srcObj.mediaType === 'video') {
+          ensureSourceInterpolated48(sid, projEng, { quiet: true });
+        }
       }
     }
     if (el.exportModal && !el.exportModal.classList.contains('hidden') && !state.activeExportJob) {
@@ -5456,6 +5470,66 @@
       .map((entry) => entry.src);
   }
 
+  function isImageSource(src) {
+    return Boolean(src && src.mediaType === 'image');
+  }
+
+  function isVisualSource(src) {
+    return Boolean(src && (src.mediaType === 'video' || src.mediaType === 'image'));
+  }
+
+  function getResolutionBadgeMeta(src) {
+    if (!src || !isVisualSource(src)) return null;
+    const w = Math.max(0, Math.round(Number(src.width) || 0));
+    const h = Math.max(0, Math.round(Number(src.height) || 0));
+    if (w <= 0 || h <= 0) return null;
+    const maxDim = Math.max(w, h);
+    const minDim = Math.min(w, h);
+    if (maxDim >= 3840 || minDim >= 2160) return { tier: '4k', label: '4k', color: '#EA4335', title: `4K (${w}×${h})` };
+    if (maxDim >= 2560 || minDim >= 1440) return { tier: '2k', label: '2k', color: '#FBBC04', title: `2K (${w}×${h})` };
+    if (maxDim >= 1920 || minDim >= 1080) return { tier: 'fhd', label: 'fhd', color: '#34A853', title: `Full HD (${w}×${h})` };
+    if (maxDim >= 1280 || minDim >= 720) return { tier: 'hd', label: 'hd', color: '#4285F4', title: `HD (${w}×${h})` };
+    return null;
+  }
+
+  function getSlotVideoEl(slot) {
+    return slot === 'A' ? el.videoPlayerA : el.videoPlayerB;
+  }
+
+  function getSlotImageEl(slot) {
+    return slot === 'A' ? el.imagePlayerA : el.imagePlayerB;
+  }
+
+  function getSlotMediaEl(slot) {
+    const st = state.slotState[slot];
+    return st && st.isImage ? getSlotImageEl(slot) : getSlotVideoEl(slot);
+  }
+
+  function getMediaAspectRatio(mediaEl, clip = null) {
+    const mw = mediaEl
+      ? (mediaEl.tagName === 'IMG' ? (mediaEl.naturalWidth || 0) : (mediaEl.videoWidth || 0))
+      : 0;
+    const mh = mediaEl
+      ? (mediaEl.tagName === 'IMG' ? (mediaEl.naturalHeight || 0) : (mediaEl.videoHeight || 0))
+      : 0;
+    if (mw > 0 && mh > 0) return mw / mh;
+    const src = clip ? getSourceById(clip.sourceId) : null;
+    const sw = Number(src?.width) || 0;
+    const sh = Number(src?.height) || 0;
+    if (sw > 0 && sh > 0) return sw / sh;
+    return 0;
+  }
+
+  function isMediaNearStageAspect(mediaEl, clip = null) {
+    if (!el.previewStage) return false;
+    const sw = el.previewStage.clientWidth || 0;
+    const sh = el.previewStage.clientHeight || 0;
+    const mediaAr = getMediaAspectRatio(mediaEl, clip);
+    if (sw <= 0 || sh <= 0 || mediaAr <= 0) return false;
+    const stageAr = sw / sh;
+    return Math.abs(mediaAr - stageAr) / stageAr <= 0.03;
+  }
+
   function renderSourcesList() {
     if (!state.project) return;
     const sources = state.project.sources || [];
@@ -5470,6 +5544,7 @@
       if (query && !String(s.name || '').toLowerCase().includes(query)) return false;
       if (typeFilter === 'video' && s.mediaType !== 'video') return false;
       if (typeFilter === 'audio' && s.mediaType !== 'audio') return false;
+      if (typeFilter === 'image' && s.mediaType !== 'image') return false;
       if (usageFilter !== 'all') {
         const used = isSourceUsedOnTimeline(s.id);
         if (usageFilter === 'used' && !used) return false;
@@ -5519,14 +5594,16 @@
         e.dataTransfer.effectAllowed = 'copy';
       });
 
-      if (!src.missing && (src.mediaType === 'video' || src.mediaType === 'audio')) {
+      if (!src.missing && (src.mediaType === 'video' || src.mediaType === 'audio' || src.mediaType === 'image')) {
         const hasMultipleVersions = Array.isArray(src.availableVersions) && src.availableVersions.length >= 2;
         card.title =
           src.mediaType === 'video'
             ? (inUse || hasMultipleVersions ? 'Click to preview • Right-click for Versions / Timeline / 2K options' : 'Click to preview • Right-click for Versions / 2K options')
-            : 'Click to preview audio • Drag to add to timeline';
+            : src.mediaType === 'image'
+              ? (inUse ? 'Click to preview PNG • Drag to Video Track • Right-click for Timeline' : 'Click to preview PNG • Drag to Video Track (default 24f)')
+              : 'Click to preview audio • Drag to add to timeline';
         card.addEventListener('click', () => startSourcePreview(src.id));
-        if (src.mediaType === 'video') {
+        if (src.mediaType === 'video' || (src.mediaType === 'image' && inUse)) {
           card.addEventListener('contextmenu', (e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -5537,7 +5614,7 @@
 
       const thumbBox = document.createElement('div');
       thumbBox.className = 'source-thumb-box';
-      if (src.mediaType === 'video' && src.thumbnailUrl && !src.missing) {
+      if (isVisualSource(src) && src.thumbnailUrl && !src.missing) {
         const img = document.createElement('img');
         img.src = src.thumbnailUrl;
         img.alt = src.name;
@@ -5551,20 +5628,25 @@
         const peaks = state.peaksCache.get(src.id);
         drawWaveformOnCanvas(canvas, peaks, '#81C995');
       } else {
-        thumbBox.innerHTML = `<span class="material-symbols-rounded" style="color:#9AA0A6">${src.mediaType === 'video' ? 'movie' : 'audiotrack'}</span>`;
+        thumbBox.innerHTML = `<span class="material-symbols-rounded" style="color:#9AA0A6">${src.mediaType === 'image' ? 'image' : src.mediaType === 'video' ? 'movie' : 'audiotrack'}</span>`;
       }
 
       const meta = document.createElement('div');
       meta.className = 'source-meta';
       const resLabel = src.mediaType === 'video'
         ? `${src.height || 1080}p • ${src.sourceFps || 24}fps`
-        : `${Math.round((src.sampleRate || 48000) / 1000)}kHz ${src.channels === 1 ? 'Mono' : 'Stereo'}`;
+        : src.mediaType === 'image'
+          ? `${src.width || 1920}×${src.height || 1080}`
+          : `${Math.round((src.sampleRate || 48000) / 1000)}kHz ${src.channels === 1 ? 'Mono' : 'Stereo'}`;
+      const badgeCls = src.mediaType === 'image' ? 'image' : src.mediaType === 'video' ? 'video' : 'audio';
+      const badgeText = src.mediaType === 'image' ? 'IMG' : src.mediaType === 'video' ? 'VIDEO' : 'AUDIO';
+      const durText = src.mediaType === 'image' ? `${Math.max(1, src.totalFrames || 24)}f` : formatDurationShort(src.durationSec);
 
       const badges = document.createElement('div');
       badges.className = 'source-badges';
       badges.innerHTML = `
-        <span class="meta-badge ${src.mediaType === 'video' ? 'video' : 'audio'}">${src.mediaType === 'video' ? 'VIDEO' : 'AUDIO'}</span>
-        <span class="meta-badge">${formatDurationShort(src.durationSec)}</span>
+        <span class="meta-badge ${badgeCls}">${badgeText}</span>
+        <span class="meta-badge">${durText}</span>
         <span class="meta-badge">${resLabel}</span>
         <span class="meta-badge">${src.storageType === 'linked' ? 'Linked' : 'Copied'}</span>
       `;
@@ -6467,8 +6549,8 @@
       return;
     }
 
-    if (trackKey === 'track1' && src.mediaType !== 'video') {
-      showToast('Video Track accepts video clips only. Drop audio onto Audio 1–3.', 'warn');
+    if (trackKey === 'track1' && !isVisualSource(src)) {
+      showToast('Video Track accepts video clips or static PNG images only. Drop audio onto Audio 1–3.', 'warn');
       return;
     }
     if (MANUAL_AUDIO_TRACK_KEYS.includes(trackKey) && !src.hasAudio) {
@@ -6531,7 +6613,7 @@
     if (trackKey === 'track1' && src.hasAudio) {
       ensureAndLinkA0ForVideoClip(newClip);
     }
-    if (trackKey === 'track1' && getProjectTargetFps() === 48) {
+    if (trackKey === 'track1' && src.mediaType === 'video' && getProjectTargetFps() === 48) {
       ensureSourceInterpolated48(src.id);
     }
   }
@@ -6580,11 +6662,12 @@
     const oldSpeed = Number(oldClip?.speed) > 0 ? Number(oldClip.speed) : 1;
     const oldTimelineFrames = getClipDurationFrames(oldClip, 'track1');
     const oldSourceTotalFrames = Math.max(oldOut, Math.round(oldSrc?.totalFrames || oldOut));
-    const newSourceTotalFrames = Math.max(1, Math.round(newSrc?.totalFrames || 0));
-    const requiredTotalFrames = oldOut;
-    const hasEnoughFrames = newSourceTotalFrames >= requiredTotalFrames;
+    const isNewImg = isImageSource(newSrc);
+    const newSourceTotalFrames = isNewImg ? MAX_IMAGE_CLIP_FRAMES : Math.max(1, Math.round(newSrc?.totalFrames || 0));
+    const requiredTotalFrames = isNewImg ? oldSpan : oldOut;
+    const hasEnoughFrames = isNewImg ? true : newSourceTotalFrames >= requiredTotalFrames;
     const missingFrames = Math.max(0, requiredTotalFrames - newSourceTotalFrames);
-    const isDifferentLength = newSourceTotalFrames !== oldSourceTotalFrames;
+    const isDifferentLength = !isNewImg && newSourceTotalFrames !== oldSourceTotalFrames;
     const isLockedGroup = getTrack1ClipLockGroup(oldClip).length >= 2;
     return {
       oldIn,
@@ -6741,7 +6824,7 @@
     const t1 = state.project.tracks?.track1 || [];
     const targetIdx = t1.findIndex((c) => c.id === targetClipId);
     const newSrc = getSourceById(sourceId);
-    if (targetIdx === -1 || !newSrc || newSrc.missing || newSrc.mediaType !== 'video') return;
+    if (targetIdx === -1 || !newSrc || newSrc.missing || !isVisualSource(newSrc)) return;
 
     exitSourcePreview({ restorePreview: false });
     closeTransitionPopover();
@@ -6782,7 +6865,7 @@
     if (newSrc.hasAudio) {
       ensureAndLinkA0ForVideoClip(newClip);
     }
-    if (getProjectTargetFps() === 48) {
+    if (newSrc.mediaType === 'video' && getProjectTargetFps() === 48) {
       ensureSourceInterpolated48(newSrc.id);
     }
   }
@@ -6792,7 +6875,7 @@
     const t1 = state.project.tracks?.track1 || [];
     const targetIdx = t1.findIndex((c) => c.id === targetClipId);
     const newSrc = getSourceById(sourceId);
-    if (targetIdx === -1 || !newSrc || newSrc.missing || newSrc.mediaType !== 'video') return false;
+    if (targetIdx === -1 || !newSrc || newSrc.missing || !isVisualSource(newSrc)) return false;
 
     const oldClip = t1[targetIdx];
     const oldSrc = getSourceById(oldClip.sourceId);
@@ -6834,13 +6917,13 @@
 
     const newClip = {
       ...makeFreshTrack1Clip(newSrc, oldStart),
-      inFrame: spec.oldIn,
-      outFrame: spec.oldOut,
-      speed: spec.oldSpeed,
-      reversed: Boolean(oldClip.reversed),
+      inFrame: isImageSource(newSrc) ? 0 : spec.oldIn,
+      outFrame: isImageSource(newSrc) ? spec.oldTimelineFrames : spec.oldOut,
+      speed: isImageSource(newSrc) ? 1.0 : spec.oldSpeed,
+      reversed: isImageSource(newSrc) ? false : Boolean(oldClip.reversed),
       mirrored: Boolean(oldClip.mirrored),
       ...(oldClip.avLockGroupId ? { avLockGroupId: oldClip.avLockGroupId } : {}),
-      ...(getClipForced48Engine(oldClip) ? { forced48Engine: getClipForced48Engine(oldClip) } : {}),
+      ...(!isImageSource(newSrc) && getClipForced48Engine(oldClip) ? { forced48Engine: getClipForced48Engine(oldClip) } : {}),
     };
     t1.splice(targetIdx, 1, newClip);
 
@@ -9001,8 +9084,21 @@
 
   function computeSplitSegments(target, frame) {
     const { trackKey, clip, start } = target;
+    const src = getSourceById(clip.sourceId);
     const speed = Number(clip.speed) > 0 ? Number(clip.speed) : 1;
     const offsetTimelineFrames = frame - start;
+    const baseGrades = trackKey === 'track1' ? normalizeClipColorFields(clip) : {};
+
+    if (trackKey === 'track1' && isImageSource(src)) {
+      const totalDur = Math.max(1, Math.round(clip.outFrame - clip.inFrame));
+      const leftDur = Math.round(offsetTimelineFrames);
+      const rightDur = totalDur - leftDur;
+      if (leftDur < 1 || rightDur < 1) return null;
+      return {
+        leftSeg: { ...clip, ...baseGrades, inFrame: 0, outFrame: leftDur, speed: 1.0, reversed: false, fadeOutSec: 0 },
+        rightSeg: { ...clip, ...baseGrades, id: makeClipId(), inFrame: 0, outFrame: rightDur, speed: 1.0, reversed: false, timelineStartFrame: frame, fadeInSec: 0 },
+      };
+    }
 
     let splitSourceFrame = clip.reversed
       ? Math.round(clip.outFrame - offsetTimelineFrames * speed)
@@ -9012,8 +9108,6 @@
     if (splitSourceFrame <= clip.inFrame || splitSourceFrame >= clip.outFrame) {
       return null;
     }
-
-    const baseGrades = trackKey === 'track1' ? normalizeClipColorFields(clip) : {};
 
     if (clip.reversed) {
       return {
@@ -9780,11 +9874,12 @@
     const ratio = src && src.width && src.height ? src.width / src.height : 16 / 9;
     const fw = h * ratio;
     const thumbImg = clipEl.querySelector('.tl-clip-thumb');
+    const isImg = isImageSource(src);
     if (thumbImg) {
       thumbImg.style.width = `${fw}px`;
       thumbImg.style.objectFit = 'cover';
       if (clip.mirrored) thumbImg.style.transform = 'scaleX(-1)';
-      if (clip.inFrame > 0 || clip.reversed) {
+      if (!isImg && (clip.inFrame > 0 || clip.reversed)) {
         const firstFrame = clip.reversed ? Math.max(clip.inFrame, clip.outFrame - 1) : clip.inFrame;
         requestClipFrame(src.id, firstFrame, (dataUrl) => {
           thumbImg.src = dataUrl;
@@ -9804,6 +9899,11 @@
     if (clip.mirrored) img.style.transform = 'scaleX(-1)';
     box.appendChild(img);
     clipEl.appendChild(box);
+    if (isImg) {
+      img.src = src.thumbnailUrl || buildSourceStreamUrl(state.project.id, src);
+      box.classList.add('ready');
+      return;
+    }
     const lastFrame = clip.reversed ? clip.inFrame : Math.max(clip.inFrame, clip.outFrame - 1);
     requestClipFrame(src.id, lastFrame, (dataUrl) => {
       img.src = dataUrl;
@@ -9950,6 +10050,13 @@
           thumbImg.draggable = false;
           clipEl.appendChild(thumbImg);
         }
+        const track1ResMeta = lane.key === 'track1' ? getResolutionBadgeMeta(src) : null;
+        if (track1ResMeta) {
+          const resBar = document.createElement('div');
+          resBar.className = `tl-clip-res-bar is-${track1ResMeta.tier}`;
+          resBar.title = track1ResMeta.title;
+          clipEl.appendChild(resBar);
+        }
 
         if (src && src.hasAudio && !linkedA0) {
           const isAudioLane = AUDIO_TRACK_KEYS.includes(lane.key);
@@ -10022,12 +10129,25 @@
             mir.textContent = 'MIR';
             pills.appendChild(mir);
           }
+          if (track1ResMeta) {
+            const resPill = document.createElement('span');
+            resPill.className = `tl-clip-res-badge is-${track1ResMeta.tier}`;
+            resPill.textContent = track1ResMeta.label;
+            resPill.title = track1ResMeta.title;
+            pills.appendChild(resPill);
+          }
           const cfg48 = getClipEffective48Config(clip);
-          if (cfg48.keep24 && src) {
+          if (src && isImageSource(src)) {
+            const imgPill = document.createElement('span');
+            imgPill.className = 'tl-badge';
+            imgPill.textContent = 'PNG';
+            imgPill.title = `Static PNG image (${durFrames}f)`;
+            pills.appendChild(imgPill);
+          } else if (cfg48.keep24 && src) {
             const fpsPill = document.createElement('span');
             fpsPill.className = 'tl-clip-fps-badge is-keep24 is-forced';
-            fpsPill.textContent = '24p🔒';
-            fpsPill.title = 'Keep 24p (duplicates frames 1 1 2 2 3 3… on 48 fps export — no interpolation)';
+            fpsPill.textContent = '24🔒';
+            fpsPill.title = 'Keep 24 (duplicates frames 1 1 2 2 3 3… on 48 fps export — no interpolation)';
             pills.appendChild(fpsPill);
           } else if (cfg48.enabled && src) {
             const native48 = isSourceNatively48(src);
@@ -10037,8 +10157,8 @@
             const fpsPill = document.createElement('span');
             fpsPill.className = `tl-clip-fps-badge${usedRife ? ' is-rife' : ''}${cfg48.forced ? ' is-forced' : ''}${!ready ? ' pending' : ''}`;
             fpsPill.textContent = ready
-              ? (cfg48.forced ? '48p🔒' : '48p')
-              : (activeJob ? '48p…' : (cfg48.forced ? '48p!' : '24p'));
+              ? (cfg48.forced ? '48🔒' : '48')
+              : (activeJob ? '48…' : (cfg48.forced ? '48!' : '24'));
             const engText = usedRife || cfg48.engine === 'rife' ? 'RIFE AI' : 'FFmpeg Native';
             fpsPill.title = ready
               ? native48
@@ -11661,8 +11781,9 @@
       track1TrimExcludeSet = ex;
     }
     const src = getSourceById(clip.sourceId);
-    const maxSourceFrames = Math.max(2, src?.totalFrames || clip.outFrame);
-    const speed = Number(clip.speed) > 0 ? Number(clip.speed) : 1;
+    const isTrack1Image = trackKey === 'track1' && isImageSource(src);
+    const maxSourceFrames = isTrack1Image ? MAX_IMAGE_CLIP_FRAMES : Math.max(2, src?.totalFrames || clip.outFrame);
+    const speed = isTrack1Image ? 1 : (Number(clip.speed) > 0 ? Number(clip.speed) : 1);
     const minAllowedFrames = trackKey === 'track1' ? getClipTransitionInfo(clip.id).minAllowedFrames : 1;
     const startX = downEvent.clientX;
     const origIn = clip.inFrame;
@@ -11729,14 +11850,19 @@
             const snapDeltaTl = isAvAudioHandle ? snap.frame - origDrivenStart : snap.frame - origTlStart;
             deltaSrc = Math.round(snapDeltaTl * speed);
           }
-          if (clip.reversed) {
+          if (isTrack1Image) {
+            nextIn = 0;
+            nextOut = Math.max(minSrcSpan, Math.min(maxSourceFrames, (origOut - origIn) - deltaSrc));
+          } else if (clip.reversed) {
             nextOut = Math.min(maxSourceFrames, Math.max(clip.inFrame + minSrcSpan, origOut - deltaSrc));
           } else {
             nextIn = Math.max(0, Math.min(clip.outFrame - minSrcSpan, origIn + deltaSrc));
           }
-          const actualDeltaTimeline = clip.reversed
-            ? Math.round((origOut - nextOut) / speed)
-            : Math.round((nextIn - origIn) / speed);
+          const actualDeltaTimeline = isTrack1Image
+            ? Math.round((origOut - origIn) - nextOut)
+            : clip.reversed
+              ? Math.round((origOut - nextOut) / speed)
+              : Math.round((nextIn - origIn) / speed);
           const snappedCursor = (isAvAudioHandle ? origDrivenStart : origTlStart) + actualDeltaTimeline;
           if (snap.snappedTo !== null && snappedCursor === snap.frame) {
             trimSnapGuide = snap.snappedTo;
@@ -11762,7 +11888,10 @@
             }
             deltaSrc = targetSrcSpan - (origOut - origIn);
           }
-          if (clip.reversed) {
+          if (isTrack1Image) {
+            nextIn = 0;
+            nextOut = Math.max(minSrcSpan, Math.min(maxSourceFrames, (origOut - origIn) + deltaSrc));
+          } else if (clip.reversed) {
             nextIn = Math.max(0, Math.min(clip.outFrame - minSrcSpan, origIn - deltaSrc));
           } else {
             nextOut = Math.min(maxSourceFrames, Math.max(clip.inFrame + minSrcSpan, origOut + deltaSrc));
@@ -12924,17 +13053,25 @@
       return false;
     }
     if (el.videoPlayerA.classList.contains('blending') || el.videoPlayerB.classList.contains('blending') ||
-        el.videoPlayerA.classList.contains('sliding') || el.videoPlayerB.classList.contains('sliding')) {
+        el.videoPlayerA.classList.contains('sliding') || el.videoPlayerB.classList.contains('sliding') ||
+        el.imagePlayerA?.classList.contains('blending') || el.imagePlayerB?.classList.contains('blending') ||
+        el.imagePlayerA?.classList.contains('sliding') || el.imagePlayerB?.classList.contains('sliding')) {
       hideLutPreviewCanvas();
       return false;
     }
     const activeSlot = state.activeVideoSlot;
-    const player = activeSlot === 'A' ? el.videoPlayerA : el.videoPlayerB;
+    const stSlot = state.slotState[activeSlot];
+    const player = getSlotMediaEl(activeSlot);
     const clip = explicitClip || getActiveClipForLutPreview();
-    if (!clip || !player || player.readyState < 2 || player.videoWidth <= 0 || player.videoHeight <= 0) {
+    const mediaReady = stSlot?.isImage
+      ? Boolean(player && player.complete && player.naturalWidth > 0 && player.naturalHeight > 0)
+      : Boolean(player && player.readyState >= 2 && player.videoWidth > 0 && player.videoHeight > 0);
+    if (!clip || !mediaReady) {
       hideLutPreviewCanvas();
       return false;
     }
+    const lutW = stSlot?.isImage ? player.naturalWidth : player.videoWidth;
+    const lutH = stSlot?.isImage ? player.naturalHeight : player.videoHeight;
     const lutFile = normalizeLutFile(clip.lutFile);
     const intensity = clampColorGrade0100(clip.lutIntensity, 100);
     if (!lutFile || intensity <= 0) {
@@ -12952,9 +13089,9 @@
       return false;
     }
     const { gl } = renderer;
-    if (canvas.width !== player.videoWidth || canvas.height !== player.videoHeight) {
-      canvas.width = player.videoWidth;
-      canvas.height = player.videoHeight;
+    if (canvas.width !== lutW || canvas.height !== lutH) {
+      canvas.width = lutW;
+      canvas.height = lutH;
       gl.viewport(0, 0, canvas.width, canvas.height);
     }
     try {
@@ -13766,7 +13903,18 @@
 
     if (trackKey === 'track1' && !isMultiUnlocked && !isCrossTrackMultiUnlocked) {
       const targetClips = isLockGroup ? lockGroupClips : [clip];
+      const isSingleImageClip = targetClips.length === 1 && isImageSource(source);
       el.videoInspectorGroup.classList.remove('hidden');
+      const speedCtrlLabel = el.speedPresetSelect?.closest('.ctrl-label');
+      if (speedCtrlLabel) speedCtrlLabel.classList.toggle('hidden', isSingleImageClip);
+      if (el.speedFineInput) el.speedFineInput.classList.toggle('hidden', isSingleImageClip);
+      if (el.reverseToggleBtn) el.reverseToggleBtn.classList.toggle('hidden', isSingleImageClip);
+      if (el.imageDurationWrap) el.imageDurationWrap.classList.toggle('hidden', !isSingleImageClip);
+      if (isSingleImageClip && el.imageDurationFramesInput) {
+        const minImgF = Math.max(1, getClipTransitionInfo(clip.id).minAllowedFrames || 1);
+        el.imageDurationFramesInput.min = String(minImgF);
+        el.imageDurationFramesInput.value = String(getClipDurationFrames(clip, 'track1'));
+      }
       const sp = Number(clip.speed) || 1;
       const allSameSpeed = targetClips.every((tc) => Math.abs((Number(tc.speed) || 1) - sp) < 0.001);
       let maxValidSpeed = 4.0;
@@ -14255,22 +14403,38 @@
   }
 
   async function sampleClipFrameStats(clip, whichBoundary, applyGrade = false) {
+    const srcObj = getSourceById(clip.sourceId);
+    const isImg = isImageSource(srcObj);
     const url = buildVideoClipStreamUrl(clip);
-    const vid = document.createElement('video');
-    vid.muted = true;
-    vid.playsInline = true;
-    vid.preload = 'auto';
-    vid.src = url;
+    const vid = isImg ? new Image() : document.createElement('video');
+    if (isImg) {
+      vid.src = url;
+    } else {
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.preload = 'auto';
+      vid.src = url;
+    }
     const inSec = (Number(clip.inFrame) || 0) / FPS;
     const outSec = Math.max(inSec + 1 / FPS, ((Number(clip.outFrame) || (Number(clip.inFrame) || 0) + 1) - 1) / FPS);
     let seekSec = inSec;
     if (whichBoundary === 'end') seekSec = clip.reversed ? inSec : outSec;
     else if (whichBoundary === 'start') seekSec = clip.reversed ? outSec : inSec;
     else seekSec = Math.max(inSec, Math.min(outSec, (inSec + outSec) * 0.5));
-    seekSec = mapOrigSecToStreamSec(clip, seekSec);
+    seekSec = isImg ? 0 : mapOrigSecToStreamSec(clip, seekSec);
     try {
       await new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('Frame load timed out')), 7000);
+        if (isImg) {
+          if (vid.complete && vid.naturalWidth > 0) {
+            clearTimeout(timer);
+            resolve();
+            return;
+          }
+          vid.onload = () => { clearTimeout(timer); resolve(); };
+          vid.onerror = () => { clearTimeout(timer); reject(new Error('Image load failed')); };
+          return;
+        }
         vid.onloadedmetadata = () => {
           const clamped = Math.max(0, Math.min(Math.max(0, (vid.duration || seekSec) - 0.02), seekSec));
           vid.onseeked = () => { clearTimeout(timer); resolve(); };
@@ -14556,7 +14720,7 @@
   }
 
   function openSourceContextMenu(e, src) {
-    if (!el.sourceContextMenu || !src || src.mediaType !== 'video') return;
+    if (!el.sourceContextMenu || !src || !isVisualSource(src)) return;
     closeA0MenuPopover();
     closeFxMenuPopover();
     closeTextMenuPopover();
@@ -14566,22 +14730,29 @@
     closeTextClipContextMenu();
     state.sourceContextSourceId = src.id;
     const inUse = isSourceUsedOnTimeline(src.id);
+    const isImg = isImageSource(src);
     const w = Math.round(Number(src.width) || 0);
     const h = Math.round(Number(src.height) || 0);
     const alreadyScaled2k = Boolean(src.scaled2k && typeof src.scaled2k === 'object');
-    const canUp = !alreadyScaled2k && w > 0 && h > 0 && w < 2560 && h < 1440;
-    const canDown = !alreadyScaled2k && (w > 2560 || h > 1440);
-    const isBusy = Boolean(state.activeScale2kJobs.get(src.id) && ['queued', 'running'].includes(state.activeScale2kJobs.get(src.id).status));
+    const canUp = !isImg && !alreadyScaled2k && w > 0 && h > 0 && w < 2560 && h < 1440;
+    const canDown = !isImg && !alreadyScaled2k && (w > 2560 || h > 1440);
+    const isBusy = !isImg && Boolean(state.activeScale2kJobs.get(src.id) && ['queued', 'running'].includes(state.activeScale2kJobs.get(src.id).status));
     if (el.sourceCtxHeader) {
       el.sourceCtxHeader.textContent = `${src.name} (${w}×${h})`;
     }
-    renderVideoVersionsMenu(
-      el.sourceCtxVersionsSection,
-      el.sourceCtxVersionsList,
-      el.sourceCtxVersionsDivider,
-      src,
-      { clip: null, clipIds: null, closeMenu: closeSourceContextMenu }
-    );
+    if (isImg) {
+      if (el.sourceCtxVersionsSection) el.sourceCtxVersionsSection.classList.add('hidden');
+      if (el.sourceCtxVersionsDivider) el.sourceCtxVersionsDivider.classList.add('hidden');
+      if (el.sourceCtxVersionsList) el.sourceCtxVersionsList.innerHTML = '';
+    } else {
+      renderVideoVersionsMenu(
+        el.sourceCtxVersionsSection,
+        el.sourceCtxVersionsList,
+        el.sourceCtxVersionsDivider,
+        src,
+        { clip: null, clipIds: null, closeMenu: closeSourceContextMenu }
+      );
+    }
     if (el.ctxSourceJumpTimelineBtn) {
       el.ctxSourceJumpTimelineBtn.classList.toggle('hidden', !inUse);
     }
@@ -15882,8 +16053,14 @@
   }
 
   function clearBlendAndOverlay() {
-    el.videoPlayerA.classList.remove('blending', 'sliding', 'preloading');
-    el.videoPlayerB.classList.remove('blending', 'sliding', 'preloading');
+    el.videoPlayerA.classList.remove('blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+    el.videoPlayerB.classList.remove('blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+    el.imagePlayerA?.classList.remove('blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+    el.imagePlayerB?.classList.remove('blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+    if (el.previewVideoLayer) {
+      el.previewVideoLayer.style.filter = '';
+      el.previewVideoLayer.style.clipPath = '';
+    }
     hideLutPreviewCanvas();
     updateClipVignetteOverlay(null);
     hideBridgePreviewCanvas();
@@ -16090,7 +16267,8 @@
   }
 
   function applyVideoSlotMirror(slot, clip, extraTransform = '', extraBlur = '') {
-    const player = slot === 'A' ? el.videoPlayerA : el.videoPlayerB;
+    const player = getSlotMediaEl(slot);
+    if (!player) return;
     const st = state.slotState[slot];
     const parts = [];
     if (extraTransform) parts.push(extraTransform);
@@ -16165,8 +16343,19 @@
       player.style.transform = '';
       player.style.filter = '';
       updateSlotSvgMatrix(slot, null);
-      player.classList.remove('blending', 'sliding', 'preloading');
+      player.classList.remove('active', 'blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+      const imgEl = getSlotImageEl(slot);
+      if (imgEl) {
+        imgEl.removeAttribute('src');
+        imgEl.style.transform = '';
+        imgEl.style.filter = '';
+        imgEl.classList.remove('active', 'blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+      }
       state.slotState[slot] = createEmptySlotState((state.slotState[slot]?.loadToken || 0) + 1);
+    }
+    if (el.previewVideoLayer) {
+      el.previewVideoLayer.style.filter = '';
+      el.previewVideoLayer.style.clipPath = '';
     }
     if (el.previewTransitionOverlay) {
       el.previewTransitionOverlay.style.opacity = '0';
@@ -16328,32 +16517,81 @@
   }
 
   function isSlotFrameReady(slot, player) {
-    const p = player || (slot === 'A' ? el.videoPlayerA : el.videoPlayerB);
     const st = state.slotState[slot];
+    const p = player || getSlotMediaEl(slot);
     if (!p || !st) return false;
+    if (st.isImage) {
+      return Boolean(p.complete && p.naturalWidth > 0);
+    }
     if (st.pendingSeekSec !== null && st.pendingSeekSec !== undefined) return false;
     return Boolean(p.readyState >= 2 && !p.seeking && (st.frameReady || p.videoWidth > 0));
   }
 
   function setVideoSlotSource(slot, clip) {
-    const player = slot === 'A' ? el.videoPlayerA : el.videoPlayerB;
+    const videoEl = getSlotVideoEl(slot);
+    const imgEl = getSlotImageEl(slot);
     const st = state.slotState[slot];
     if (!clip || !state.project) {
       if (st.sourceId !== null || st.clipId !== null || st.streamUrl !== null) {
-        player.pause();
-        player.removeAttribute('src');
-        player.load();
-        player.style.transform = '';
-        player.style.filter = '';
-        player.classList.remove('preloading');
+        videoEl.pause();
+        videoEl.removeAttribute('src');
+        videoEl.load();
+        videoEl.style.transform = '';
+        videoEl.style.filter = '';
+        videoEl.classList.remove('active', 'blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+        if (imgEl) {
+          imgEl.removeAttribute('src');
+          imgEl.style.transform = '';
+          imgEl.style.filter = '';
+          imgEl.classList.remove('active', 'blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+        }
         updateSlotSvgMatrix(slot, null);
         state.slotState[slot] = createEmptySlotState((st.loadToken || 0) + 1);
       }
-      return player;
+      return videoEl;
     }
 
     const src = getSourceById(clip.sourceId);
-    if (!src || src.missing) return player;
+    if (!src || src.missing) return videoEl;
+    if (isImageSource(src) && imgEl) {
+      const url = buildSourceStreamUrl(state.project.id, src);
+      videoEl.pause();
+      videoEl.classList.remove('active', 'blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+      if (st.sourceId !== src.id || st.streamUrl !== url || !st.isImage) {
+        st.loadToken = (st.loadToken || 0) + 1;
+        const tok = st.loadToken;
+        st.isImage = true;
+        st.sourceId = src.id;
+        st.streamUrl = url;
+        st.frameReady = false;
+        st.playPending = false;
+        st.preseekedSec = null;
+        st.pendingSeekSec = null;
+        st.transformStr = '';
+        st.filterStr = '';
+        imgEl.onload = () => {
+          if (state.slotState[slot].loadToken === tok) {
+            state.slotState[slot].frameReady = true;
+            if (slot === state.activeVideoSlot) renderActiveLutPreviewFrame(clip);
+          }
+        };
+        imgEl.src = url;
+        if (imgEl.complete && imgEl.naturalWidth > 0) st.frameReady = true;
+      }
+      st.clipId = clip.id;
+      applyVideoSlotMirror(slot, clip);
+      return imgEl;
+    }
+
+    if (imgEl && st.isImage) {
+      imgEl.removeAttribute('src');
+      imgEl.style.transform = '';
+      imgEl.style.filter = '';
+      imgEl.classList.remove('active', 'blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+      st.isImage = false;
+      st.transformStr = '';
+      st.filterStr = '';
+    }
     const url = buildVideoClipStreamUrl(clip);
     if (st.sourceId !== src.id || st.streamUrl !== url) {
       st.loadToken = (st.loadToken || 0) + 1;
@@ -16363,9 +16601,9 @@
       st.activatedAt = 0;
       st.lastPlaybackTime = -1;
       st.lastProgressAt = 0;
-      player.pause();
-      player.src = url;
-      player.load();
+      videoEl.pause();
+      videoEl.src = url;
+      videoEl.load();
       st.sourceId = src.id;
       st.streamUrl = url;
       st.preseekedSec = null;
@@ -16377,12 +16615,13 @@
     }
     st.clipId = clip.id;
     applyVideoSlotMirror(slot, clip);
-    return player;
+    return videoEl;
   }
 
   function seekVideoSlot(slot, targetSec) {
-    const player = slot === 'A' ? el.videoPlayerA : el.videoPlayerB;
     const st = state.slotState[slot];
+    if (st && st.isImage) return;
+    const player = getSlotVideoEl(slot);
     const clamped = clampSeekSecForPlayer(player, targetSec);
     if (player.readyState >= 1) {
       st.pendingSeekSec = null;
@@ -16402,9 +16641,13 @@
     if (!clip || !state.project) return null;
     const player = setVideoSlotSource(slot, clip);
     const st = state.slotState[slot];
+    setSlotVideoGain(slot, 0, 0.008);
+    if (st.isImage) {
+      if (slot !== state.activeVideoSlot) player.classList.add('preloading');
+      return player;
+    }
     if (!player.paused) player.pause();
     player.muted = true;
-    setSlotVideoGain(slot, 0, 0.008);
     if (slot !== state.activeVideoSlot) {
       player.classList.add('preloading');
     }
@@ -16437,10 +16680,18 @@
 
   function swapActiveVideoSlot(nextSlot) {
     state.activeVideoSlot = nextSlot;
-    if (nextSlot === 'A') el.videoPlayerA.classList.remove('preloading');
-    else el.videoPlayerB.classList.remove('preloading');
-    el.videoPlayerA.classList.toggle('active', nextSlot === 'A');
-    el.videoPlayerB.classList.toggle('active', nextSlot === 'B');
+    for (const s of ['A', 'B']) {
+      const isAct = s === nextSlot;
+      const vidEl = getSlotVideoEl(s);
+      const imgEl = getSlotImageEl(s);
+      const isImg = Boolean(state.slotState[s]?.isImage);
+      if (isAct) {
+        vidEl.classList.remove('preloading');
+        imgEl?.classList.remove('preloading');
+      }
+      vidEl.classList.toggle('active', isAct && !isImg);
+      imgEl?.classList.toggle('active', isAct && isImg);
+    }
   }
 
   function getSourceSecForClipOffset(clip, offsetFrames) {
@@ -16483,33 +16734,90 @@
   }
 
   function clearSlotTransitionVisuals(slot) {
-    const player = slot === 'A' ? el.videoPlayerA : el.videoPlayerB;
-    if (!player || !player.style) return;
-    player.style.opacity = '';
-    player.style.clipPath = '';
-    player.style.maskImage = '';
-    player.style.webkitMaskImage = '';
-    player.style.zIndex = '';
+    for (const media of [getSlotVideoEl(slot), getSlotImageEl(slot)]) {
+      if (!media || !media.style) continue;
+      media.style.opacity = '';
+      media.style.clipPath = '';
+      media.style.maskImage = '';
+      media.style.webkitMaskImage = '';
+      media.style.zIndex = '';
+      media.classList.remove('sliding-seamless', 'sliding-cover');
+    }
+    if (el.previewVideoLayer) {
+      if (el.previewVideoLayer.style.filter) {
+        el.previewVideoLayer.style.filter = '';
+      }
+      if (el.previewVideoLayer.style.clipPath) {
+        el.previewVideoLayer.style.clipPath = '';
+      }
+    }
   }
 
   function applyOverlapTransitionPreview(slotA, slotB, clipA, clipB, type, progress) {
-    const playerA = slotA === 'A' ? el.videoPlayerA : el.videoPlayerB;
-    const playerB = slotB === 'A' ? el.videoPlayerA : el.videoPlayerB;
+    const playerA = getSlotMediaEl(slotA);
+    const playerB = getSlotMediaEl(slotB);
     clearSlotTransitionVisuals(slotA);
     clearSlotTransitionVisuals(slotB);
     const p = Math.max(0, Math.min(1, Number(progress) || 0));
     const e = easeInOutCubic(p);
 
-    if (isSlideTransition(type)) {
-      applyVideoSlotMirror(slotA, clipA, getSlideTransformForType(type, p, false), '');
-      applyVideoSlotMirror(slotB, clipB, getSlideTransformForType(type, p, true), '');
-      return;
-    }
-    if (isWhipTransition(type)) {
-      const slideType = type.replace('whip_', 'slide_');
-      const blurPx = (14 * Math.sin(Math.PI * p)).toFixed(2);
-      applyVideoSlotMirror(slotA, clipA, getSlideTransformForType(slideType, p, false), `blur(${blurPx}px)`);
-      applyVideoSlotMirror(slotB, clipB, getSlideTransformForType(slideType, p, true), `blur(${blurPx}px)`);
+    if (isSlideTransition(type) || isWhipTransition(type)) {
+      const stageW = Math.max(1, el.previewStage?.clientWidth || 1);
+      const stageH = Math.max(1, el.previewStage?.clientHeight || 1);
+      const baseDir = isWhipTransition(type) ? type.replace('whip_', 'slide_') : type;
+      const arA = getMediaAspectRatio(playerA, clipA);
+      const arB = getMediaAspectRatio(playerB, clipB);
+      const coverA = isMediaNearStageAspect(playerA, clipA);
+      const coverB = isMediaNearStageAspect(playerB, clipB);
+      playerA.classList.add('sliding-seamless');
+      playerB.classList.add('sliding-seamless');
+      playerA.classList.toggle('sliding-cover', coverA && coverB);
+      playerB.classList.toggle('sliding-cover', coverA && coverB);
+
+      let spanW = stageW;
+      let spanH = stageH;
+      let padX = 0;
+      let padY = 0;
+      if (!(coverA && coverB) && arA > 0 && arB > 0 && Math.abs(arA - arB) / Math.max(arA, arB) <= 0.03) {
+        const avgAr = (arA + arB) * 0.5;
+        const stageAr = stageW / stageH;
+        if (avgAr > stageAr) {
+          spanH = Math.max(1, Math.round(stageW / avgAr));
+          padY = Math.max(0, Math.floor((stageH - spanH) / 2));
+        } else {
+          spanW = Math.max(1, Math.round(stageH * avgAr));
+          padX = Math.max(0, Math.floor((stageW - spanW) / 2));
+        }
+      }
+      if (el.previewVideoLayer) {
+        el.previewVideoLayer.style.clipPath = (padX > 0 || padY > 0) ? `inset(${padY}px ${padX}px)` : '';
+      }
+
+      const shiftX = Math.round(e * spanW);
+      const shiftY = Math.round(e * spanH);
+      playerA.style.zIndex = '2';
+      playerB.style.zIndex = '3';
+      let trA = '';
+      let trB = '';
+      if (baseDir === 'slide_left') {
+        trA = `translate3d(${-shiftX}px, 0, 0)`;
+        trB = `translate3d(${spanW - shiftX}px, 0, 0)`;
+      } else if (baseDir === 'slide_right') {
+        trA = `translate3d(${shiftX}px, 0, 0)`;
+        trB = `translate3d(${-(spanW - shiftX)}px, 0, 0)`;
+      } else if (baseDir === 'slide_up') {
+        trA = `translate3d(0, ${-shiftY}px, 0)`;
+        trB = `translate3d(0, ${spanH - shiftY}px, 0)`;
+      } else {
+        trA = `translate3d(0, ${shiftY}px, 0)`;
+        trB = `translate3d(0, ${-(spanH - shiftY)}px, 0)`;
+      }
+      if (isWhipTransition(type) && el.previewVideoLayer) {
+        const blurPx = (14 * Math.sin(Math.PI * p)).toFixed(2);
+        el.previewVideoLayer.style.filter = `blur(${blurPx}px)`;
+      }
+      applyVideoSlotMirror(slotA, clipA, trA, '');
+      applyVideoSlotMirror(slotB, clipB, trB, '');
       return;
     }
     if (type === 'zoom_in') {
@@ -17201,8 +17509,10 @@
     state.pendingSwapClipId = null;
     state.pendingSwapSince = 0;
     clearBlendAndOverlay();
-    el.videoPlayerA.classList.remove('active', 'blending', 'sliding', 'preloading');
-    el.videoPlayerB.classList.remove('active', 'blending', 'sliding', 'preloading');
+    el.videoPlayerA.classList.remove('active', 'blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+    el.videoPlayerB.classList.remove('active', 'blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+    el.imagePlayerA?.classList.remove('active', 'blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+    el.imagePlayerB?.classList.remove('active', 'blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
     el.videoPlayerA.pause();
     el.videoPlayerB.pause();
     if (state.audioCtx) {
@@ -17291,8 +17601,8 @@
 
       applyOverlapTransitionPreview(slotA, slotB, clipA, clipB, type, progress);
 
-      playerA.pause();
-      playerB.pause();
+      if (playerA.tagName === 'VIDEO') playerA.pause();
+      if (playerB.tagName === 'VIDEO') playerB.pause();
       seekVideoSlot(slotA, getSourceSecForClipFrame(clipA, clampedFrame));
       seekVideoSlot(slotB, getSourceSecForClipFrame(clipB, clampedFrame));
 
@@ -17316,13 +17626,13 @@
       activePlayer.classList.add('active');
       activePlayer.classList.remove('blending', 'sliding', 'preloading');
       applyVideoSlotMirror(activeSlot, clip, '', 'blur(1.25px)');
-      activePlayer.pause();
+      if (activePlayer.tagName === 'VIDEO') activePlayer.pause();
       seekVideoSlot(activeSlot, getSourceSecForClipOffset(clip, offsetFrames));
 
       const inactivePlayer = setVideoSlotSource(inactiveSlot, nextClip || null);
       if (inactivePlayer) {
         inactivePlayer.classList.remove('active', 'blending', 'sliding', 'preloading');
-        inactivePlayer.pause();
+        if (inactivePlayer.tagName === 'VIDEO') inactivePlayer.pause();
         if (nextClip) {
           preloadVideoSlot(inactiveSlot, nextClip, getSourceSecForClipOffset(nextClip, nextOffsetFrames || 0), true);
         }
@@ -17356,8 +17666,8 @@
       applyVideoSlotMirror(slotA, clipA, '', '');
       applyVideoSlotMirror(slotB, clipB, '', '');
 
-      playerA.pause();
-      playerB.pause();
+      if (playerA.tagName === 'VIDEO') playerA.pause();
+      if (playerB.tagName === 'VIDEO') playerB.pause();
       seekVideoSlot(slotA, getSourceSecForClipFrame(clipA, clampedFrame));
       seekVideoSlot(slotB, getSourceSecForClipFrame(clipB, clampedFrame));
 
@@ -17370,6 +17680,8 @@
     clearSlotTransitionVisuals('B');
     el.videoPlayerA.classList.remove('blending', 'sliding');
     el.videoPlayerB.classList.remove('blending', 'sliding');
+    el.imagePlayerA?.classList.remove('blending', 'sliding');
+    el.imagePlayerB?.classList.remove('blending', 'sliding');
 
     if (fadeInfo && fadeInfo.isCenter) {
       if (el.previewStage) el.previewStage.style.background = '';
@@ -17378,8 +17690,10 @@
       state.pendingSwapSince = 0;
       el.videoPlayerA.classList.remove('preloading');
       el.videoPlayerB.classList.remove('preloading');
+      el.imagePlayerA?.classList.remove('preloading');
+      el.imagePlayerB?.classList.remove('preloading');
       const playerA = setVideoSlotSource(state.activeVideoSlot, fadeInfo.clipA);
-      playerA.pause();
+      if (playerA.tagName === 'VIDEO') playerA.pause();
       const nextSlot = state.activeVideoSlot === 'A' ? 'B' : 'A';
       preloadVideoSlot(nextSlot, fadeInfo.clipB, getClipEntrySrcSec(fadeInfo.clipB), true);
       setPreviewClipBadge(fadeInfo.color === '#FFFFFF' ? 'Fade White (Center)' : 'Fade Black (Center)');
@@ -17402,10 +17716,10 @@
     const inactiveSlot = activeSlot === 'A' ? 'B' : 'A';
     const actSt = state.slotState[activeSlot];
     const inSt = state.slotState[inactiveSlot];
-    const targetUrl = buildVideoClipStreamUrl(clip);
+    const targetUrl = isImageSource(src) ? buildSourceStreamUrl(state.project.id, src) : buildVideoClipStreamUrl(clip);
     const targetSrcSec = getSourceSecForClipFrame(clip, clampedFrame);
-    const activePlayer = activeSlot === 'A' ? el.videoPlayerA : el.videoPlayerB;
-    const inactivePlayer = inactiveSlot === 'A' ? el.videoPlayerA : el.videoPlayerB;
+    const activePlayer = getSlotMediaEl(activeSlot);
+    const inactivePlayer = getSlotMediaEl(inactiveSlot);
 
     if (!actSt.sourceId || (actSt.sourceId === clip.sourceId && actSt.streamUrl === targetUrl)) {
       state.pausedSwapTarget = null;
@@ -17413,16 +17727,16 @@
       const player = setVideoSlotSource(activeSlot, clip);
       swapActiveVideoSlot(activeSlot);
       applyVideoSlotMirror(activeSlot, clip, '', '');
-      player.pause();
+      if (player.tagName === 'VIDEO') player.pause();
       seekVideoSlot(activeSlot, targetSrcSec);
     } else if (inSt.sourceId === clip.sourceId && inSt.streamUrl === targetUrl) {
       const nextPlayer = setVideoSlotSource(inactiveSlot, clip);
       applyVideoSlotMirror(inactiveSlot, clip, '', '');
-      nextPlayer.pause();
+      if (nextPlayer.tagName === 'VIDEO') nextPlayer.pause();
       seekVideoSlot(inactiveSlot, targetSrcSec);
       if (isSlotFrameReady(inactiveSlot, nextPlayer)) {
         state.pausedSwapTarget = null;
-        activePlayer.pause();
+        if (activePlayer.tagName === 'VIDEO') activePlayer.pause();
         swapActiveVideoSlot(inactiveSlot);
       } else {
         nextPlayer.classList.add('preloading');
@@ -17435,16 +17749,24 @@
     } else {
       const nextPlayer = setVideoSlotSource(inactiveSlot, clip);
       applyVideoSlotMirror(inactiveSlot, clip, '', '');
-      nextPlayer.pause();
-      nextPlayer.muted = true;
+      if (nextPlayer.tagName === 'VIDEO') {
+        nextPlayer.pause();
+        nextPlayer.muted = true;
+      }
       setSlotVideoGain(inactiveSlot, 0, 0.008);
-      nextPlayer.classList.add('preloading');
-      seekVideoSlot(inactiveSlot, targetSrcSec);
-      state.pausedSwapTarget = {
-        slot: inactiveSlot,
-        clipId: clip.id,
-        loadToken: state.slotState[inactiveSlot].loadToken,
-      };
+      if (isImageSource(src) && isSlotFrameReady(inactiveSlot, nextPlayer)) {
+        state.pausedSwapTarget = null;
+        if (activePlayer.tagName === 'VIDEO') activePlayer.pause();
+        swapActiveVideoSlot(inactiveSlot);
+      } else {
+        nextPlayer.classList.add('preloading');
+        seekVideoSlot(inactiveSlot, targetSrcSec);
+        state.pausedSwapTarget = {
+          slot: inactiveSlot,
+          clipId: clip.id,
+          loadToken: state.slotState[inactiveSlot].loadToken,
+        };
+      }
     }
 
     if (!state.pausedSwapTarget) {
@@ -17469,8 +17791,12 @@
     elapsedInClip,
     { rateMultiplier = 1, forceMute = false, gainScale = 1, explicitTargetSrcSec = null } = {}
   ) {
-    const player = slot === 'A' ? el.videoPlayerA : el.videoPlayerB;
     const st = state.slotState[slot];
+    if (st && st.isImage) {
+      setSlotVideoGain(slot, 0, 0.01);
+      return;
+    }
+    const player = getSlotVideoEl(slot);
     const src = getSourceById(clip.sourceId);
     const baseSpeed = Number(clip.speed) > 0 ? Number(clip.speed) : 1;
     const absRate = Math.max(0.25, Math.min(8, baseSpeed * Math.abs(rateMultiplier)));
@@ -17745,29 +18071,31 @@
       applyVideoSlotMirror(slotB, clipB, '', '');
 
       const entrySecB = getClipEntrySrcSec(clipB);
-      if (!playerB.paused) playerB.pause();
-      playerB.muted = true;
-      if (!playerB.seeking && playerB.readyState >= 1 && Math.abs(playerB.currentTime - entrySecB) > 0.01) {
-        playerB.currentTime = entrySecB;
+      if (playerB.tagName === 'VIDEO') {
+        if (!playerB.paused) playerB.pause();
+        playerB.muted = true;
+        if (!playerB.seeking && playerB.readyState >= 1 && Math.abs(playerB.currentTime - entrySecB) > 0.01) {
+          playerB.currentTime = entrySecB;
+        }
       }
 
       const speedA = Number(clipA.speed) > 0 ? Number(clipA.speed) : 1;
       const targetSecA = getSourceSecForClipFrame(clipA, frame);
       const clipARevStream = isClipUsingReversedStream(clipA);
-      if (clipA.reversed && !clipARevStream) {
-        if (!playerA.paused) playerA.pause();
-        if (!playerA.seeking && playerA.readyState >= 1 && Math.abs(playerA.currentTime - targetSecA) >= 0.5 / FPS) {
-          playerA.currentTime = targetSecA;
+      if (playerA.tagName === 'VIDEO') {
+        if (clipA.reversed && !clipARevStream) {
+          if (!playerA.paused) playerA.pause();
+          if (!playerA.seeking && playerA.readyState >= 1 && Math.abs(playerA.currentTime - targetSecA) >= 0.5 / FPS) {
+            playerA.currentTime = targetSecA;
+          }
+        } else {
+          playerA.playbackRate = speedA;
+          if (playerA.paused && playerA.readyState >= 2 && !state.slotState[slotA].playPending) {
+            playerA.play().catch(() => {});
+          }
         }
-      } else {
-        playerA.playbackRate = speedA;
-        if (playerA.paused && playerA.readyState >= 2 && !state.slotState[slotA].playPending) {
-          playerA.play().catch(() => {});
-        }
+        if (isVideoEmbeddedAudioSuppressed(clipA)) playerA.muted = true;
       }
-
-      setSlotVideoGain(slotB, 0, 0.008);
-      if (isVideoEmbeddedAudioSuppressed(clipA)) playerA.muted = true;
       if (!srcA || !srcA.hasAudio || (clipA.reversed && !clipARevStream) || isVideoEmbeddedAudioSuppressed(clipA)) {
         setSlotVideoGain(slotA, 0, 0.01);
       }
@@ -17813,7 +18141,7 @@
         let waitingForSwap = false;
 
         if (state.slotState[currentActiveSlot].clipId !== clip.id) {
-          const curPlayer = currentActiveSlot === 'A' ? el.videoPlayerA : el.videoPlayerB;
+          const curPlayer = getSlotMediaEl(currentActiveSlot);
           const actSt = state.slotState[currentActiveSlot];
           if (!actSt.sourceId && state.slotState[inactiveSlot].clipId !== clip.id) {
             state.pendingSwapClipId = null;
@@ -17828,8 +18156,10 @@
               state.pendingSwapClipId = clip.id;
               state.pendingSwapSince = nowMs;
             }
-            if (!curPlayer.paused) curPlayer.pause();
-            curPlayer.muted = true;
+            if (curPlayer.tagName === 'VIDEO') {
+              if (!curPlayer.paused) curPlayer.pause();
+              curPlayer.muted = true;
+            }
             setSlotVideoGain(currentActiveSlot, 0, 0.008);
 
             const inPlayer = setVideoSlotSource(inactiveSlot, clip);
@@ -17871,9 +18201,10 @@
         }
 
         if (!waitingForSwap) {
-          const activeEl = playingSlot === 'A' ? el.videoPlayerA : el.videoPlayerB;
+          const activeEl = getSlotMediaEl(playingSlot);
+          const activeIsImg = Boolean(state.slotState[playingSlot]?.isImage);
           const remainingToNextSec = next ? next.entrySec - timelineSec : Infinity;
-          if (next && next.clip && (remainingToNextSec <= 6.0 || (elapsedInClip >= 0.4 && activeEl.readyState >= 3))) {
+          if (next && next.clip && (remainingToNextSec <= 6.0 || activeIsImg || (elapsedInClip >= 0.4 && activeEl.readyState >= 3))) {
             const nextStartSrc = getClipEntrySrcSec(next.clip);
             preloadVideoSlot(standbySlot, next.clip, nextStartSrc, remainingToNextSec <= 1.0);
           } else if (!next || !next.clip) {
@@ -19543,7 +19874,9 @@
   }
 
   function getActiveSourcePreviewPlayer() {
-    return state.previewSourceType === 'audio' ? el.sourceAudioPlayer : el.videoPlayerA;
+    if (state.previewSourceType === 'audio') return el.sourceAudioPlayer;
+    if (state.previewSourceType === 'image') return el.imagePlayerA;
+    return el.videoPlayerA;
   }
 
   function drawSourceAudioPreviewWaveform(curSec = 0, totalSec = 1) {
@@ -19632,7 +19965,7 @@
     if (!state.project) return;
     exitExpandedPreviewMode();
     const src = getSourceById(sourceId);
-    if (!src || src.missing || (src.mediaType !== 'video' && src.mediaType !== 'audio')) return;
+    if (!src || src.missing || (src.mediaType !== 'video' && src.mediaType !== 'audio' && src.mediaType !== 'image')) return;
     if (src.mediaType === 'audio' && !src.hasAudio) {
       showToast('Selected source has no audio stream.', 'warn');
       return;
@@ -19659,6 +19992,36 @@
     if (el.sourceProgressBarWrap) el.sourceProgressBarWrap.classList.remove('hidden');
 
     const url = buildSourceStreamUrl(state.project.id, src);
+
+    if (src.mediaType === 'image') {
+      state.sourcePreviewPlaying = false;
+      if (el.sourceAudioPlayer) el.sourceAudioPlayer.pause();
+      if (state.sourceAudioGain && state.audioCtx) {
+        state.sourceAudioGain.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.008);
+      }
+      if (el.sourceAudioOverlay) el.sourceAudioOverlay.classList.add('hidden');
+      if (el.sourceProgressBarWrap) el.sourceProgressBarWrap.classList.add('hidden');
+      if (el.previewStage) el.previewStage.style.background = '';
+      el.videoPlayerA.pause();
+      el.videoPlayerB.pause();
+      el.videoPlayerA.classList.remove('active', 'blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+      el.videoPlayerB.classList.remove('active', 'blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+      el.imagePlayerB?.classList.remove('active', 'blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+      if (el.imagePlayerA) {
+        el.imagePlayerA.src = url;
+        el.imagePlayerA.style.transform = '';
+        el.imagePlayerA.style.filter = '';
+        el.imagePlayerA.classList.add('active');
+        state.slotState.A.isImage = true;
+        state.slotState.A.sourceId = src.id;
+        state.slotState.A.streamUrl = url;
+        state.slotState.A.clipId = null;
+      }
+      state.activeVideoSlot = 'A';
+      el.playPauseIcon.textContent = 'play_arrow';
+      updateFullscreenHudPlayIcon();
+      return;
+    }
 
     if (src.mediaType === 'audio') {
       el.videoPlayerA.pause();
@@ -19833,6 +20196,13 @@
     state.sourcePreviewScrubbing = false;
     state.sourcePreviewWasPlaying = false;
     el.videoPlayerA.pause();
+    el.imagePlayerA?.classList.remove('active', 'blending', 'sliding', 'sliding-seamless', 'sliding-cover', 'preloading');
+    if (el.imagePlayerA && state.slotState.A.isImage) {
+      el.imagePlayerA.removeAttribute('src');
+      state.slotState.A.isImage = false;
+      state.slotState.A.sourceId = null;
+      state.slotState.A.streamUrl = null;
+    }
     if (el.sourceAudioPlayer) el.sourceAudioPlayer.pause();
     if (state.sourceAudioGain && state.audioCtx) {
       state.sourceAudioGain.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.008);
@@ -24000,11 +24370,164 @@
     }
 
     // 16:9 Full-Screen Preview & Floating HUD
-    if (el.fullscreenBtn) {
+      if (el.fullscreenBtn) {
       el.fullscreenBtn.onclick = () => {
         if (isPreviewFullscreen()) exitPreviewFullscreen();
         else enterPreviewFullscreen();
       };
+    }
+
+    async function capturePreviewScreenshotToSources() {
+      if (!state.project) return;
+      const pid = state.project.id;
+      let baseName = 'frame';
+      let frameNum = Math.max(0, Math.round(state.playheadFrame || 0));
+      let drawSources = [];
+      let natW = 1920;
+      let natH = 1080;
+
+      if (state.previewSourceId) {
+        const pSrc = getSourceById(state.previewSourceId);
+        if (!pSrc || pSrc.mediaType === 'audio') {
+          showToast('Open a video or image frame in the preview monitor to take a screenshot.', 'warn');
+          return;
+        }
+        baseName = pSrc.name || 'frame';
+        const mediaEl = pSrc.mediaType === 'image' ? el.imagePlayerA : el.videoPlayerA;
+        if (pSrc.mediaType === 'image') {
+          frameNum = 0;
+          natW = mediaEl?.naturalWidth || pSrc.width || 1920;
+          natH = mediaEl?.naturalHeight || pSrc.height || 1080;
+        } else {
+          frameNum = Math.max(0, Math.round((Number(mediaEl?.currentTime) || 0) * FPS));
+          natW = mediaEl?.videoWidth || pSrc.width || 1920;
+          natH = mediaEl?.videoHeight || pSrc.height || 1080;
+        }
+        drawSources = [{ el: mediaEl, opacity: 1, mirror: false, filter: '' }];
+      } else {
+        const t1 = state.project.tracks?.track1 || [];
+        if (t1.length === 0) {
+          showToast('No video or image clip on the timeline to capture.', 'warn');
+          return;
+        }
+        const totalT1 = getTotalTrack1Frames();
+        const clampedF = Math.max(0, Math.min(Math.max(0, totalT1 - 1), state.playheadFrame || 0));
+        frameNum = clampedF;
+        const activeInfo = getTrack1ClipAtTime((clampedF + 0.01) / FPS);
+        const clip = activeInfo?.active?.clip || t1[0];
+        const src = getSourceById(clip.sourceId);
+        if (!src) {
+          showToast('Active clip source is missing.', 'error');
+          return;
+        }
+        baseName = src.name || 'frame';
+        const slot = state.activeVideoSlot;
+        const bridgeVisible = el.previewBridgeCanvas && !el.previewBridgeCanvas.classList.contains('hidden');
+        const lutVisible = el.previewLutCanvas && !el.previewLutCanvas.classList.contains('hidden');
+        if (bridgeVisible) {
+          natW = el.previewBridgeCanvas.width || src.width || 1920;
+          natH = el.previewBridgeCanvas.height || src.height || 1080;
+          drawSources = [{ el: el.previewBridgeCanvas, opacity: 1, mirror: false, filter: '' }];
+        } else if (lutVisible) {
+          natW = el.previewLutCanvas.width || src.width || 1920;
+          natH = el.previewLutCanvas.height || src.height || 1080;
+          drawSources = [{ el: el.previewLutCanvas, opacity: 1, mirror: Boolean(clip.mirrored), filter: el.previewLutCanvas.style.filter || '' }];
+        } else {
+          const mediaEl = getSlotMediaEl(slot);
+          const isImg = Boolean(state.slotState[slot]?.isImage);
+          natW = (isImg ? mediaEl?.naturalWidth : mediaEl?.videoWidth) || src.width || 1920;
+          natH = (isImg ? mediaEl?.naturalHeight : mediaEl?.videoHeight) || src.height || 1080;
+          drawSources = [{ el: mediaEl, opacity: 1, mirror: Boolean(clip.mirrored), filter: mediaEl?.style?.filter || '' }];
+        }
+      }
+
+      const stem = String(baseName).replace(/\.[^.]+$/, '') || 'frame';
+      const outW = Math.max(2, Math.round(natW));
+      const outH = Math.max(2, Math.round(natH));
+      const cvs = document.createElement('canvas');
+      cvs.width = outW;
+      cvs.height = outH;
+      const ctx = cvs.getContext('2d');
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, outW, outH);
+
+      for (const ds of drawSources) {
+        if (!ds.el) continue;
+        const ok = ds.el.tagName === 'VIDEO'
+          ? ds.el.readyState >= 2 && ds.el.videoWidth > 0
+          : ds.el.tagName === 'IMG'
+            ? ds.el.complete && ds.el.naturalWidth > 0
+            : ds.el.width > 0 && ds.el.height > 0;
+        if (!ok) continue;
+        ctx.save();
+        ctx.globalAlpha = ds.opacity;
+        if (ds.filter) ctx.filter = ds.filter;
+        if (ds.mirror) {
+          ctx.translate(outW, 0);
+          ctx.scale(-1, 1);
+        }
+        ctx.drawImage(ds.el, 0, 0, outW, outH);
+        ctx.restore();
+      }
+      if (!state.previewSourceId) {
+        for (const ov of [el.previewTextUnderCanvas, el.previewFxCanvas, el.previewTextOverCanvas]) {
+          if (ov && !ov.classList.contains('hidden') && ov.width > 0 && ov.height > 0) {
+            ctx.drawImage(ov, 0, 0, outW, outH);
+          }
+        }
+        const fadeInfo = getActiveFadeOverlayAtFrame(frameNum);
+        if (fadeInfo && fadeInfo.opacity > 0.001) {
+          ctx.save();
+          ctx.globalAlpha = Math.max(0, Math.min(1, Number(fadeInfo.opacity)));
+          ctx.fillStyle = fadeInfo.color || '#000000';
+          ctx.fillRect(0, 0, outW, outH);
+          ctx.restore();
+        }
+      }
+
+      let dataUrl = '';
+      try {
+        dataUrl = cvs.toDataURL('image/png');
+      } catch (err) {
+        showToast(`Could not capture preview frame: ${err.message}`, 'error');
+        return;
+      }
+
+      try {
+        const res = await apiJson(`/api/projects/${encodeURIComponent(pid)}/sources/screenshot`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dataUrl, filename: `${stem}_${frameNum}.png` }),
+        });
+        if (res?.sources && state.project && state.project.id === pid) {
+          state.project.sources = res.sources;
+          renderSourcesList();
+          showToast(`Saved screenshot "${res.source?.name || `${stem}_${frameNum}.png`}" to Sources.`, 'success');
+        }
+      } catch (err) {
+        showToast(`Screenshot save failed: ${err.message}`, 'error');
+      }
+    }
+
+    if (el.screenshotPreviewBtn) {
+      el.screenshotPreviewBtn.onclick = capturePreviewScreenshotToSources;
+    }
+    if (el.imageDurationFramesInput) {
+      el.imageDurationFramesInput.addEventListener('change', () => {
+        const sel = getSelectedClipObj();
+        if (!sel || sel.trackKey !== 'track1' || !isImageSource(sel.source)) return;
+        const minImgF = Math.max(1, getClipTransitionInfo(sel.clip.id).minAllowedFrames || 1);
+        const val = Math.max(minImgF, Math.min(MAX_IMAGE_CLIP_FRAMES, Math.round(Number(el.imageDurationFramesInput.value) || 24)));
+        el.imageDurationFramesInput.value = String(val);
+        if (val === getClipDurationFrames(sel.clip, 'track1')) return;
+        pushUndoState();
+        sel.clip.inFrame = 0;
+        sel.clip.outFrame = val;
+        repackTrack1();
+        renderTimelineAndInspector();
+        syncPreviewAtCurrentFrame();
+        scheduleAutoSave();
+      });
     }
     if (el.fsPlayPauseBtn) {
       el.fsPlayPauseBtn.onclick = (e) => {

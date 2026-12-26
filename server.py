@@ -58,8 +58,9 @@ ALLOWED_TEXT_ALIGNS = {'left', 'center', 'right'}
 ALLOWED_CUSTOM_FONT_EXTS = {'.ttf', '.otf', '.woff2', '.woff'}
 MAX_CUSTOM_FONT_BYTES = 12 * 1024 * 1024
 RE_SAFE_TEXT_ASSET_HASH = re.compile(r'^txta_[0-9a-f]{8,32}$')
-ALLOWED_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.wav', '.mp3', '.m4a'}
+ALLOWED_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.png', '.wav', '.mp3', '.m4a'}
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.mkv'}
+IMAGE_EXTENSIONS = {'.png'}
 AUDIO_FX_FFMPEG_MAP = {
     # 1. Devices & Speakers
     'headphones_bleed': 'highpass=f=1350:p=2,lowpass=f=7500:p=1,equalizer=f=3400:width_type=q:w=1.8:g=6,pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1,volume=0.58',
@@ -5532,6 +5533,57 @@ def detect_audio_beats(file_path, cache_json_path, force=False):
 
 
 def inspect_and_cache_source(paths_obj, project_id, file_path, original_name, storage_type, existing_source_id=None):
+    _, ext = os.path.splitext(original_name or file_path)
+    ext = ext.lower()
+    if ext in IMAGE_EXTENSIONS:
+        dims = probe_image_dimensions(file_path)
+        width = int(dims.get('width') or 0)
+        height = int(dims.get('height') or 0)
+        if width <= 0 or height <= 0:
+            try:
+                with open(file_path, 'rb') as pf:
+                    hdr = pf.read(24)
+                if len(hdr) >= 24 and hdr[:8] == b'\x89PNG\r\n\x1a\n' and hdr[12:16] == b'IHDR':
+                    width = int.from_bytes(hdr[16:20], 'big')
+                    height = int.from_bytes(hdr[20:24], 'big')
+            except Exception:
+                pass
+        if width <= 0:
+            width = 1920
+        if height <= 0:
+            height = 1080
+        source_id = existing_source_id or generate_id('src', 6)
+        thumb_file = source_id + '.jpg'
+        thumbnail_url = None
+        if generate_thumbnail(file_path, os.path.join(paths_obj['cacheDir'], thumb_file)):
+            thumbnail_url = '/api/projects/{}/cache/{}'.format(project_id, thumb_file)
+        else:
+            thumbnail_url = '/api/projects/{}/stream/{}'.format(project_id, source_id)
+        try:
+            fsize = int(os.path.getsize(file_path))
+        except OSError:
+            fsize = 0
+        return {
+            'id': source_id,
+            'name': original_name or os.path.basename(file_path),
+            'path': file_path,
+            'storageType': storage_type,
+            'mediaType': 'image',
+            'width': width,
+            'height': height,
+            'size': fsize,
+            'sourceFps': FPS,
+            'durationSec': 1.0,
+            'totalFrames': FPS,
+            'hasAudio': False,
+            'sampleRate': 0,
+            'channels': 0,
+            'missing': False,
+            'addedAt': iso_now(),
+            'thumbnailUrl': thumbnail_url,
+            'peaksUrl': None,
+        }
+
     probe = run_ffprobe(file_path)
     streams = probe.get('streams') if isinstance(probe.get('streams'), list) else []
     fmt = probe.get('format') if isinstance(probe.get('format'), dict) else {}
@@ -5547,8 +5599,6 @@ def inspect_and_cache_source(paths_obj, project_id, file_path, original_name, st
         if audio_stream is None and s.get('codec_type') == 'audio':
             audio_stream = s
 
-    _, ext = os.path.splitext(original_name or file_path)
-    ext = ext.lower()
     is_video = bool(video_stream) and (ext in VIDEO_EXTENSIONS or to_number(video_stream.get('width'), 0) > 0)
     media_type = 'video' if is_video else 'audio'
 
@@ -6651,6 +6701,7 @@ def _compute_export_chunk_hash(encoding_sig, chunk_duration_frames, chunk_clips,
             'activeVersionId': get_source_active_version_id(src),
             'sourceWidth': int(to_number(src.get('width'), 0)),
             'sourceHeight': int(to_number(src.get('height'), 0)),
+            'isImage': src.get('mediaType') == 'image',
         })
 
     trans_sig = [
@@ -6752,14 +6803,24 @@ def _build_segment_ffmpeg_spec(
     chunk_samples = max(1, chunk_duration_frames * samples_per_frame)
     chunk_seconds = chunk_duration_frames / float(FPS)
 
-    unique_input_paths = []
+    unique_inputs = []
     input_index_by_key = {}
 
-    def ensure_input(source_id, media_path):
+    def ensure_input(source_id, media_path, is_image=False, image_dur_sec=0.0):
         key = (source_id, media_path)
         if key not in input_index_by_key:
-            input_index_by_key[key] = len(unique_input_paths)
-            unique_input_paths.append(media_path)
+            input_index_by_key[key] = len(unique_inputs)
+            unique_inputs.append({
+                'path': media_path,
+                'isImage': bool(is_image),
+                'imageDurSec': float(image_dur_sec) if is_image else 0.0,
+            })
+        else:
+            idx_existing = input_index_by_key[key]
+            if is_image:
+                unique_inputs[idx_existing]['isImage'] = True
+                if image_dur_sec > unique_inputs[idx_existing]['imageDurSec']:
+                    unique_inputs[idx_existing]['imageDurSec'] = float(image_dur_sec)
         return input_index_by_key[key]
 
     video_use_count = {}
@@ -6768,8 +6829,11 @@ def _build_segment_ffmpeg_spec(
     v_entries = []
     for item in chunk_clips:
         c_copy = dict(item)
-        idx = ensure_input(c_copy['source']['id'], c_copy['videoInputPath'])
+        is_img = (c_copy.get('source') or {}).get('mediaType') == 'image'
+        img_dur = (max(1, int(c_copy.get('origDurationFrames') or c_copy['durationFrames'])) * fps_mult + 4) / float(out_fps) if is_img else 0.0
+        idx = ensure_input(c_copy['source']['id'], c_copy['videoInputPath'], is_image=is_img, image_dur_sec=img_dur)
         c_copy['videoInputIdx'] = idx
+        c_copy['isImageClip'] = is_img
         video_use_count[idx] = video_use_count.get(idx, 0) + 1
         v_entries.append(c_copy)
 
@@ -6839,38 +6903,54 @@ def _build_segment_ffmpeg_spec(
     for i, clip in enumerate(v_entries):
         idx = clip['videoInputIdx']
         in_pad = next_video_pad(idx)
-        in_fps = 48 if clip['videoInputIs48'] else FPS
-        in_scale = 2 if clip['videoInputIs48'] else 1
-        parts = [
-            'fps={}'.format(in_fps),
-            'trim=start_frame={}:end_frame={}'.format(clip['inFrame'] * in_scale, clip['outFrame'] * in_scale),
-            'setpts=PTS-STARTPTS',
-        ]
-        if clip['reversed']:
-            parts.extend(['reverse', 'setpts=PTS-STARTPTS'])
-        if abs(clip['speed'] - 1.0) > 1e-4:
-            parts.append('setpts={:.6f}*PTS'.format(1.0 / clip['speed']))
-        if clip['mirrored']:
-            parts.append('hflip')
-        if clip['needsInlineMinterpolate']:
-            parts.append(
-                'minterpolate=fps=48:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff:scd_threshold=10'
-            )
+        is_img_clip = bool(clip.get('isImageClip'))
+        if is_img_clip:
+            parts = ['fps={}'.format(out_fps), 'setpts=PTS-STARTPTS']
+            if clip['mirrored']:
+                parts.append('hflip')
+        else:
+            in_fps = 48 if clip['videoInputIs48'] else FPS
+            in_scale = 2 if clip['videoInputIs48'] else 1
+            parts = [
+                'fps={}'.format(in_fps),
+                'trim=start_frame={}:end_frame={}'.format(clip['inFrame'] * in_scale, clip['outFrame'] * in_scale),
+                'setpts=PTS-STARTPTS',
+            ]
+            if clip['reversed']:
+                parts.extend(['reverse', 'setpts=PTS-STARTPTS'])
+            if abs(clip['speed'] - 1.0) > 1e-4:
+                parts.append('setpts={:.6f}*PTS'.format(1.0 / clip['speed']))
+            if clip['mirrored']:
+                parts.append('hflip')
+            if clip['needsInlineMinterpolate']:
+                parts.append(
+                    'minterpolate=fps=48:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff:scd_threshold=10'
+                )
 
         parts.extend(_build_clip_grade_vf_parts(clip, include_mirror=False))
 
         dur_out = clip['durationFrames'] * fps_mult
         orig_dur = clip.get('origDurationFrames') or clip['durationFrames']
         full_dur_out = orig_dur * fps_mult
-        tail_pad = ((int(math.ceil(1.0 / clip['speed'])) + 1) if clip['speed'] < 1.0 else 1) * fps_mult
+        tail_pad = ((int(math.ceil(1.0 / clip['speed'])) + 1) if (not is_img_clip and clip['speed'] < 1.0) else 1) * fps_mult
         clip_src_w = int(to_number((clip.get('source') or {}).get('width'), 0))
         clip_src_h = int(to_number((clip.get('source') or {}).get('height'), 0))
         scale_parts = []
         if not (clip_src_w == out_w and clip_src_h == out_h):
-            scale_parts = [
-                'scale={}:{}:flags=lanczos:force_original_aspect_ratio=decrease'.format(out_w, out_h),
-                'pad={}:{}:(ow-iw)/2:(oh-ih)/2:black'.format(out_w, out_h),
-            ]
+            ar_diff = 999.0
+            if clip_src_w > 0 and clip_src_h > 0 and out_w > 0 and out_h > 0:
+                target_ar = float(out_w) / float(out_h)
+                ar_diff = abs((float(clip_src_w) / float(clip_src_h)) - target_ar) / target_ar
+            if ar_diff <= 0.02:
+                scale_parts = [
+                    'scale={}:{}:flags=lanczos:force_original_aspect_ratio=increase'.format(out_w, out_h),
+                    'crop={}:{}'.format(out_w, out_h),
+                ]
+            else:
+                scale_parts = [
+                    'scale={}:{}:flags=lanczos:force_original_aspect_ratio=decrease'.format(out_w, out_h),
+                    'pad={}:{}:(ow-iw)/2:(oh-ih)/2:black'.format(out_w, out_h),
+                ]
         parts.extend([
             'fps={}'.format(out_fps),
         ] + scale_parts + [
@@ -7031,25 +7111,25 @@ def _build_segment_ffmpeg_spec(
                         blur_tail = ''
                     if base_dir == 'slide_left':
                         filter_lines.append(
-                            "[v_right_{i}][v_left_{n}]hstack=inputs=2,crop=w={w}:h={h}:x='{w}*({ease})':y=0{blur},setpts=PTS-STARTPTS,format=yuv420p[vtrans_{i}]".format(
+                            "[v_right_{i}][v_left_{n}]hstack=inputs=2,crop=w={w}:h={h}:x='trunc({w}*({ease})/2)*2':y=0{blur},setpts=PTS-STARTPTS,format=yuv420p[vtrans_{i}]".format(
                                 i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr, blur=blur_tail
                             )
                         )
                     elif base_dir == 'slide_right':
                         filter_lines.append(
-                            "[v_left_{n}][v_right_{i}]hstack=inputs=2,crop=w={w}:h={h}:x='{w}*(1-({ease}))':y=0{blur},setpts=PTS-STARTPTS,format=yuv420p[vtrans_{i}]".format(
+                            "[v_left_{n}][v_right_{i}]hstack=inputs=2,crop=w={w}:h={h}:x='trunc({w}*(1-({ease}))/2)*2':y=0{blur},setpts=PTS-STARTPTS,format=yuv420p[vtrans_{i}]".format(
                                 i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr, blur=blur_tail
                             )
                         )
                     elif base_dir == 'slide_up':
                         filter_lines.append(
-                            "[v_right_{i}][v_left_{n}]vstack=inputs=2,crop=w={w}:h={h}:x=0:y='{h}*({ease})'{blur},setpts=PTS-STARTPTS,format=yuv420p[vtrans_{i}]".format(
+                            "[v_right_{i}][v_left_{n}]vstack=inputs=2,crop=w={w}:h={h}:x=0:y='trunc({h}*({ease})/2)*2'{blur},setpts=PTS-STARTPTS,format=yuv420p[vtrans_{i}]".format(
                                 i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr, blur=blur_tail
                             )
                         )
                     else:
                         filter_lines.append(
-                            "[v_left_{n}][v_right_{i}]vstack=inputs=2,crop=w={w}:h={h}:x=0:y='{h}*(1-({ease}))'{blur},setpts=PTS-STARTPTS,format=yuv420p[vtrans_{i}]".format(
+                            "[v_left_{n}][v_right_{i}]vstack=inputs=2,crop=w={w}:h={h}:x=0:y='trunc({h}*(1-({ease}))/2)*2'{blur},setpts=PTS-STARTPTS,format=yuv420p[vtrans_{i}]".format(
                                 i=i, n=i + 1, w=out_w, h=out_h, ease=ease_expr, blur=blur_tail
                             )
                         )
@@ -7811,8 +7891,11 @@ def _build_segment_ffmpeg_spec(
 
     filter_complex = ';'.join(filter_lines)
     input_args = ['-y', '-hide_banner']
-    for media_path in unique_input_paths:
-        input_args.extend(['-i', media_path])
+    for inp in unique_inputs:
+        if inp['isImage']:
+            input_args.extend(['-loop', '1', '-framerate', str(out_fps), '-t', '{:.6f}'.format(max(0.1, inp['imageDurSec'])), '-i', inp['path']])
+        else:
+            input_args.extend(['-i', inp['path']])
 
     tail_args = ['-map', '[vout]']
     if mode == 'cache_chunk_mov':
@@ -8091,7 +8174,13 @@ def build_export_pipeline(project, paths_obj, options):
         sid = src['id']
         clip_forced = normalize_forced_48_engine(clip.get('forced48Engine'))
         clip_engine = clip_forced or interp_engine
-        if target_fps == 48 and clip_forced == 'keep24':
+        if src.get('mediaType') == 'image':
+            clip['effectiveInterpEngine'] = None
+            clip['videoInputPath'] = src['path']
+            clip['videoInputIs48'] = False
+            clip['needsInlineMinterpolate'] = False
+            rife_needed_by_clip.append(False)
+        elif target_fps == 48 and clip_forced == 'keep24':
             clip['effectiveInterpEngine'] = 'keep24'
             clip['videoInputPath'] = src['path']
             clip['videoInputIs48'] = False
@@ -8680,14 +8769,23 @@ def _extract_clip_boundary_frame(video_path, is_48, clip, which_end, out_fps, bw
     ])
     vf_str = ','.join(vf_parts)
 
-    args = [
-        ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
-        '-ss', '{:.6f}'.format(max(0.0, target_sec)),
-        '-i', video_path,
-        '-frames:v', '1',
-        '-vf', vf_str,
-        out_png,
-    ]
+    if str(video_path or '').lower().endswith('.png'):
+        args = [
+            ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+            '-i', video_path,
+            '-frames:v', '1',
+            '-vf', vf_str,
+            out_png,
+        ]
+    else:
+        args = [
+            ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+            '-ss', '{:.6f}'.format(max(0.0, target_sec)),
+            '-i', video_path,
+            '-frames:v', '1',
+            '-vf', vf_str,
+            out_png,
+        ]
     res = _run_cancellable_capture(args, timeout_sec=120, cancel_event=cancel_event, job_id=job_id)
     if res.returncode == 0 and os.path.isfile(out_png) and os.path.getsize(out_png) > 0:
         return
@@ -11663,6 +11761,7 @@ RE_PROJECT_MERGE_INTO = re.compile(r'^/api/projects/([^/]+)/merge-into$')
 RE_PROJECT_EXPORT_ZIP = re.compile(r'^/api/projects/([^/]+)/export-zip$')
 RE_PROJECT_SOURCES_UPLOAD = re.compile(r'^/api/projects/([^/]+)/sources/upload$')
 RE_PROJECT_SOURCES_LINK = re.compile(r'^/api/projects/([^/]+)/sources/link$')
+RE_PROJECT_SOURCES_SCREENSHOT = re.compile(r'^/api/projects/([^/]+)/sources/screenshot$')
 RE_PROJECT_VERIFY_SOURCES = re.compile(r'^/api/projects/([^/]+)/verify-sources$')
 RE_PROJECT_RELINK = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/relink$')
 RE_PROJECT_EXTRACT_AUDIO = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/extract-audio$')
@@ -12521,6 +12620,10 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         m = RE_PROJECT_SOURCES_UPLOAD.match(req_path)
         if m:
             return self._handle_sources_upload(urllib.parse.unquote(m.group(1)))
+
+        m = RE_PROJECT_SOURCES_SCREENSHOT.match(req_path)
+        if m:
+            return self._handle_sources_screenshot(urllib.parse.unquote(m.group(1)))
 
         m = RE_PROJECT_SOURCES_LINK.match(req_path)
         if m:
@@ -14754,6 +14857,68 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             })
         except Exception as exc:
             cleanup_uploaded()
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_sources_screenshot(self, proj_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+        try:
+            body = self.read_json_body()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception as exc:
+            return self.send_json(400, {'error': str(exc)})
+        try:
+            raw_data = str(body.get('dataUrl') or body.get('pngBase64') or '').strip()
+            if not raw_data:
+                return self.send_json(400, {'error': 'Screenshot PNG data is required'})
+            if raw_data.startswith('data:'):
+                comma_idx = raw_data.find(',')
+                if comma_idx == -1:
+                    return self.send_json(400, {'error': 'Invalid screenshot dataUrl'})
+                raw_b64 = raw_data[comma_idx + 1:].strip()
+            else:
+                raw_b64 = raw_data
+            try:
+                png_bytes = base64.b64decode(raw_b64, validate=True)
+            except Exception:
+                return self.send_json(400, {'error': 'Invalid base64 PNG payload'})
+            if not png_bytes or len(png_bytes) > 32 * 1024 * 1024:
+                return self.send_json(400, {'error': 'Screenshot PNG size out of allowed range (max 32 MB)'})
+            if not png_bytes.startswith(b'\x89PNG\r\n\x1a\n'):
+                return self.send_json(400, {'error': 'Payload is not a valid PNG image'})
+
+            project = read_project_json(paths_obj)
+            if not project:
+                return self.send_json(404, {'error': 'Project not found'})
+            if not isinstance(project.get('sources'), list):
+                project['sources'] = []
+            ensure_project_dirs(paths_obj)
+
+            raw_name = str(body.get('filename') or 'screenshot.png').strip()
+            raw_stem = os.path.splitext(os.path.basename(raw_name))[0]
+            safe_stem = sanitize_filename_component(raw_stem).strip('._ ') or 'screenshot'
+            safe_stem = safe_stem[:96]
+            existing_names = {str(s.get('name') or '').lower() for s in project['sources']}
+            final_name = safe_stem + '.png'
+            suffix = 2
+            while final_name.lower() in existing_names or os.path.exists(os.path.join(paths_obj['sourcesDir'], final_name)):
+                final_name = '{}_{}.png'.format(safe_stem, suffix)
+                suffix += 1
+            dest_path = os.path.join(paths_obj['sourcesDir'], final_name)
+            tmp_path = os.path.join(paths_obj['sourcesDir'], '.tmp_shot_{}.png'.format(secrets.token_hex(4)))
+            with open(tmp_path, 'wb') as wf:
+                wf.write(png_bytes)
+            os.replace(tmp_path, dest_path)
+
+            source_obj = inspect_and_cache_source(paths_obj, proj_id, dest_path, final_name, 'copied')
+            added, fresh_project = self._commit_added_sources(paths_obj, project, [source_obj], [])
+            if not added:
+                return self.send_json(409, {'error': 'Screenshot filename conflict; please try again.'})
+            return self.send_json(200, {'ok': True, 'source': added[0], 'sources': fresh_project['sources']})
+        except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
 
     def _handle_sources_link(self, proj_id):

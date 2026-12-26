@@ -15,8 +15,9 @@ const PORT = Number(process.env.PORT) || 3456;
 const FPS = 24;
 const SAMPLE_RATE = 48000;
 const MAX_IMPORT_BATCH = 10;
-const ALLOWED_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.wav', '.mp3', '.m4a']);
+const ALLOWED_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.png', '.wav', '.mp3', '.m4a']);
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv']);
+const IMAGE_EXTENSIONS = new Set(['.png']);
 const AUDIO_FX_FFMPEG_MAP = {
   // 1. Devices & Speakers
   headphones_bleed: 'highpass=f=1350:p=2,lowpass=f=7500:p=1,equalizer=f=3400:width_type=q:w=1.8:g=6,pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1,volume=0.58',
@@ -4568,6 +4569,60 @@ function detectAudioBeats(filePath, cacheJsonPath, force = false) {
 }
 
 async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName, storageType, existingSourceId = null) {
+  const ext = path.extname(originalName || filePath).toLowerCase();
+  if (IMAGE_EXTENSIONS.has(ext)) {
+    let width = 0;
+    let height = 0;
+    try {
+      const dims = await probeImageDimensions(filePath);
+      width = Number(dims?.width) || 0;
+      height = Number(dims?.height) || 0;
+    } catch {}
+    if (width <= 0 || height <= 0) {
+      try {
+        const fd = fs.openSync(filePath, 'r');
+        const hdr = Buffer.alloc(24);
+        fs.readSync(fd, hdr, 0, 24, 0);
+        fs.closeSync(fd);
+        const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+        if (hdr.subarray(0, 8).equals(sig) && hdr.subarray(12, 16).toString('ascii') === 'IHDR') {
+          width = hdr.readUInt32BE(16);
+          height = hdr.readUInt32BE(20);
+        }
+      } catch {}
+    }
+    if (width <= 0) width = 1920;
+    if (height <= 0) height = 1080;
+    const sourceId = existingSourceId || `src_${crypto.randomBytes(6).toString('hex')}`;
+    const thumbFile = `${sourceId}.jpg`;
+    const thumbOk = await generateThumbnail(filePath, path.join(pathsObj.cacheDir, thumbFile), 1);
+    const thumbnailUrl = thumbOk
+      ? `/api/projects/${projectId}/cache/${thumbFile}`
+      : `/api/projects/${projectId}/stream/${sourceId}`;
+    let fsize = 0;
+    try { fsize = fs.statSync(filePath).size; } catch {}
+    return {
+      id: sourceId,
+      name: originalName || path.basename(filePath),
+      path: filePath,
+      storageType,
+      mediaType: 'image',
+      width,
+      height,
+      size: fsize,
+      sourceFps: FPS,
+      durationSec: 1.0,
+      totalFrames: FPS,
+      hasAudio: false,
+      sampleRate: 0,
+      channels: 0,
+      missing: false,
+      addedAt: new Date().toISOString(),
+      thumbnailUrl,
+      peaksUrl: null,
+    };
+  }
+
   const probe = await runFfprobe(filePath);
   const streams = Array.isArray(probe.streams) ? probe.streams : [];
   const format = probe.format || {};
@@ -4577,7 +4632,6 @@ async function inspectAndCacheSource(pathsObj, projectId, filePath, originalName
   );
   const audioStream = streams.find((s) => s.codec_type === 'audio');
 
-  const ext = path.extname(originalName || filePath).toLowerCase();
   const isVideo = Boolean(videoStream) && (VIDEO_EXTENSIONS.has(ext) || Number(videoStream.width) > 0);
   const mediaType = isVideo ? 'video' : 'audio';
 
@@ -6909,6 +6963,57 @@ app.post('/api/projects/:id/sources/upload', uploadMiddleware.array('files'), as
   }
 });
 
+app.post('/api/projects/:id/sources/screenshot', async (req, res) => {
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj) return res.status(400).json({ error: 'Invalid project id' });
+  try {
+    const rawData = String(req.body?.dataUrl || req.body?.pngBase64 || '').trim();
+    if (!rawData) return res.status(400).json({ error: 'Screenshot PNG data is required' });
+    const rawB64 = rawData.startsWith('data:')
+      ? (() => {
+          const ci = rawData.indexOf(',');
+          if (ci === -1) throw new Error('Invalid screenshot dataUrl');
+          return rawData.slice(ci + 1).trim();
+        })()
+      : rawData;
+    const pngBytes = Buffer.from(rawB64, 'base64');
+    const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    if (!pngBytes.length || pngBytes.length > 32 * 1024 * 1024) {
+      return res.status(400).json({ error: 'Screenshot PNG size out of allowed range (max 32 MB)' });
+    }
+    if (!pngBytes.subarray(0, 8).equals(pngSig)) {
+      return res.status(400).json({ error: 'Payload is not a valid PNG image' });
+    }
+    const project = readProjectJson(pathsObj);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    if (!Array.isArray(project.sources)) project.sources = [];
+    ensureProjectDirs(pathsObj);
+    const rawName = String(req.body?.filename || 'screenshot.png').trim();
+    const rawStem = path.basename(rawName, path.extname(rawName));
+    const safeStem = (sanitizeFilenameComponent(rawStem).replace(/^[._\s]+|[._\s]+$/g, '') || 'screenshot').slice(0, 96);
+    const existingNames = new Set(project.sources.map((s) => String(s.name || '').toLowerCase()));
+    let finalName = `${safeStem}.png`;
+    let suffix = 2;
+    while (existingNames.has(finalName.toLowerCase()) || fs.existsSync(path.join(pathsObj.sourcesDir, finalName))) {
+      finalName = `${safeStem}_${suffix}.png`;
+      suffix += 1;
+    }
+    const destPath = path.join(pathsObj.sourcesDir, finalName);
+    const tmpPath = path.join(pathsObj.sourcesDir, `.tmp_shot_${crypto.randomBytes(4).toString('hex')}.png`);
+    fs.writeFileSync(tmpPath, pngBytes);
+    fs.renameSync(tmpPath, destPath);
+    const sourceObj = await inspectAndCacheSource(pathsObj, pathsObj.id, destPath, finalName, 'copied');
+    const fresh = readProjectJson(pathsObj) || project;
+    if (!Array.isArray(fresh.sources)) fresh.sources = [];
+    fresh.sources.push(sourceObj);
+    fresh.updatedAt = new Date().toISOString();
+    writeProjectJsonAtomic(pathsObj, fresh);
+    res.json({ ok: true, source: sourceObj, sources: fresh.sources });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/projects/:id/sources/link', async (req, res) => {
   const pathsObj = getProjectPaths(req.params.id);
   if (!pathsObj) return res.status(400).json({ error: 'Invalid project id' });
@@ -8696,14 +8801,11 @@ async function extractClipBoundaryFrame(videoPath, is48, clip, whichEnd, outFps,
     'format=rgb24',
   ];
   const vfStr = vfParts.join(',');
-  const res = await spawnAsync(ffmpegPath, [
-    '-y', '-hide_banner', '-loglevel', 'error',
-    '-ss', Math.max(0, targetSec).toFixed(6),
-    '-i', videoPath,
-    '-frames:v', '1',
-    '-vf', vfStr,
-    outPng,
-  ]);
+  const isPng = String(videoPath || '').toLowerCase().endsWith('.png');
+  const extractArgs = isPng
+    ? ['-y', '-hide_banner', '-loglevel', 'error', '-i', videoPath, '-frames:v', '1', '-vf', vfStr, outPng]
+    : ['-y', '-hide_banner', '-loglevel', 'error', '-ss', Math.max(0, targetSec).toFixed(6), '-i', videoPath, '-frames:v', '1', '-vf', vfStr, outPng];
+  const res = await spawnAsync(ffmpegPath, extractArgs);
   if (res.code === 0 && fs.existsSync(outPng) && fs.statSync(outPng).size > 0) return;
   const nearEof = (whichEnd === 'last' && !rev) || (whichEnd === 'first' && rev);
   const retryArgs = nearEof
@@ -10137,6 +10239,7 @@ function computeExportChunkHash(encodingSig, chunkDurationFrames, chunkClips, ch
       activeVersionId: getSourceActiveVersionId(c.source),
       sourceWidth: Math.round(Number(c.source?.width || 0) || 0),
       sourceHeight: Math.round(Number(c.source?.height || 0) || 0),
+      isImage: c.source?.mediaType === 'image',
     };
   });
 
@@ -10228,13 +10331,17 @@ function buildSegmentFfmpegSpec({
   const chunkSamples = Math.max(1, chunkDurationFrames * samplesPerFrame);
   const chunkSeconds = chunkDurationFrames / FPS;
 
-  const uniqueInputPaths = [];
+  const uniqueInputs = [];
   const inputIndexByKey = new Map();
-  const ensureInput = (sourceId, mediaPath) => {
+  const ensureInput = (sourceId, mediaPath, isImage = false, imageDurSec = 0) => {
     const key = `${sourceId}::${mediaPath}`;
     if (!inputIndexByKey.has(key)) {
-      inputIndexByKey.set(key, uniqueInputPaths.length);
-      uniqueInputPaths.push(mediaPath);
+      inputIndexByKey.set(key, uniqueInputs.length);
+      uniqueInputs.push({ path: mediaPath, isImage: Boolean(isImage), imageDurSec: isImage ? imageDurSec : 0 });
+    } else if (isImage) {
+      const existing = uniqueInputs[inputIndexByKey.get(key)];
+      existing.isImage = true;
+      if (imageDurSec > existing.imageDurSec) existing.imageDurSec = imageDurSec;
     }
     return inputIndexByKey.get(key);
   };
@@ -10244,8 +10351,11 @@ function buildSegmentFfmpegSpec({
 
   const vEntries = chunkClips.map((item) => {
     const copy = { ...item };
-    const idx = ensureInput(copy.source.id, copy.videoInputPath);
+    const isImg = copy.source?.mediaType === 'image';
+    const imgDur = isImg ? (Math.max(1, copy.origDurationFrames || copy.durationFrames) * fpsMult + 4) / outFps : 0;
+    const idx = ensureInput(copy.source.id, copy.videoInputPath, isImg, imgDur);
     copy.videoInputIdx = idx;
+    copy.isImageClip = isImg;
     videoUseCount.set(idx, (videoUseCount.get(idx) || 0) + 1);
     return copy;
   });
@@ -10322,40 +10432,52 @@ function buildSegmentFfmpegSpec({
   vEntries.forEach((clip, i) => {
     const idx = clip.videoInputIdx;
     const inPad = nextVideoPad(idx);
-    const inFps = clip.videoInputIs48 ? 48 : FPS;
-    const inScale = clip.videoInputIs48 ? 2 : 1;
-    const parts = [
-      `fps=${inFps}`,
-      `trim=start_frame=${clip.inFrame * inScale}:end_frame=${clip.outFrame * inScale}`,
-      'setpts=PTS-STARTPTS',
-    ];
-    if (clip.reversed) {
-      parts.push('reverse', 'setpts=PTS-STARTPTS');
-    }
-    if (Math.abs(clip.speed - 1) > 1e-4) {
-      parts.push(`setpts=${(1 / clip.speed).toFixed(6)}*PTS`);
-    }
-    if (clip.mirrored) {
-      parts.push('hflip');
-    }
-    if (clip.needsInlineMinterpolate) {
-      parts.push(
-        'minterpolate=fps=48:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff:scd_threshold=10'
-      );
+    const isImgClip = Boolean(clip.isImageClip);
+    let parts;
+    if (isImgClip) {
+      parts = [`fps=${outFps}`, 'setpts=PTS-STARTPTS'];
+      if (clip.mirrored) parts.push('hflip');
+    } else {
+      const inFps = clip.videoInputIs48 ? 48 : FPS;
+      const inScale = clip.videoInputIs48 ? 2 : 1;
+      parts = [
+        `fps=${inFps}`,
+        `trim=start_frame=${clip.inFrame * inScale}:end_frame=${clip.outFrame * inScale}`,
+        'setpts=PTS-STARTPTS',
+      ];
+      if (clip.reversed) {
+        parts.push('reverse', 'setpts=PTS-STARTPTS');
+      }
+      if (Math.abs(clip.speed - 1) > 1e-4) {
+        parts.push(`setpts=${(1 / clip.speed).toFixed(6)}*PTS`);
+      }
+      if (clip.mirrored) {
+        parts.push('hflip');
+      }
+      if (clip.needsInlineMinterpolate) {
+        parts.push(
+          'minterpolate=fps=48:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff:scd_threshold=10'
+        );
+      }
     }
     parts.push(...buildClipGradeVfParts(clip, false));
     const durOut = clip.durationFrames * fpsMult;
     const origDur = clip.origDurationFrames || clip.durationFrames;
     const fullDurOut = origDur * fpsMult;
-    const tailPad = (clip.speed < 1 ? Math.ceil(1 / clip.speed) + 1 : 1) * fpsMult;
+    const tailPad = (!isImgClip && clip.speed < 1 ? Math.ceil(1 / clip.speed) + 1 : 1) * fpsMult;
     const clipSrcW = Math.round(Number(clip.source?.width || 0));
     const clipSrcH = Math.round(Number(clip.source?.height || 0));
-    const scaleParts = (clipSrcW === outW && clipSrcH === outH)
-      ? []
-      : [
-          `scale=${outW}:${outH}:flags=lanczos:force_original_aspect_ratio=decrease`,
-          `pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black`,
-        ];
+    let scaleParts = [];
+    if (!(clipSrcW === outW && clipSrcH === outH)) {
+      let arDiff = 999;
+      if (clipSrcW > 0 && clipSrcH > 0 && outW > 0 && outH > 0) {
+        const targetAr = outW / outH;
+        arDiff = Math.abs(clipSrcW / clipSrcH - targetAr) / targetAr;
+      }
+      scaleParts = arDiff <= 0.02
+        ? [`scale=${outW}:${outH}:flags=lanczos:force_original_aspect_ratio=increase`, `crop=${outW}:${outH}`]
+        : [`scale=${outW}:${outH}:flags=lanczos:force_original_aspect_ratio=decrease`, `pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black`];
+    }
     parts.push(
       `fps=${outFps}`,
       ...scaleParts,
@@ -10504,19 +10626,19 @@ function buildSegmentFfmpegSpec({
             : '';
           if (baseDir === 'slide_left') {
             filterLines.push(
-              `[v_right_${i}][v_left_${i + 1}]hstack=inputs=2,crop=w=${outW}:h=${outH}:x='${outW}*(${easeExpr})':y=0${blurTail},setpts=PTS-STARTPTS,format=yuv420p[vtrans_${i}]`
+              `[v_right_${i}][v_left_${i + 1}]hstack=inputs=2,crop=w=${outW}:h=${outH}:x='trunc(${outW}*(${easeExpr})/2)*2':y=0${blurTail},setpts=PTS-STARTPTS,format=yuv420p[vtrans_${i}]`
             );
           } else if (baseDir === 'slide_right') {
             filterLines.push(
-              `[v_left_${i + 1}][v_right_${i}]hstack=inputs=2,crop=w=${outW}:h=${outH}:x='${outW}*(1-(${easeExpr}))':y=0${blurTail},setpts=PTS-STARTPTS,format=yuv420p[vtrans_${i}]`
+              `[v_left_${i + 1}][v_right_${i}]hstack=inputs=2,crop=w=${outW}:h=${outH}:x='trunc(${outW}*(1-(${easeExpr}))/2)*2':y=0${blurTail},setpts=PTS-STARTPTS,format=yuv420p[vtrans_${i}]`
             );
           } else if (baseDir === 'slide_up') {
             filterLines.push(
-              `[v_right_${i}][v_left_${i + 1}]vstack=inputs=2,crop=w=${outW}:h=${outH}:x=0:y='${outH}*(${easeExpr})'${blurTail},setpts=PTS-STARTPTS,format=yuv420p[vtrans_${i}]`
+              `[v_right_${i}][v_left_${i + 1}]vstack=inputs=2,crop=w=${outW}:h=${outH}:x=0:y='trunc(${outH}*(${easeExpr})/2)*2'${blurTail},setpts=PTS-STARTPTS,format=yuv420p[vtrans_${i}]`
             );
           } else {
             filterLines.push(
-              `[v_left_${i + 1}][v_right_${i}]vstack=inputs=2,crop=w=${outW}:h=${outH}:x=0:y='${outH}*(1-(${easeExpr}))'${blurTail},setpts=PTS-STARTPTS,format=yuv420p[vtrans_${i}]`
+              `[v_left_${i + 1}][v_right_${i}]vstack=inputs=2,crop=w=${outW}:h=${outH}:x=0:y='trunc(${outH}*(1-(${easeExpr}))/2)*2'${blurTail},setpts=PTS-STARTPTS,format=yuv420p[vtrans_${i}]`
             );
           }
         } else if (ntType === 'zoom_in') {
@@ -11124,8 +11246,12 @@ function buildSegmentFfmpegSpec({
 
   const filterComplex = filterLines.join(';');
   const inputArgs = ['-y', '-hide_banner'];
-  for (const mediaPath of uniqueInputPaths) {
-    inputArgs.push('-i', mediaPath);
+  for (const inp of uniqueInputs) {
+    if (inp.isImage) {
+      inputArgs.push('-loop', '1', '-framerate', String(outFps), '-t', Math.max(0.1, inp.imageDurSec).toFixed(6), '-i', inp.path);
+    } else {
+      inputArgs.push('-i', inp.path);
+    }
   }
 
   const tailArgs = ['-map', '[vout]'];
@@ -11576,7 +11702,13 @@ function buildExportPipeline(project, pathsObj, options) {
     const clipForced = normalizeForced48Engine(clip.forced48Engine);
     const clipEngine = clipForced || interpEngine;
     let effectiveInterpEngine = null;
-    if (targetFps === 48 && clipForced === 'keep24') {
+    if (source.mediaType === 'image') {
+      effectiveInterpEngine = null;
+      videoInputPath = source.path;
+      videoInputIs48 = false;
+      needsInlineMinterpolate = false;
+      needsRife = false;
+    } else if (targetFps === 48 && clipForced === 'keep24') {
       effectiveInterpEngine = 'keep24';
       videoInputPath = source.path;
       videoInputIs48 = false;
