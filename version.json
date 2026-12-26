@@ -1,11 +1,21 @@
 {
-  "version": "1.14.2",
+  "version": "1.14.3",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.14.3",
+      "type": "tiny",
+      "date": "2026-12-26",
+      "title": "Theme-Matched Scrollbars in Dark & Light Modes",
+      "changes": [
+        "Added theme-aware custom scrollbars (Chrome/Safari ::-webkit-scrollbar with @supports Firefox fallback) across Sources, Color, Timeline, and modals so Dark mode no longer renders bright white scrollbars",
+        "Set color-scheme: dark / light on the root theme selectors in gCut and gCrop so native browser scrollbars and form controls follow the active theme"
+      ]
+    },
     {
       "version": "1.14.2",
       "type": "tiny",

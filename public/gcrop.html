@@ -37,6 +37,11 @@
       --crop-grid: rgba(15, 23, 42, 0.28);
       --handle-fill: #ffffff;
       --handle-stroke: #0f172a;
+      color-scheme: light;
+      --scrollbar-track: #f1f5f9;
+      --scrollbar-thumb: #cbd5e1;
+      --scrollbar-thumb-hover: #94a3b8;
+      --scrollbar-thumb-active: #64748b;
     }
 
     [data-theme="night"] {
@@ -67,6 +72,11 @@
       --crop-grid: rgba(255, 255, 255, 0.32);
       --handle-fill: #3b82f6;
       --handle-stroke: #ffffff;
+      color-scheme: dark;
+      --scrollbar-track: #0d1320;
+      --scrollbar-thumb: #334155;
+      --scrollbar-thumb-hover: #475569;
+      --scrollbar-thumb-active: #64748b;
     }
 
     /* ==========================================================================
@@ -91,6 +101,44 @@
       transition: background-color 0.2s ease, color 0.2s ease;
       -webkit-font-smoothing: antialiased;
       user-select: none;
+    }
+
+    *::-webkit-scrollbar {
+      width: 9px;
+      height: 9px;
+    }
+
+    *::-webkit-scrollbar-track {
+      background: var(--scrollbar-track);
+      border-radius: 999px;
+    }
+
+    *::-webkit-scrollbar-thumb {
+      background-color: var(--scrollbar-thumb);
+      border-radius: 999px;
+      border: 2px solid var(--scrollbar-track);
+      background-clip: padding-box;
+      min-height: 28px;
+      min-width: 28px;
+    }
+
+    *::-webkit-scrollbar-thumb:hover {
+      background-color: var(--scrollbar-thumb-hover);
+    }
+
+    *::-webkit-scrollbar-thumb:active {
+      background-color: var(--scrollbar-thumb-active);
+    }
+
+    *::-webkit-scrollbar-corner {
+      background: var(--scrollbar-track);
+    }
+
+    @supports not selector(::-webkit-scrollbar) {
+      * {
+        scrollbar-width: thin;
+        scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+      }
     }
 
     .app-shell {
