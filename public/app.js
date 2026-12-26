@@ -314,6 +314,7 @@
     lutRenderer: null,
     lastVignetteKey: '',
     autoMatchBusy: false,
+    colorMatchPopoverOpen: false,
     exportFilenameTouched: false,
     previewSourceId: null,
     previewSourceType: null, // 'video' | 'audio' | null
@@ -524,6 +525,11 @@
     cgCopyBtn: document.getElementById('cgCopyBtn'),
     cgPasteBtn: document.getElementById('cgPasteBtn'),
     cgAutoMatchBtn: document.getElementById('cgAutoMatchBtn'),
+    colorMatchPopover: document.getElementById('colorMatchPopover'),
+    cgMatchPrevBtn: document.getElementById('cgMatchPrevBtn'),
+    cgMatchPrevSub: document.getElementById('cgMatchPrevSub'),
+    cgMatchNextBtn: document.getElementById('cgMatchNextBtn'),
+    cgMatchNextSub: document.getElementById('cgMatchNextSub'),
     cgExposureSlider: document.getElementById('cgExposureSlider'),
     cgExposureVal: document.getElementById('cgExposureVal'),
     cgBrightnessSlider: document.getElementById('cgBrightnessSlider'),
@@ -13963,6 +13969,7 @@
       if (el.cgCopyBtn) el.cgCopyBtn.disabled = true;
       if (el.cgPasteBtn) el.cgPasteBtn.disabled = true;
       if (el.cgAutoMatchBtn) el.cgAutoMatchBtn.disabled = true;
+      closeColorMatchPopover();
       document.querySelectorAll('#colorGradingPanel [data-cg-group-dot]').forEach((d) => d.classList.add('hidden'));
       document.querySelectorAll('#colorGradingPanel [data-cg-group-reset]').forEach((b) => b.classList.add('hidden'));
       document.querySelectorAll('#colorGradingPanel [data-split-dot]').forEach((d) => d.classList.add('hidden'));
@@ -14036,7 +14043,10 @@
     }
     if (el.cgCopyBtn) el.cgCopyBtn.disabled = false;
     if (el.cgPasteBtn) el.cgPasteBtn.disabled = !hasCopied;
-    if (el.cgAutoMatchBtn) el.cgAutoMatchBtn.disabled = state.autoMatchBusy || (state.project?.tracks?.track1?.length || 0) < 2;
+    if (el.cgAutoMatchBtn) {
+      const neighbors = getColorMatchNeighbors(target);
+      el.cgAutoMatchBtn.disabled = state.autoMatchBusy || (!neighbors.prevClip && !neighbors.nextClip);
+    }
     if (el.cgResetAllBtn) {
       el.cgResetAllBtn.disabled = clips.every((c) => isClipColorDefault(c));
     }
@@ -14131,6 +14141,266 @@
     },
   ];
   const activeScale2kPollers = new Set();
+
+  function getColorMatchNeighbors(target = getColorGradeTargetClip()) {
+    const t1 = state.project?.tracks?.track1 || [];
+    const targetClips =
+      target && Array.isArray(target.clips) && target.clips.length > 0
+        ? target.clips
+        : target && target.clip
+          ? [target.clip]
+          : [];
+    if (targetClips.length === 0 || t1.length === 0) {
+      return { target, targetClips, firstIdx: -1, lastIdx: -1, prevClip: null, nextClip: null, firstClip: null, lastClip: null };
+    }
+    const targetIds = new Set(targetClips.map((c) => c.id));
+    const firstIdx = t1.findIndex((c) => targetIds.has(c.id));
+    let lastIdx = firstIdx;
+    if (firstIdx >= 0) {
+      for (let i = firstIdx; i < t1.length; i += 1) {
+        if (targetIds.has(t1[i].id)) lastIdx = i;
+      }
+    }
+    return {
+      target,
+      targetClips,
+      firstIdx,
+      lastIdx,
+      prevClip: firstIdx > 0 ? t1[firstIdx - 1] : null,
+      nextClip: lastIdx >= 0 && lastIdx < t1.length - 1 ? t1[lastIdx + 1] : null,
+      firstClip: firstIdx >= 0 ? t1[firstIdx] : targetClips[0],
+      lastClip: lastIdx >= 0 ? t1[lastIdx] : targetClips[targetClips.length - 1],
+    };
+  }
+
+  function closeColorMatchPopover() {
+    if (el.colorMatchPopover) el.colorMatchPopover.classList.add('hidden');
+    state.colorMatchPopoverOpen = false;
+  }
+
+  function openColorMatchPopover() {
+    if (!el.colorMatchPopover || !el.cgAutoMatchBtn) return;
+    if (state.colorMatchPopoverOpen) {
+      closeColorMatchPopover();
+      return;
+    }
+    const neighbors = getColorMatchNeighbors();
+    if (!neighbors.target || !neighbors.target.clip) return;
+    if (!neighbors.prevClip && !neighbors.nextClip) {
+      showToast('Add at least 2 video clips to auto-match color.', 'warn');
+      return;
+    }
+    closeA0MenuPopover();
+    closeFxMenuPopover();
+    closeVideoClipContextMenu();
+    closeAudioClipContextMenu();
+    closeSourceContextMenu();
+
+    const prevSrc = neighbors.prevClip ? getSourceById(neighbors.prevClip.sourceId) : null;
+    const nextSrc = neighbors.nextClip ? getSourceById(neighbors.nextClip.sourceId) : null;
+    if (el.cgMatchPrevBtn) {
+      el.cgMatchPrevBtn.disabled = !neighbors.prevClip;
+      el.cgMatchPrevBtn.title = neighbors.prevClip
+        ? `Match start of this clip to end of ${prevSrc ? prevSrc.name : 'previous clip'}`
+        : 'No previous clip on the timeline';
+    }
+    if (el.cgMatchPrevSub) {
+      el.cgMatchPrevSub.textContent = neighbors.prevClip
+        ? (prevSrc ? prevSrc.name : 'Previous clip')
+        : 'First clip on timeline';
+    }
+    if (el.cgMatchNextBtn) {
+      el.cgMatchNextBtn.disabled = !neighbors.nextClip;
+      el.cgMatchNextBtn.title = neighbors.nextClip
+        ? `Match end of this clip to start of ${nextSrc ? nextSrc.name : 'next clip'}`
+        : 'No next clip on the timeline';
+    }
+    if (el.cgMatchNextSub) {
+      el.cgMatchNextSub.textContent = neighbors.nextClip
+        ? (nextSrc ? nextSrc.name : 'Next clip')
+        : 'Last clip on timeline';
+    }
+
+    el.colorMatchPopover.classList.remove('hidden');
+    const btnRect = el.cgAutoMatchBtn.getBoundingClientRect();
+    const menuW = el.colorMatchPopover.offsetWidth || 200;
+    const menuH = el.colorMatchPopover.offsetHeight || 110;
+    const desiredLeft = btnRect.right - menuW;
+    const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, desiredLeft));
+    const top = Math.max(8, Math.min(window.innerHeight - menuH - 8, btnRect.bottom + 6));
+    el.colorMatchPopover.style.left = `${left}px`;
+    el.colorMatchPopover.style.top = `${top}px`;
+    state.colorMatchPopoverOpen = true;
+  }
+
+  async function sampleClipFrameStats(clip, whichBoundary, applyGrade = false) {
+    const url = buildVideoClipStreamUrl(clip);
+    const vid = document.createElement('video');
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.preload = 'auto';
+    vid.src = url;
+    const inSec = (Number(clip.inFrame) || 0) / FPS;
+    const outSec = Math.max(inSec + 1 / FPS, ((Number(clip.outFrame) || (Number(clip.inFrame) || 0) + 1) - 1) / FPS);
+    let seekSec = inSec;
+    if (whichBoundary === 'end') seekSec = clip.reversed ? inSec : outSec;
+    else if (whichBoundary === 'start') seekSec = clip.reversed ? outSec : inSec;
+    else seekSec = Math.max(inSec, Math.min(outSec, (inSec + outSec) * 0.5));
+    seekSec = mapOrigSecToStreamSec(clip, seekSec);
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Frame load timed out')), 7000);
+        vid.onloadedmetadata = () => {
+          const clamped = Math.max(0, Math.min(Math.max(0, (vid.duration || seekSec) - 0.02), seekSec));
+          vid.onseeked = () => { clearTimeout(timer); resolve(); };
+          vid.onerror = () => { clearTimeout(timer); reject(new Error('Video decode failed')); };
+          if (Math.abs(vid.currentTime - clamped) < 0.005) {
+            if (vid.readyState >= 2) {
+              clearTimeout(timer);
+              resolve();
+            } else {
+              vid.onloadeddata = () => { clearTimeout(timer); resolve(); };
+            }
+          } else {
+            vid.currentTime = clamped;
+          }
+        };
+        vid.onerror = () => { clearTimeout(timer); reject(new Error('Video load failed')); };
+      });
+      const w = 160;
+      const h = 90;
+      const cvs = document.createElement('canvas');
+      cvs.width = w;
+      cvs.height = h;
+      const ctx = cvs.getContext('2d');
+      ctx.drawImage(vid, 0, 0, w, h);
+      const img = ctx.getImageData(0, 0, w, h).data;
+      const g = applyGrade ? normalizeClipColorFields(clip) : COLOR_GRADE_DEFAULTS;
+      const expGain = Math.max(0.05, 1 + g.exposure / 100);
+      const conGain = Math.max(0, 1 + g.contrast / 100);
+      const satGain = Math.max(0, 1 + g.saturation / 100);
+      const temp = g.temperature / 100;
+      const tn = g.tint / 100;
+      const wbR = Math.max(0.2, Math.min(2.0, 1 + temp * 0.25 + tn * 0.12));
+      const wbG = Math.max(0.2, Math.min(2.0, 1 - tn * 0.22));
+      const wbB = Math.max(0.2, Math.min(2.0, 1 - temp * 0.25 + tn * 0.12));
+      const rGain = Math.max(0, (1 + g.red / 100) * wbR);
+      const gGain = Math.max(0, (1 + g.green / 100) * wbG);
+      const bGain = Math.max(0, (1 + g.blue / 100) * wbB);
+      const x0 = Math.floor(w * 0.08);
+      const x1 = Math.ceil(w * 0.92);
+      const y0 = Math.floor(h * 0.08);
+      const y1 = Math.ceil(h * 0.92);
+      let sumR = 0; let sumG = 0; let sumB = 0;
+      let sumY = 0; let sumY2 = 0; let sumSat = 0; let count = 0;
+      for (let y = y0; y < y1; y += 1) {
+        for (let x = x0; x < x1; x += 1) {
+          const p = (y * w + x) * 4;
+          let r = img[p] / 255;
+          let gr = img[p + 1] / 255;
+          let b = img[p + 2] / 255;
+          if (applyGrade) {
+            r = Math.max(0, Math.min(1, ((r * expGain - 0.5) * conGain + 0.5) * rGain));
+            gr = Math.max(0, Math.min(1, ((gr * expGain - 0.5) * conGain + 0.5) * gGain));
+            b = Math.max(0, Math.min(1, ((b * expGain - 0.5) * conGain + 0.5) * bGain));
+            const lm0 = 0.2126 * r + 0.7152 * gr + 0.0722 * b;
+            r = Math.max(0, Math.min(1, lm0 + (r - lm0) * satGain));
+            gr = Math.max(0, Math.min(1, lm0 + (gr - lm0) * satGain));
+            b = Math.max(0, Math.min(1, lm0 + (b - lm0) * satGain));
+          }
+          const luma = 0.2126 * r + 0.7152 * gr + 0.0722 * b;
+          if (luma <= 0.015) continue;
+          const mx = Math.max(r, gr, b);
+          const mn = Math.min(r, gr, b);
+          const sat = mx > 0.001 ? (mx - mn) / mx : 0;
+          sumR += r; sumG += gr; sumB += b;
+          sumY += luma; sumY2 += luma * luma; sumSat += sat;
+          count += 1;
+        }
+      }
+      if (count === 0) return { meanR: 0.5, meanG: 0.5, meanB: 0.5, meanY: 0.5, stdY: 0.2, meanSat: 0 };
+      const meanY = sumY / count;
+      return {
+        meanR: sumR / count,
+        meanG: sumG / count,
+        meanB: sumB / count,
+        meanY,
+        stdY: Math.sqrt(Math.max(0.0001, sumY2 / count - meanY * meanY)),
+        meanSat: sumSat / count,
+      };
+    } finally {
+      vid.pause();
+      vid.removeAttribute('src');
+      vid.load();
+    }
+  }
+
+  async function runAutoColorMatch(direction) {
+    if (state.autoMatchBusy || !state.project) return;
+    const neighbors = getColorMatchNeighbors();
+    if (!neighbors.target || !neighbors.target.clip) return;
+    const isNext = direction === 'next';
+    const refClip = isNext ? neighbors.nextClip : neighbors.prevClip;
+    const sampleTarget = isNext ? neighbors.lastClip : neighbors.firstClip;
+    const refLabel = isNext ? 'next clip' : 'previous clip';
+    const refBoundary = isNext ? 'start' : 'end';
+    const curBoundary = isNext ? 'end' : 'start';
+    if (!refClip || !sampleTarget) {
+      showToast(`No ${refLabel} available on the timeline.`, 'warn');
+      return;
+    }
+    state.autoMatchBusy = true;
+    renderColorGradingPanel();
+    try {
+      const [refStats, curStats] = await Promise.all([
+        sampleClipFrameStats(refClip, refBoundary, true),
+        sampleClipFrameStats(sampleTarget, curBoundary, false),
+      ]);
+      const expRaw = ((refStats.meanY / Math.max(0.05, curStats.meanY)) - 1) * 100;
+      const nextExp = Math.max(-55, Math.min(55, Math.round(expRaw)));
+      const conRaw = ((refStats.stdY / Math.max(0.04, curStats.stdY)) - 1) * 70;
+      const nextCon = Math.max(-45, Math.min(45, Math.round(conRaw)));
+      const satRaw = curStats.meanSat > 0.03
+        ? ((refStats.meanSat / curStats.meanSat) - 1) * 65
+        : 0;
+      const nextSat = Math.max(-45, Math.min(45, Math.round(satRaw)));
+      const refR = refStats.meanR / Math.max(0.04, refStats.meanY);
+      const refG = refStats.meanG / Math.max(0.04, refStats.meanY);
+      const refB = refStats.meanB / Math.max(0.04, refStats.meanY);
+      const curR = curStats.meanR / Math.max(0.04, curStats.meanY);
+      const curG = curStats.meanG / Math.max(0.04, curStats.meanY);
+      const curB = curStats.meanB / Math.max(0.04, curStats.meanY);
+      const rRatio = Math.max(0.5, Math.min(2.0, refR / Math.max(0.08, curR)));
+      const gRatio = Math.max(0.5, Math.min(2.0, refG / Math.max(0.08, curG)));
+      const bRatio = Math.max(0.5, Math.min(2.0, refB / Math.max(0.08, curB)));
+      const nextTemp = Math.max(-65, Math.min(65, Math.round(((rRatio - bRatio) / 0.5) * 100)));
+      const nextTint = Math.max(-55, Math.min(55, Math.round(((1 - gRatio) / 0.22) * 100)));
+
+      pushUndoState();
+      for (const c of neighbors.targetClips) {
+        c.exposure = nextExp;
+        c.brightness = 0;
+        c.contrast = nextCon;
+        c.saturation = nextSat;
+        c.temperature = nextTemp;
+        c.tint = nextTint;
+        c.red = 0;
+        c.green = 0;
+        c.blue = 0;
+        applyLiveColorFilterToActiveSlots(c);
+      }
+      renderColorGradingPanel();
+      syncPreviewAtCurrentFrame();
+      scheduleAutoSave();
+      const refSrc = getSourceById(refClip.sourceId);
+      showToast(`Auto-matched color to ${refLabel}${refSrc ? ` (${refSrc.name})` : ''}`, 'success');
+    } catch (err) {
+      showToast(`Auto-match failed: ${err.message}`, 'error');
+    } finally {
+      state.autoMatchBusy = false;
+      renderColorGradingPanel();
+    }
+  }
 
   function closeSourceContextMenu() {
     if (el.sourceContextMenu) el.sourceContextMenu.classList.add('hidden');
@@ -22444,6 +22714,14 @@
       if (state.sourceContextSourceId && el.sourceContextMenu && !el.sourceContextMenu.contains(e.target)) {
         closeSourceContextMenu();
       }
+      if (
+        state.colorMatchPopoverOpen &&
+        el.colorMatchPopover &&
+        !el.colorMatchPopover.contains(e.target) &&
+        !(el.cgAutoMatchBtn && el.cgAutoMatchBtn.contains(e.target))
+      ) {
+        closeColorMatchPopover();
+      }
       if (state.audioContextClipId && el.audioClipContextMenu && !el.audioClipContextMenu.contains(e.target)) {
         closeAudioClipContextMenu();
       }
@@ -23020,193 +23298,24 @@
       });
     }
 
-    // Auto Color Match to Adjacent Neighbor Clip
-    const sampleClipFrameStats = async (clip, whichBoundary, applyGrade = false) => {
-      const url = buildVideoClipStreamUrl(clip);
-      const vid = document.createElement('video');
-      vid.muted = true;
-      vid.playsInline = true;
-      vid.preload = 'auto';
-      vid.src = url;
-      const inSec = (Number(clip.inFrame) || 0) / FPS;
-      const outSec = Math.max(inSec + 1 / FPS, ((Number(clip.outFrame) || (Number(clip.inFrame) || 0) + 1) - 1) / FPS);
-      let seekSec = inSec;
-      if (whichBoundary === 'end') seekSec = clip.reversed ? inSec : outSec;
-      else if (whichBoundary === 'start') seekSec = clip.reversed ? outSec : inSec;
-      else seekSec = Math.max(inSec, Math.min(outSec, (inSec + outSec) * 0.5));
-      seekSec = mapOrigSecToStreamSec(clip, seekSec);
-      try {
-        await new Promise((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error('Frame load timed out')), 7000);
-          vid.onloadedmetadata = () => {
-            const clamped = Math.max(0, Math.min(Math.max(0, (vid.duration || seekSec) - 0.02), seekSec));
-            vid.onseeked = () => { clearTimeout(timer); resolve(); };
-            vid.onerror = () => { clearTimeout(timer); reject(new Error('Video decode failed')); };
-            if (Math.abs(vid.currentTime - clamped) < 0.005) {
-              if (vid.readyState >= 2) {
-                clearTimeout(timer);
-                resolve();
-              } else {
-                vid.onloadeddata = () => { clearTimeout(timer); resolve(); };
-              }
-            } else {
-              vid.currentTime = clamped;
-            }
-          };
-          vid.onerror = () => { clearTimeout(timer); reject(new Error('Video load failed')); };
-        });
-        const w = 160;
-        const h = 90;
-        const cvs = document.createElement('canvas');
-        cvs.width = w;
-        cvs.height = h;
-        const ctx = cvs.getContext('2d');
-        ctx.drawImage(vid, 0, 0, w, h);
-        const img = ctx.getImageData(0, 0, w, h).data;
-        const g = applyGrade ? normalizeClipColorFields(clip) : COLOR_GRADE_DEFAULTS;
-        const expGain = Math.max(0.05, 1 + g.exposure / 100);
-        const conGain = Math.max(0, 1 + g.contrast / 100);
-        const satGain = Math.max(0, 1 + g.saturation / 100);
-        const temp = g.temperature / 100;
-        const tn = g.tint / 100;
-        const wbR = Math.max(0.2, Math.min(2.0, 1 + temp * 0.25 + tn * 0.12));
-        const wbG = Math.max(0.2, Math.min(2.0, 1 - tn * 0.22));
-        const wbB = Math.max(0.2, Math.min(2.0, 1 - temp * 0.25 + tn * 0.12));
-        const rGain = Math.max(0, (1 + g.red / 100) * wbR);
-        const gGain = Math.max(0, (1 + g.green / 100) * wbG);
-        const bGain = Math.max(0, (1 + g.blue / 100) * wbB);
-        const x0 = Math.floor(w * 0.08);
-        const x1 = Math.ceil(w * 0.92);
-        const y0 = Math.floor(h * 0.08);
-        const y1 = Math.ceil(h * 0.92);
-        let sumR = 0; let sumG = 0; let sumB = 0;
-        let sumY = 0; let sumY2 = 0; let sumSat = 0; let count = 0;
-        for (let y = y0; y < y1; y += 1) {
-          for (let x = x0; x < x1; x += 1) {
-            const p = (y * w + x) * 4;
-            let r = img[p] / 255;
-            let gr = img[p + 1] / 255;
-            let b = img[p + 2] / 255;
-            if (applyGrade) {
-              r = Math.max(0, Math.min(1, ((r * expGain - 0.5) * conGain + 0.5) * rGain));
-              gr = Math.max(0, Math.min(1, ((gr * expGain - 0.5) * conGain + 0.5) * gGain));
-              b = Math.max(0, Math.min(1, ((b * expGain - 0.5) * conGain + 0.5) * bGain));
-              const lm0 = 0.2126 * r + 0.7152 * gr + 0.0722 * b;
-              r = Math.max(0, Math.min(1, lm0 + (r - lm0) * satGain));
-              gr = Math.max(0, Math.min(1, lm0 + (gr - lm0) * satGain));
-              b = Math.max(0, Math.min(1, lm0 + (b - lm0) * satGain));
-            }
-            const luma = 0.2126 * r + 0.7152 * gr + 0.0722 * b;
-            if (luma <= 0.015) continue;
-            const mx = Math.max(r, gr, b);
-            const mn = Math.min(r, gr, b);
-            const sat = mx > 0.001 ? (mx - mn) / mx : 0;
-            sumR += r; sumG += gr; sumB += b;
-            sumY += luma; sumY2 += luma * luma; sumSat += sat;
-            count += 1;
-          }
-        }
-        if (count === 0) return { meanR: 0.5, meanG: 0.5, meanB: 0.5, meanY: 0.5, stdY: 0.2, meanSat: 0 };
-        const meanY = sumY / count;
-        return {
-          meanR: sumR / count,
-          meanG: sumG / count,
-          meanB: sumB / count,
-          meanY,
-          stdY: Math.sqrt(Math.max(0.0001, sumY2 / count - meanY * meanY)),
-          meanSat: sumSat / count,
-        };
-      } finally {
-        vid.pause();
-        vid.removeAttribute('src');
-        vid.load();
-      }
-    };
 
     if (el.cgAutoMatchBtn) {
-      el.cgAutoMatchBtn.addEventListener('click', async () => {
+      el.cgAutoMatchBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
         if (state.autoMatchBusy || !state.project) return;
-        const target = getColorGradeTargetClip();
-        if (!target || !target.clip) return;
-        const t1 = state.project.tracks?.track1 || [];
-        const targetClips = Array.isArray(target.clips) && target.clips.length > 0 ? target.clips : [target.clip];
-        const targetIds = new Set(targetClips.map((c) => c.id));
-        const firstIdx = t1.findIndex((c) => targetIds.has(c.id));
-        const lastIdx = (() => {
-          let idx = firstIdx;
-          for (let i = firstIdx; i < t1.length; i += 1) if (targetIds.has(t1[i].id)) idx = i;
-          return idx;
-        })();
-        let refClip = null;
-        let refLabel = 'previous clip';
-        let refBoundary = 'end';
-        let curBoundary = 'start';
-        if (firstIdx > 0) {
-          refClip = t1[firstIdx - 1];
-          refLabel = 'previous clip';
-          refBoundary = 'end';
-          curBoundary = 'start';
-        } else if (lastIdx >= 0 && lastIdx < t1.length - 1) {
-          refClip = t1[lastIdx + 1];
-          refLabel = 'next clip';
-          refBoundary = 'start';
-          curBoundary = 'end';
-        }
-        if (!refClip) {
-          showToast('Add at least 2 video clips to auto-match color.', 'warn');
-          return;
-        }
-        state.autoMatchBusy = true;
-        renderColorGradingPanel();
-        try {
-          const [refStats, curStats] = await Promise.all([
-            sampleClipFrameStats(refClip, refBoundary, true),
-            sampleClipFrameStats(target.clip, curBoundary, false),
-          ]);
-          const expRaw = ((refStats.meanY / Math.max(0.05, curStats.meanY)) - 1) * 100;
-          const nextExp = Math.max(-55, Math.min(55, Math.round(expRaw)));
-          const conRaw = ((refStats.stdY / Math.max(0.04, curStats.stdY)) - 1) * 70;
-          const nextCon = Math.max(-45, Math.min(45, Math.round(conRaw)));
-          const satRaw = curStats.meanSat > 0.03
-            ? ((refStats.meanSat / curStats.meanSat) - 1) * 65
-            : 0;
-          const nextSat = Math.max(-45, Math.min(45, Math.round(satRaw)));
-          const refR = refStats.meanR / Math.max(0.04, refStats.meanY);
-          const refG = refStats.meanG / Math.max(0.04, refStats.meanY);
-          const refB = refStats.meanB / Math.max(0.04, refStats.meanY);
-          const curR = curStats.meanR / Math.max(0.04, curStats.meanY);
-          const curG = curStats.meanG / Math.max(0.04, curStats.meanY);
-          const curB = curStats.meanB / Math.max(0.04, curStats.meanY);
-          const rRatio = Math.max(0.5, Math.min(2.0, refR / Math.max(0.08, curR)));
-          const gRatio = Math.max(0.5, Math.min(2.0, refG / Math.max(0.08, curG)));
-          const bRatio = Math.max(0.5, Math.min(2.0, refB / Math.max(0.08, curB)));
-          const nextTemp = Math.max(-65, Math.min(65, Math.round(((rRatio - bRatio) / 0.5) * 100)));
-          const nextTint = Math.max(-55, Math.min(55, Math.round(((1 - gRatio) / 0.22) * 100)));
-
-          pushUndoState();
-          for (const c of targetClips) {
-            c.exposure = nextExp;
-            c.brightness = 0;
-            c.contrast = nextCon;
-            c.saturation = nextSat;
-            c.temperature = nextTemp;
-            c.tint = nextTint;
-            c.red = 0;
-            c.green = 0;
-            c.blue = 0;
-            applyLiveColorFilterToActiveSlots(c);
-          }
-          renderColorGradingPanel();
-          syncPreviewAtCurrentFrame();
-          scheduleAutoSave();
-          const refSrc = getSourceById(refClip.sourceId);
-          showToast(`Auto-matched color to ${refLabel}${refSrc ? ` (${refSrc.name})` : ''}`, 'success');
-        } catch (err) {
-          showToast(`Auto-match failed: ${err.message}`, 'error');
-        } finally {
-          state.autoMatchBusy = false;
-          renderColorGradingPanel();
-        }
+        openColorMatchPopover();
+      });
+    }
+    if (el.cgMatchPrevBtn) {
+      el.cgMatchPrevBtn.addEventListener('click', () => {
+        closeColorMatchPopover();
+        runAutoColorMatch('prev');
+      });
+    }
+    if (el.cgMatchNextBtn) {
+      el.cgMatchNextBtn.addEventListener('click', () => {
+        closeColorMatchPopover();
+        runAutoColorMatch('next');
       });
     }
 
@@ -23774,7 +23883,7 @@
         closeLutDeleteConfirmPopover();
         return;
       }
-      if (e.key === 'Escape' && (state.a0MenuOpen || state.fxMenuOpen || state.textMenuOpen || state.interpQueueOpen || state.tagPopoverProjectId || state.videoContextClipId || state.sourceContextSourceId || state.audioContextClipId || state.fxContextFilterId || state.activeTextContextId)) {
+      if (e.key === 'Escape' && (state.a0MenuOpen || state.fxMenuOpen || state.textMenuOpen || state.interpQueueOpen || state.tagPopoverProjectId || state.videoContextClipId || state.sourceContextSourceId || state.colorMatchPopoverOpen || state.audioContextClipId || state.fxContextFilterId || state.activeTextContextId)) {
         closeA0MenuPopover();
         closeFxMenuPopover();
         closeTextMenuPopover();
@@ -23782,6 +23891,7 @@
         closeProjectTagPopover();
         closeVideoClipContextMenu();
         closeSourceContextMenu();
+        closeColorMatchPopover();
         closeAudioClipContextMenu();
         closeFxClipContextMenu();
         closeTextClipContextMenu();

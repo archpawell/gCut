@@ -1,11 +1,21 @@
 {
-  "version": "1.15.1",
+  "version": "1.15.2",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.15.2",
+      "type": "tiny",
+      "date": "2026-12-26",
+      "title": "Color Panel Match Previous / Next Pop-up",
+      "changes": [
+        "Clicking Match in the Color panel now opens a compact app-styled pop-up with Previous and Next options showing each adjacent clip name",
+        "Automatically disables Previous on the first video clip in the timeline and Next on the last video clip, matching the clip's start boundary to the previous clip's end or its end boundary to the next clip's start"
+      ]
+    },
     {
       "version": "1.15.1",
       "type": "tiny",

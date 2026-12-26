@@ -12,7 +12,7 @@
     rel="stylesheet"
   />
   <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261222f" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=20261226b" />
+  <link rel="stylesheet" href="/styles.css?v=20261226d" />
 </head>
 <body>
   <!-- Startup Loading Splash (#8) -->
@@ -40,7 +40,7 @@
           <img id="brandLogoImg" src="/LOGO_B.png?v=20261224a" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.15.1</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.15.2</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -306,7 +306,7 @@
                 <span class="material-symbols-rounded">library_add</span>
                 <span>Paste</span>
               </button>
-              <button id="cgAutoMatchBtn" type="button" class="btn btn-outlined btn-xs cg-action-btn" title="Auto-match color to adjacent clip" disabled>
+              <button id="cgAutoMatchBtn" type="button" class="btn btn-outlined btn-xs cg-action-btn" title="Auto-match color to previous or next clip" disabled>
                 <span class="material-symbols-rounded">auto_fix_high</span>
                 <span>Match</span>
               </button>
@@ -2099,6 +2099,25 @@
     </button>
   </div>
 
+  <!-- Color Panel Match Popover (Previous / Next) -->
+  <div id="colorMatchPopover" class="clip-context-menu color-match-popover hidden" role="menu" aria-label="Match Color To Adjacent Clip">
+    <div class="fx-menu-header">Match Color To</div>
+    <button id="cgMatchPrevBtn" type="button" class="context-menu-btn" role="menuitem">
+      <span class="material-symbols-rounded">arrow_back</span>
+      <span class="cg-match-opt-text">
+        <span>Previous</span>
+        <small id="cgMatchPrevSub" class="cg-match-opt-sub"></small>
+      </span>
+    </button>
+    <button id="cgMatchNextBtn" type="button" class="context-menu-btn" role="menuitem">
+      <span class="material-symbols-rounded">arrow_forward</span>
+      <span class="cg-match-opt-text">
+        <span>Next</span>
+        <small id="cgMatchNextSub" class="cg-match-opt-sub"></small>
+      </span>
+    </button>
+  </div>
+
   <!-- Source In-Use Video Right-Click Context Menu -->
   <div id="sourceContextMenu" class="clip-context-menu hidden" role="menu" aria-label="In-Use Video Source Options">
     <div id="sourceCtxHeader" class="fx-menu-header">Video Source</div>
@@ -3012,6 +3031,6 @@
   </div>
 
   <script src="/text-renderer.js?v=20261224a"></script>
-  <script src="/app.js?v=20261226c"></script>
+  <script src="/app.js?v=20261226d"></script>
 </body>
 </html>

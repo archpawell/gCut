@@ -8154,3 +8154,26 @@ body.is-fullscreen .text-inspector-panel {
   color: #7B1FA2;
   border-color: rgba(147, 52, 230, 0.35);
 }
+
+/* Color Panel Match Popover (v1.15.2) */
+.color-match-popover {
+  min-width: 192px;
+  max-width: 248px;
+}
+
+.cg-match-opt-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  line-height: 1.2;
+}
+
+.cg-match-opt-sub {
+  font-size: 10px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 1px;
+}
