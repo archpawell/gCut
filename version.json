@@ -1,11 +1,23 @@
 {
-  "version": "1.15.2",
+  "version": "1.16.0",
   "scheme": {
     "tiny": "+0.0.1",
     "minor": "+0.1.0",
     "major": "+1.0.0"
   },
   "changelog": [
+    {
+      "version": "1.16.0",
+      "type": "minor",
+      "date": "2026-12-26",
+      "title": "2K + RIFE 48 Coexistence & Video Version Switcher",
+      "changes": [
+        "Variant-namespaced 48 fps and reversed cache files so running RIFE 48 (or FFmpeg 48) on a 2K upscaled or downscaled video generates a fresh 2K 48 fps cache even when the original clip was already pre-processed to 48 fps RIFE before upscaling",
+        "Preserved all original base files and their 48 fps RIFE/FFmpeg caches across 2K upscale/downscale operations instead of deleting them, with automatic migration for existing 2K sources",
+        "Added a 'Versions in Project' switcher at the top of BOTH the Sources list right-click menu and the Track 1 timeline clip right-click menu to 1-click switch between every existing version (e.g. 2K MetalFX 48p RIFE, 2K 24p, Original 48p RIFE, Original 48p FFmpeg, Original 24p)",
+        "Protected all saved base versions and variant caches from Clean Unused Files and added stream URL cache-busting by active version for instant preview reload"
+      ]
+    },
     {
       "version": "1.15.2",
       "type": "tiny",

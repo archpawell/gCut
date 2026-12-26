@@ -2276,7 +2276,7 @@ function checkProject48ExportReadiness(project, pathsObj) {
     if (activeKeys.has(pairKey)) {
       convertingPairs.add(pairKey);
     } else {
-      const cache48 = getSource48CachePath(pathsObj, clip.sourceId, clipEng);
+      const cache48 = getSource48CachePath(pathsObj, clip.sourceId, clipEng, src);
       if (!(fs.existsSync(cache48) && fs.statSync(cache48).size > 0)) {
         unconvertedPairs.add(pairKey);
       }
@@ -2317,12 +2317,44 @@ function checkProject48ExportReadiness(project, pathsObj) {
   };
 }
 
-function getSource48CacheFilename(sourceId, engine) {
-  return `${sourceId}_48fps_${normalizeInterpolationEngine(engine)}.mp4`;
+const SCALE2K_ENGINE_LABELS = {
+  realesrgan: 'Real-ESRGAN',
+  realcugan: 'Real-CUGAN',
+  waifu2x: 'Waifu2x',
+  mpv_shaders: 'mpv Shaders',
+  apple_metalfx: 'MetalFX',
+  ffmpeg: 'FFmpeg',
+};
+
+function sanitizeVariantId(raw) {
+  const s = String(raw || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!s || s.toLowerCase() === 'original') return 'original';
+  return s.slice(0, 32);
 }
 
-function getSource48CachePath(pathsObj, sourceId, engine) {
-  return path.join(pathsObj.cacheDir, getSource48CacheFilename(sourceId, engine));
+function getSourceActiveVersionId(source) {
+  if (source && typeof source === 'object') {
+    return sanitizeVariantId(source.activeVersionId || 'original');
+  }
+  if (typeof source === 'string' && source.trim()) {
+    return sanitizeVariantId(source);
+  }
+  return 'original';
+}
+
+function getSourceVariantCachePrefix(sourceId, variantOrSource = null) {
+  const vid = getSourceActiveVersionId(variantOrSource);
+  if (vid === 'original') return sourceId;
+  return `${sourceId}_v_${vid}`;
+}
+
+function getSource48CacheFilename(sourceId, engine, variantOrSource = null) {
+  const prefix = getSourceVariantCachePrefix(sourceId, variantOrSource);
+  return `${prefix}_48fps_${normalizeInterpolationEngine(engine)}.mp4`;
+}
+
+function getSource48CachePath(pathsObj, sourceId, engine, variantOrSource = null) {
+  return path.join(pathsObj.cacheDir, getSource48CacheFilename(sourceId, engine, variantOrSource));
 }
 
 function getSourceRevCacheKey(variant = 'orig', engine = null) {
@@ -2332,21 +2364,193 @@ function getSourceRevCacheKey(variant = 'orig', engine = null) {
   return 'orig';
 }
 
-function getSourceRevCacheFilename(sourceId, variant = 'orig', engine = null) {
+function getSourceRevCacheFilename(sourceId, variant = 'orig', engine = null, variantOrSource = null) {
+  const prefix = getSourceVariantCachePrefix(sourceId, variantOrSource);
   if (String(variant || '').trim().toLowerCase() === '48') {
-    return `${sourceId}_rev_48_${normalizeInterpolationEngine(engine)}.mp4`;
+    return `${prefix}_rev_48_${normalizeInterpolationEngine(engine)}.mp4`;
   }
-  return `${sourceId}_rev_orig.mp4`;
+  return `${prefix}_rev_orig.mp4`;
 }
 
-function getSourceRevCachePath(pathsObj, sourceId, variant = 'orig', engine = null) {
-  return path.join(pathsObj.cacheDir, getSourceRevCacheFilename(sourceId, variant, engine));
+function getSourceRevCachePath(pathsObj, sourceId, variant = 'orig', engine = null, variantOrSource = null) {
+  return path.join(pathsObj.cacheDir, getSourceRevCacheFilename(sourceId, variant, engine, variantOrSource));
+}
+
+function formatScale2kVersionLabel(mode, engine) {
+  if (String(mode || '').trim().toLowerCase() === 'downscale') return '2K Downscale';
+  const engKey = String(engine || 'ffmpeg').trim().toLowerCase();
+  return `2K ${SCALE2K_ENGINE_LABELS[engKey] || engKey}`;
+}
+
+function normalizeSourceVersions(source, pathsObj = null, projId = null) {
+  if (!source || typeof source !== 'object' || source.mediaType !== 'video') return source;
+  const sid = String(source.id || '').trim();
+  const rawBvs = Array.isArray(source.baseVersions) ? source.baseVersions : [];
+  const bvs = [];
+  const seenIds = new Set();
+  for (const item of rawBvs) {
+    if (!item || typeof item !== 'object' || !item.path) continue;
+    const vid = sanitizeVariantId(item.id || 'original');
+    if (seenIds.has(vid)) continue;
+    seenIds.add(vid);
+    let kind = String(item.kind || (vid === 'original' ? 'original' : 'upscale')).trim().toLowerCase();
+    if (!['original', 'upscale', 'downscale'].includes(kind)) {
+      kind = vid === 'original' ? 'original' : 'upscale';
+    }
+    const eng = kind === 'original' ? null : String(item.engine || 'ffmpeg').trim().toLowerCase();
+    const label = String(item.label || (kind === 'original' ? 'Original' : formatScale2kVersionLabel(kind, eng))).trim();
+    bvs.push({
+      id: vid,
+      kind,
+      label,
+      engine: eng,
+      path: String(item.path),
+      width: Math.max(0, Math.round(Number(item.width ?? source.width ?? 0) || 0)),
+      height: Math.max(0, Math.round(Number(item.height ?? source.height ?? 0) || 0)),
+      size: Math.max(0, Math.round(Number(item.size || 0) || 0)),
+      storageType: item.storageType === 'copied' ? 'copied' : 'linked',
+      origin: item.origin === 'copied' ? 'copied' : 'linked',
+      sourceFps: Number(item.sourceFps ?? source.sourceFps ?? 24) || 24,
+      createdAt: item.createdAt || source.addedAt || new Date().toISOString(),
+    });
+  }
+
+  let activeId = 'original';
+  if (bvs.length === 0) {
+    const s2k = source.scaled2k && typeof source.scaled2k === 'object' ? source.scaled2k : null;
+    const curPath = String(source.path || '').trim();
+    const origPath = String(s2k?.origPath || '').trim();
+    if (s2k && origPath && curPath && path.resolve(origPath) !== path.resolve(curPath)) {
+      let origSz = 0;
+      try { if (fs.existsSync(origPath)) origSz = fs.statSync(origPath).size; } catch {}
+      bvs.push({
+        id: 'original',
+        kind: 'original',
+        label: 'Original',
+        engine: null,
+        path: origPath,
+        width: Math.max(0, Math.round(Number(s2k.origWidth ?? source.width ?? 0) || 0)),
+        height: Math.max(0, Math.round(Number(s2k.origHeight ?? source.height ?? 0) || 0)),
+        size: origSz,
+        storageType: 'linked',
+        origin: 'linked',
+        sourceFps: Number(source.sourceFps || 24) || 24,
+        createdAt: source.addedAt || new Date().toISOString(),
+      });
+      const detId = `2k_${crypto.createHash('sha1').update(path.basename(curPath)).digest('hex').slice(0, 6)}`;
+      const mode = s2k.mode === 'downscale' ? 'downscale' : 'upscale';
+      const eng = String(s2k.engine || 'ffmpeg').trim().toLowerCase();
+      bvs.push({
+        id: detId,
+        kind: mode,
+        label: formatScale2kVersionLabel(mode, eng),
+        engine: eng,
+        path: curPath,
+        width: Math.max(0, Math.round(Number(source.width || 0) || 0)),
+        height: Math.max(0, Math.round(Number(source.height || 0) || 0)),
+        size: Math.max(0, Math.round(Number(source.size || 0) || 0)),
+        storageType: source.storageType === 'copied' ? 'copied' : 'linked',
+        origin: source.origin === 'copied' ? 'copied' : 'linked',
+        sourceFps: Number(source.sourceFps || 24) || 24,
+        createdAt: s2k.createdAt || new Date().toISOString(),
+      });
+      activeId = detId;
+    } else if (curPath) {
+      bvs.push({
+        id: 'original',
+        kind: 'original',
+        label: 'Original',
+        engine: null,
+        path: curPath,
+        width: Math.max(0, Math.round(Number(source.width || 0) || 0)),
+        height: Math.max(0, Math.round(Number(source.height || 0) || 0)),
+        size: Math.max(0, Math.round(Number(source.size || 0) || 0)),
+        storageType: source.storageType === 'copied' ? 'copied' : 'linked',
+        origin: source.origin === 'copied' ? 'copied' : 'linked',
+        sourceFps: Number(source.sourceFps || 24) || 24,
+        createdAt: source.addedAt || new Date().toISOString(),
+      });
+      activeId = 'original';
+    }
+  } else {
+    const rawActive = sanitizeVariantId(source.activeVersionId || '');
+    if (bvs.some((bv) => bv.id === rawActive)) {
+      activeId = rawActive;
+    } else {
+      const curAbs = source.path ? path.resolve(String(source.path)) : '';
+      const matched = bvs.find((bv) => curAbs && path.resolve(String(bv.path)) === curAbs);
+      if (matched) activeId = matched.id;
+      else if (bvs.some((bv) => bv.id === 'original')) activeId = 'original';
+      else activeId = bvs[0].id;
+    }
+  }
+
+  source.baseVersions = bvs;
+  source.activeVersionId = activeId;
+
+  const avail = [];
+  if (pathsObj && sid) {
+    const nonOrig = bvs
+      .filter((bv) => bv.id !== 'original')
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    const origList = bvs.filter((bv) => bv.id === 'original');
+    for (const bv of [...nonOrig, ...origList]) {
+      const bpath = String(bv.path || '');
+      let bsz = 0;
+      try { if (bpath && fs.existsSync(bpath)) bsz = fs.statSync(bpath).size; } catch { bsz = 0; }
+      if (bsz <= 0) continue;
+      const w = Math.max(0, Math.round(Number(bv.width || source.width || 0) || 0));
+      const h = Math.max(0, Math.round(Number(bv.height || source.height || 0) || 0));
+      const resStr = w > 0 && h > 0 ? `${w}×${h}` : 'Video';
+      const baseFps = Math.max(1, Math.round(Number(bv.sourceFps || source.sourceFps || 24) || 24));
+      for (const [eng, engLabel] of [['rife', '48p RIFE'], ['ffmpeg', '48p FFmpeg']]) {
+        const c48Fn = getSource48CacheFilename(sid, eng, bv.id);
+        const c48Path = path.join(pathsObj.cacheDir, c48Fn);
+        let c48Sz = 0;
+        try { if (fs.existsSync(c48Path)) c48Sz = fs.statSync(c48Path).size; } catch { c48Sz = 0; }
+        if (c48Sz > 0) {
+          avail.push({
+            versionKey: `${bv.id}:48:${eng}`,
+            baseVersionId: bv.id,
+            baseLabel: bv.label,
+            kind: bv.kind,
+            engine: eng,
+            scaleEngine: bv.engine || null,
+            fpsMode: '48',
+            fpsLabel: engLabel,
+            resolution: resStr,
+            width: w,
+            height: h,
+            size: c48Sz,
+            cacheFile: c48Fn,
+          });
+        }
+      }
+      avail.push({
+        versionKey: `${bv.id}:base`,
+        baseVersionId: bv.id,
+        baseLabel: bv.label,
+        kind: bv.kind,
+        engine: null,
+        scaleEngine: bv.engine || null,
+        fpsMode: 'base',
+        fpsLabel: `${baseFps}p`,
+        resolution: resStr,
+        width: w,
+        height: h,
+        size: bsz,
+      });
+    }
+  }
+  source.availableVersions = avail;
+  return source;
 }
 
 function normalizeSourceReversedCache(source, pathsObj = null, projId = null) {
   if (!source || typeof source !== 'object') return source;
   const sid = String(source.id || '').trim();
   const pid = projId || (pathsObj ? pathsObj.id : '');
+  const vid = getSourceActiveVersionId(source);
   const rawMap = source.reversedCache && typeof source.reversedCache === 'object' ? source.reversedCache : {};
   const revMap = {};
   const specs = [
@@ -2356,21 +2560,13 @@ function normalizeSourceReversedCache(source, pathsObj = null, projId = null) {
   ];
   for (const [cacheKey, variant, eng] of specs) {
     const entry = rawMap[cacheKey] && typeof rawMap[cacheKey] === 'object' ? rawMap[cacheKey] : null;
-    let cacheFile = entry && entry.cacheFile ? path.basename(String(entry.cacheFile).trim()) : '';
-    if (!cacheFile && sid) cacheFile = getSourceRevCacheFilename(sid, variant, eng);
+    const expectedCf = sid ? getSourceRevCacheFilename(sid, variant, eng, vid) : '';
+    const cacheFile = expectedCf;
     let valid = false;
     if (pathsObj && cacheFile) {
-      let fullPath = path.join(pathsObj.cacheDir, cacheFile);
-      if ((!fs.existsSync(fullPath) || fs.statSync(fullPath).size <= 0) && sid) {
-        const stdCf = getSourceRevCacheFilename(sid, variant, eng);
-        const stdPath = path.join(pathsObj.cacheDir, stdCf);
-        if (fs.existsSync(stdPath) && fs.statSync(stdPath).size > 0) {
-          cacheFile = stdCf;
-          fullPath = stdPath;
-        }
-      }
+      const fullPath = path.join(pathsObj.cacheDir, cacheFile);
       try { valid = fs.existsSync(fullPath) && fs.statSync(fullPath).size > 0; } catch { valid = false; }
-    } else if (entry && cacheFile) {
+    } else if (entry && entry.cacheFile && path.basename(String(entry.cacheFile)) === expectedCf) {
       valid = true;
     }
     if (valid) {
@@ -2378,8 +2574,8 @@ function normalizeSourceReversedCache(source, pathsObj = null, projId = null) {
       let streamUrl = entry ? entry.streamUrl : null;
       if (pid && sid) {
         streamUrl = variant === '48' && eng
-          ? `/api/projects/${encodeURIComponent(pid)}/stream/${encodeURIComponent(sid)}?variant=rev48&engine=${eng}&r=${encodeURIComponent(String(createdAt))}`
-          : `/api/projects/${encodeURIComponent(pid)}/stream/${encodeURIComponent(sid)}?variant=rev&r=${encodeURIComponent(String(createdAt))}`;
+          ? `/api/projects/${encodeURIComponent(pid)}/stream/${encodeURIComponent(sid)}?variant=rev48&engine=${eng}&v=${encodeURIComponent(vid)}&r=${encodeURIComponent(String(createdAt))}`
+          : `/api/projects/${encodeURIComponent(pid)}/stream/${encodeURIComponent(sid)}?variant=rev&v=${encodeURIComponent(vid)}&r=${encodeURIComponent(String(createdAt))}`;
       }
       const rec = { variant, engine: eng, cacheKey, cacheFile, streamUrl, createdAt };
       if (entry) {
@@ -2402,6 +2598,7 @@ function normalizeSourceInterpolated48(source, pathsObj = null, projId = null) {
   if (!source || typeof source !== 'object') return source;
   const sid = String(source.id || '').trim();
   const pid = projId || (pathsObj ? pathsObj.id : '');
+  const vid = getSourceActiveVersionId(source);
   const rawMap =
     source.interpolated48Engines && typeof source.interpolated48Engines === 'object'
       ? source.interpolated48Engines
@@ -2414,26 +2611,18 @@ function normalizeSourceInterpolated48(source, pathsObj = null, projId = null) {
     if (!entry && meta && normalizeInterpolationEngine(meta.engine) === eng) {
       entry = meta;
     }
-    let cacheFile = entry && entry.cacheFile ? path.basename(String(entry.cacheFile).trim()) : '';
-    if (!cacheFile && sid) cacheFile = getSource48CacheFilename(sid, eng);
+    const expectedCf = sid ? getSource48CacheFilename(sid, eng, vid) : '';
+    const cacheFile = expectedCf;
     let valid = false;
     if (pathsObj && cacheFile) {
-      let fullPath = path.join(pathsObj.cacheDir, cacheFile);
-      if (!(fs.existsSync(fullPath) && fs.statSync(fullPath).size > 0) && sid) {
-        const stdCf = getSource48CacheFilename(sid, eng);
-        const stdPath = path.join(pathsObj.cacheDir, stdCf);
-        if (fs.existsSync(stdPath) && fs.statSync(stdPath).size > 0) {
-          cacheFile = stdCf;
-          fullPath = stdPath;
-        }
-      }
-      valid = fs.existsSync(fullPath) && fs.statSync(fullPath).size > 0;
-    } else if (entry && cacheFile) {
+      const fullPath = path.join(pathsObj.cacheDir, cacheFile);
+      try { valid = fs.existsSync(fullPath) && fs.statSync(fullPath).size > 0; } catch { valid = false; }
+    } else if (entry && entry.cacheFile && path.basename(String(entry.cacheFile)) === expectedCf) {
       valid = true;
     }
     if (valid) {
       const streamUrl = pid && sid
-        ? `/api/projects/${encodeURIComponent(pid)}/stream/${encodeURIComponent(sid)}?variant=48&engine=${eng}`
+        ? `/api/projects/${encodeURIComponent(pid)}/stream/${encodeURIComponent(sid)}?variant=48&engine=${eng}&v=${encodeURIComponent(vid)}`
         : entry?.streamUrl || null;
       enginesMap[eng] = {
         engine: eng,
@@ -2466,6 +2655,7 @@ function verifyProjectSources(project, pathsObj = null) {
     if (!src || typeof src !== 'object') continue;
     src.missing = !src.path || !fs.existsSync(src.path);
     if (pathsObj) {
+      normalizeSourceVersions(src, pathsObj, projId);
       normalizeSourceInterpolated48(src, pathsObj, projId);
       normalizeSourceReversedCache(src, pathsObj, projId);
     }
@@ -5620,46 +5810,35 @@ app.put('/api/projects/:id', (req, res) => {
             const baseSrc = existingSourcesById.get(s.id);
             const next = {
               ...s,
-              // Always preserve server-authoritative disk path & storageType
+              // Always preserve server-authoritative disk path, dimensions & version registry
               path: baseSrc.path,
               storageType: baseSrc.storageType,
+              origin: baseSrc.origin,
+              ...(baseSrc.width !== undefined ? { width: baseSrc.width } : {}),
+              ...(baseSrc.height !== undefined ? { height: baseSrc.height } : {}),
+              ...(baseSrc.size !== undefined ? { size: baseSrc.size } : {}),
+              ...(baseSrc.activeVersionId ? { activeVersionId: baseSrc.activeVersionId } : {}),
+              ...(Array.isArray(baseSrc.baseVersions) ? { baseVersions: JSON.parse(JSON.stringify(baseSrc.baseVersions)) } : {}),
             };
-            if (!next.interpolated48 && existingInterpById.has(next.id)) {
+            if (existingInterpById.has(next.id)) {
               next.interpolated48 = { ...existingInterpById.get(next.id) };
-            }
-            if (next.interpolated48 && typeof next.interpolated48 === 'object' && next.interpolated48.cacheFile) {
-              next.interpolated48 = {
-                ...next.interpolated48,
-                cacheFile: path.basename(String(next.interpolated48.cacheFile)),
-              };
+            } else {
+              delete next.interpolated48;
             }
             if (existingInterpEnginesById.has(next.id)) {
-              const nextMap = { ...existingInterpEnginesById.get(next.id) };
-              if (next.interpolated48Engines && typeof next.interpolated48Engines === 'object') {
-                for (const [engK, engV] of Object.entries(next.interpolated48Engines)) {
-                  if (ALLOWED_INTERP_ENGINES.has(engK) && engV && typeof engV === 'object') {
-                    nextMap[engK] = {
-                      ...engV,
-                      ...(engV.cacheFile ? { cacheFile: path.basename(String(engV.cacheFile)) } : {}),
-                    };
-                  }
-                }
-              }
-              next.interpolated48Engines = nextMap;
+              next.interpolated48Engines = JSON.parse(JSON.stringify(existingInterpEnginesById.get(next.id)));
+            } else {
+              next.interpolated48Engines = {};
             }
-            if (existingRevById.has(next.id) || (next.reversedCache && typeof next.reversedCache === 'object')) {
-              const nextRev = { ...(existingRevById.get(next.id) || {}) };
-              if (next.reversedCache && typeof next.reversedCache === 'object') {
-                for (const [rk, rv] of Object.entries(next.reversedCache)) {
-                  if ((rk === 'orig' || rk === '48_ffmpeg' || rk === '48_rife') && rv && typeof rv === 'object') {
-                    nextRev[rk] = { ...rv, ...(rv.cacheFile ? { cacheFile: path.basename(String(rv.cacheFile)) } : {}) };
-                  }
-                }
-              }
-              next.reversedCache = nextRev;
+            if (existingRevById.has(next.id)) {
+              next.reversedCache = JSON.parse(JSON.stringify(existingRevById.get(next.id)));
+            } else {
+              next.reversedCache = {};
             }
             if (existingScaled2kById.has(next.id)) {
               next.scaled2k = { ...existingScaled2kById.get(next.id) };
+            } else {
+              delete next.scaled2k;
             }
             return next;
           })
@@ -5888,8 +6067,18 @@ function analyzeProjectCleanTargets(pathsObj, project) {
   const sourcesList = Array.isArray(project.sources) ? project.sources : [];
   const usedDiskPaths = new Set();
   for (const s of sourcesList) {
-    if (s && s.id && usedIds.has(s.id) && s.path) {
-      try { usedDiskPaths.add(fs.realpathSync(String(s.path))); } catch {}
+    if (s && s.id && usedIds.has(s.id)) {
+      if (s.path) {
+        try { usedDiskPaths.add(fs.realpathSync(String(s.path))); } catch {}
+      }
+      for (const bv of (Array.isArray(s.baseVersions) ? s.baseVersions : [])) {
+        if (bv && bv.path) {
+          try { usedDiskPaths.add(fs.realpathSync(String(bv.path))); } catch {}
+        }
+      }
+      if (s.scaled2k && typeof s.scaled2k === 'object' && s.scaled2k.origPath) {
+        try { usedDiskPaths.add(fs.realpathSync(String(s.scaled2k.origPath))); } catch {}
+      }
     }
   }
   const filesToDeleteMap = new Map();
@@ -5975,7 +6164,7 @@ function analyzeProjectCleanTargets(pathsObj, project) {
     if (bh) activeBridgeHashes.add(bh);
   }
   const reBridge = /^bridge_([0-9a-fA-F]{8,64})(?:\.mp4|_preview\.jpg|\.json)$/;
-  const reSrcCache = /^(src_[a-zA-Z0-9_-]+?)(?:_rev_|_48fps_|_thumb|_peaks|\.)/;
+  const reSrcCache = /^(src_[a-zA-Z0-9_-]+?)(?:_v_|_rev_|_48fps_|_thumb|_peaks|\.)/;
   if (fs.existsSync(pathsObj.cacheDir)) {
     for (const fname of fs.readdirSync(pathsObj.cacheDir).sort()) {
       if (fname === '.DS_Store' || fname.startsWith('._')) continue;
@@ -6833,7 +7022,11 @@ app.post('/api/projects/:id/sources/:sourceId/relink', async (req, res) => {
     if (fs.existsSync(pathsObj.cacheDir) && req.params.sourceId) {
       try {
         for (const entry of fs.readdirSync(pathsObj.cacheDir)) {
-          if (entry.startsWith(`${req.params.sourceId}_48fps_`)) {
+          if (
+            entry.startsWith(`${req.params.sourceId}_48fps_`) ||
+            entry.startsWith(`${req.params.sourceId}_rev_`) ||
+            entry.startsWith(`${req.params.sourceId}_v_`)
+          ) {
             const cf = path.join(pathsObj.cacheDir, entry);
             if (fs.existsSync(cf)) fs.unlinkSync(cf);
           }
@@ -7307,14 +7500,16 @@ async function runSource48Generation(pathsObj, projId, sourceId, engine, progres
   }
 
   ensureProjectDirs(pathsObj);
-  const cacheFilename = getSource48CacheFilename(sourceId, eng);
+  const variantId = getSourceActiveVersionId(source);
+  const variantPrefix = getSourceVariantCachePrefix(sourceId, variantId);
+  const cacheFilename = getSource48CacheFilename(sourceId, eng, variantId);
   const cachePath = path.join(pathsObj.cacheDir, cacheFilename);
   const reused = fs.existsSync(cachePath) && fs.statSync(cachePath).size > 0;
 
   if (!reused) {
     const tmpOut = path.join(
       pathsObj.cacheDir,
-      `.tmp_48fps_${sourceId}_${eng}_${crypto.randomBytes(4).toString('hex')}.mp4`
+      `.tmp_48fps_${variantPrefix}_${eng}_${crypto.randomBytes(4).toString('hex')}.mp4`
     );
     try {
       const info = await probeVideoInterpInfo(source.path);
@@ -7329,7 +7524,7 @@ async function runSource48Generation(pathsObj, projId, sourceId, engine, progres
     }
   }
 
-  const streamUrl = `/api/projects/${encodeURIComponent(projId)}/stream/${encodeURIComponent(sourceId)}?variant=48&engine=${eng}`;
+  const streamUrl = `/api/projects/${encodeURIComponent(projId)}/stream/${encodeURIComponent(sourceId)}?variant=48&engine=${eng}&v=${encodeURIComponent(variantId)}`;
   const meta = {
     engine: eng,
     fps: 48,
@@ -7343,11 +7538,16 @@ async function runSource48Generation(pathsObj, projId, sourceId, engine, progres
   const freshSources = Array.isArray(freshProj.sources) ? freshProj.sources : [];
   const target = freshSources.find((s) => s && s.id === sourceId);
   if (!target) throw new Error('Source deleted during interpolation');
-  target.interpolated48 = meta;
-  target.interpolated48Engines =
-    target.interpolated48Engines && typeof target.interpolated48Engines === 'object'
-      ? { ...target.interpolated48Engines, [eng]: meta }
-      : { [eng]: meta };
+  if (getSourceActiveVersionId(target) === variantId) {
+    target.interpolated48 = meta;
+    target.interpolated48Engines =
+      target.interpolated48Engines && typeof target.interpolated48Engines === 'object'
+        ? { ...target.interpolated48Engines, [eng]: meta }
+        : { [eng]: meta };
+  }
+  normalizeSourceVersions(target, pathsObj, projId);
+  normalizeSourceInterpolated48(target, pathsObj, projId);
+  normalizeSourceReversedCache(target, pathsObj, projId);
   freshProj.updatedAt = new Date().toISOString();
   writeProjectJsonAtomic(pathsObj, freshProj);
   return { source: JSON.parse(JSON.stringify(target)), reused, skippedNative: false };
@@ -7357,12 +7557,13 @@ async function enqueueSourceInterpolation(pathsObj, source, engine) {
   const projId = pathsObj.id;
   const sourceId = source.id;
   const eng = normalizeInterpolationEngine(engine);
+  const variantId = getSourceActiveVersionId(source);
 
   if (isSourceNatively48fps(source)) {
     const jobId = `interp_${crypto.randomBytes(6).toString('hex')}`;
     const now = new Date().toISOString();
     const job = {
-      id: jobId, projectId: projId, sourceId, engine: eng, targetFps: 48,
+      id: jobId, projectId: projId, sourceId, variantId, engine: eng, targetFps: 48,
       status: 'completed', percent: 100, reused: true, skippedNative: true,
       source: JSON.parse(JSON.stringify(source)), error: null,
       createdAt: now, startedAt: now, completedAt: now,
@@ -7371,13 +7572,13 @@ async function enqueueSourceInterpolation(pathsObj, source, engine) {
     return { job: JSON.parse(JSON.stringify(job)), queued: false };
   }
 
-  const cachePath = getSource48CachePath(pathsObj, sourceId, eng);
+  const cachePath = getSource48CachePath(pathsObj, sourceId, eng, variantId);
   if (fs.existsSync(cachePath) && fs.statSync(cachePath).size > 0) {
     const res = await runSource48Generation(pathsObj, projId, sourceId, eng);
     const jobId = `interp_${crypto.randomBytes(6).toString('hex')}`;
     const now = new Date().toISOString();
     const job = {
-      id: jobId, projectId: projId, sourceId, engine: eng, targetFps: 48,
+      id: jobId, projectId: projId, sourceId, variantId, engine: eng, targetFps: 48,
       status: 'completed', percent: 100, reused: true, skippedNative: false,
       source: res.source, error: null,
       createdAt: now, startedAt: now, completedAt: now,
@@ -7390,6 +7591,7 @@ async function enqueueSourceInterpolation(pathsObj, source, engine) {
     if (
       existing.projectId === projId &&
       existing.sourceId === sourceId &&
+      (existing.variantId || 'original') === variantId &&
       existing.engine === eng &&
       (existing.status === 'queued' || existing.status === 'running')
     ) {
@@ -7399,7 +7601,7 @@ async function enqueueSourceInterpolation(pathsObj, source, engine) {
 
   const jobId = `interp_${crypto.randomBytes(6).toString('hex')}`;
   const job = {
-    id: jobId, projectId: projId, sourceId, engine: eng, targetFps: 48,
+    id: jobId, projectId: projId, sourceId, variantId, engine: eng, targetFps: 48,
     status: 'queued', percent: 0, reused: false, skippedNative: false,
     source: null, error: null,
     createdAt: new Date().toISOString(), startedAt: null, completedAt: null,
@@ -7570,7 +7772,7 @@ function generateReversedVideoFile(inputPath, outPath, onProgress) {
   });
 }
 
-function persistSourceReversedEntry(pathsObj, sourceId, cacheKey, variant, eng, cacheFile, inputPath, outMeta) {
+function persistSourceReversedEntry(pathsObj, sourceId, cacheKey, variant, eng, cacheFile, inputPath, outMeta, variantId = 'original') {
   let sourceMtimeMs = null;
   let sourceSize = null;
   try {
@@ -7580,9 +7782,10 @@ function persistSourceReversedEntry(pathsObj, sourceId, cacheKey, variant, eng, 
   } catch {}
   const createdAt = new Date().toISOString();
   const pid = pathsObj.id;
+  const vid = sanitizeVariantId(variantId);
   const streamUrl = variant === '48' && eng
-    ? `/api/projects/${encodeURIComponent(pid)}/stream/${encodeURIComponent(sourceId)}?variant=rev48&engine=${eng}&r=${encodeURIComponent(createdAt)}`
-    : `/api/projects/${encodeURIComponent(pid)}/stream/${encodeURIComponent(sourceId)}?variant=rev&r=${encodeURIComponent(createdAt)}`;
+    ? `/api/projects/${encodeURIComponent(pid)}/stream/${encodeURIComponent(sourceId)}?variant=rev48&engine=${eng}&v=${encodeURIComponent(vid)}&r=${encodeURIComponent(createdAt)}`
+    : `/api/projects/${encodeURIComponent(pid)}/stream/${encodeURIComponent(sourceId)}?variant=rev&v=${encodeURIComponent(vid)}&r=${encodeURIComponent(createdAt)}`;
   const entry = {
     variant,
     engine: variant === '48' ? eng : null,
@@ -7600,7 +7803,12 @@ function persistSourceReversedEntry(pathsObj, sourceId, cacheKey, variant, eng, 
   if (!fresh) return { entry, source: null };
   const target = (fresh.sources || []).find((s) => s && s.id === sourceId);
   if (!target) return { entry, source: null };
-  target.reversedCache = target.reversedCache && typeof target.reversedCache === 'object' ? { ...target.reversedCache, [cacheKey]: entry } : { [cacheKey]: entry };
+  if (getSourceActiveVersionId(target) === vid) {
+    target.reversedCache = target.reversedCache && typeof target.reversedCache === 'object' ? { ...target.reversedCache, [cacheKey]: entry } : { [cacheKey]: entry };
+  }
+  normalizeSourceVersions(target, pathsObj, pid);
+  normalizeSourceInterpolated48(target, pathsObj, pid);
+  normalizeSourceReversedCache(target, pathsObj, pid);
   fresh.updatedAt = new Date().toISOString();
   writeProjectJsonAtomic(pathsObj, fresh);
   return { entry, source: JSON.parse(JSON.stringify(target)) };
@@ -7609,17 +7817,18 @@ function persistSourceReversedEntry(pathsObj, sourceId, cacheKey, variant, eng, 
 function enqueueSourceReverse(pathsObj, source, variant = 'orig', engine = null) {
   const projId = pathsObj.id;
   const sourceId = source.id;
+  const variantId = getSourceActiveVersionId(source);
   let reqVar = String(variant || '').trim().toLowerCase() === '48' ? '48' : 'orig';
   let reqEng = reqVar === '48' ? normalizeInterpolationEngine(engine) : null;
   let inputPath = source.path || '';
   if (reqVar === '48') {
-    const c48 = getSource48CachePath(pathsObj, sourceId, reqEng);
+    const c48 = getSource48CachePath(pathsObj, sourceId, reqEng, variantId);
     if (fs.existsSync(c48) && fs.statSync(c48).size > 0) inputPath = c48;
     else { reqVar = 'orig'; reqEng = null; }
   }
   const cacheKey = getSourceRevCacheKey(reqVar, reqEng);
-  const cacheFile = getSourceRevCacheFilename(sourceId, reqVar, reqEng);
-  const cachePath = getSourceRevCachePath(pathsObj, sourceId, reqVar, reqEng);
+  const cacheFile = getSourceRevCacheFilename(sourceId, reqVar, reqEng, variantId);
+  const cachePath = getSourceRevCachePath(pathsObj, sourceId, reqVar, reqEng, variantId);
   const existingEntry = source.reversedCache && source.reversedCache[cacheKey] ? source.reversedCache[cacheKey] : null;
   let cacheValid = false;
   if (fs.existsSync(cachePath) && fs.statSync(cachePath).size > 0) {
@@ -7637,14 +7846,14 @@ function enqueueSourceReverse(pathsObj, source, variant = 'orig', engine = null)
     let updatedSrc = JSON.parse(JSON.stringify(source));
     if (!existingEntry || !existingEntry.durationSec) {
       const outMeta = probeReverseInputInfo(cachePath);
-      const persisted = persistSourceReversedEntry(pathsObj, sourceId, cacheKey, reqVar, reqEng, cacheFile, inputPath, outMeta);
+      const persisted = persistSourceReversedEntry(pathsObj, sourceId, cacheKey, reqVar, reqEng, cacheFile, inputPath, outMeta, variantId);
       entry = persisted.entry;
       updatedSrc = persisted.source || updatedSrc;
     }
     const jobId = `rev_${crypto.randomBytes(6).toString('hex')}`;
     const now = new Date().toISOString();
     const job = {
-      id: jobId, projectId: projId, sourceId, variant: reqVar, engine: reqEng, cacheKey,
+      id: jobId, projectId: projId, sourceId, variantId, variant: reqVar, engine: reqEng, cacheKey,
       status: 'completed', percent: 100, cached: true, reversedCacheEntry: entry, source: updatedSrc,
       error: null, createdAt: now, startedAt: now, completedAt: now,
     };
@@ -7652,13 +7861,13 @@ function enqueueSourceReverse(pathsObj, source, variant = 'orig', engine = null)
     return { job: JSON.parse(JSON.stringify(job)), queued: false };
   }
   for (const existing of reverseJobs.values()) {
-    if (existing.projectId === projId && existing.sourceId === sourceId && existing.cacheKey === cacheKey && (existing.status === 'queued' || existing.status === 'running')) {
+    if (existing.projectId === projId && existing.sourceId === sourceId && (existing.variantId || 'original') === variantId && existing.cacheKey === cacheKey && (existing.status === 'queued' || existing.status === 'running')) {
       return { job: JSON.parse(JSON.stringify(existing)), queued: true };
     }
   }
   const jobId = `rev_${crypto.randomBytes(6).toString('hex')}`;
   const job = {
-    id: jobId, projectId: projId, sourceId, variant: reqVar, engine: reqEng, cacheKey,
+    id: jobId, projectId: projId, sourceId, variantId, variant: reqVar, engine: reqEng, cacheKey,
     status: 'queued', percent: 0, cached: false, reversedCacheEntry: null, source: null,
     error: null, createdAt: new Date().toISOString(), startedAt: null, completedAt: null,
   };
@@ -7675,7 +7884,7 @@ function enqueueSourceReverse(pathsObj, source, variant = 'orig', engine = null)
         const j = reverseJobs.get(jobId);
         if (j) j.percent = Math.max(j.percent || 0, Math.min(99, pct));
       });
-      const persisted = persistSourceReversedEntry(pathsObj, sourceId, cacheKey, reqVar, reqEng, cacheFile, inputPath, outMeta);
+      const persisted = persistSourceReversedEntry(pathsObj, sourceId, cacheKey, reqVar, reqEng, cacheFile, inputPath, outMeta, variantId);
       cur.status = 'completed';
       cur.percent = 100;
       cur.reversedCacheEntry = persisted.entry;
@@ -7841,37 +8050,76 @@ function runScale2kJobWorker() {
         }
       }
       if (rt.cancelled) throw Object.assign(new Error('Cancelled'), { isCancel: true });
+      const hexTok = crypto.randomBytes(3).toString('hex');
       const origStem = sanitizeFilenameComponent(path.basename(job.inputPath, path.extname(job.inputPath))).trim() || job.sourceId;
-      const finalName = `${origStem.slice(0, 60)}_2k_${crypto.randomBytes(3).toString('hex')}.mp4`;
+      const finalName = `${origStem.slice(0, 60)}_2k_${hexTok}.mp4`;
       const finalPath = path.join(pathsObj.sourcesDir, finalName);
       fs.renameSync(tmpOut, finalPath);
       tmpOut = null;
       const probed = probeReverseInputInfo(finalPath);
       const thumbPath = path.join(pathsObj.cacheDir, `${job.sourceId}.jpg`);
       try { await generateThumbnail(finalPath, thumbPath); } catch {}
-      try {
-        for (const fn of fs.readdirSync(pathsObj.cacheDir)) {
-          if ((fn.startsWith(`${job.sourceId}_48fps_`) || fn.startsWith(`${job.sourceId}_rev_`)) && fn.toLowerCase().endsWith('.mp4')) {
-            fs.unlinkSync(path.join(pathsObj.cacheDir, fn));
-          }
-        }
-      } catch {}
       const proj = readProjectJson(pathsObj);
       const srcObj = (proj.sources || []).find((s) => s && s.id === job.sourceId);
       if (srcObj) {
+        normalizeSourceVersions(srcObj, pathsObj, job.projectId);
+        const bvs = Array.isArray(srcObj.baseVersions) ? srcObj.baseVersions : [];
+        if (!bvs.some((b) => b && b.id === 'original')) {
+          let origSz = 0;
+          try { if (fs.existsSync(job.inputPath)) origSz = fs.statSync(job.inputPath).size; } catch { origSz = Number(srcObj.size || 0) || 0; }
+          bvs.unshift({
+            id: 'original',
+            kind: 'original',
+            label: 'Original',
+            engine: null,
+            path: job.inputPath,
+            width: Number(job.origWidth || 0),
+            height: Number(job.origHeight || 0),
+            size: origSz,
+            storageType: srcObj.storageType === 'copied' ? 'copied' : 'linked',
+            origin: srcObj.origin === 'copied' ? 'copied' : 'linked',
+            sourceFps: Number(srcObj.sourceFps || 24) || 24,
+            createdAt: srcObj.addedAt || new Date().toISOString(),
+          });
+        }
+        const newVerId = `2k_${hexTok}`;
+        const newSize = fs.statSync(finalPath).size;
+        const newW = Number(probed.width || job.targetWidth);
+        const newH = Number(probed.height || job.targetHeight);
+        const nowTs = new Date().toISOString();
+        bvs.push({
+          id: newVerId,
+          kind: job.mode,
+          label: formatScale2kVersionLabel(job.mode, job.engine),
+          engine: job.engine,
+          path: finalPath,
+          width: newW,
+          height: newH,
+          size: newSize,
+          storageType: 'copied',
+          origin: 'copied',
+          sourceFps: Number(srcObj.sourceFps || 24) || 24,
+          createdAt: nowTs,
+        });
+        srcObj.baseVersions = bvs;
+        srcObj.activeVersionId = newVerId;
         srcObj.path = finalPath;
         srcObj.storageType = 'copied';
         srcObj.origin = 'copied';
-        srcObj.width = Number(probed.width || job.targetWidth);
-        srcObj.height = Number(probed.height || job.targetHeight);
-        srcObj.size = fs.statSync(finalPath).size;
+        srcObj.width = newW;
+        srcObj.height = newH;
+        srcObj.size = newSize;
         if (fs.existsSync(thumbPath)) srcObj.thumbnailUrl = `/api/projects/${encodeURIComponent(job.projectId)}/cache/${encodeURIComponent(`${job.sourceId}.jpg`)}?v=${Math.floor(Date.now() / 1000)}`;
         srcObj.interpolated48 = null;
         srcObj.interpolated48Engines = {};
         srcObj.reversedCache = {};
-        srcObj.scaled2k = { mode: job.mode, engine: job.engine, origWidth: job.origWidth, origHeight: job.origHeight, origPath: job.inputPath, createdAt: new Date().toISOString() };
-        proj.updatedAt = new Date().toISOString();
+        srcObj.scaled2k = { mode: job.mode, engine: job.engine, origWidth: job.origWidth, origHeight: job.origHeight, origPath: job.inputPath, createdAt: nowTs };
+        normalizeSourceVersions(srcObj, pathsObj, job.projectId);
+        normalizeSourceInterpolated48(srcObj, pathsObj, job.projectId);
+        normalizeSourceReversedCache(srcObj, pathsObj, job.projectId);
+        proj.updatedAt = nowTs;
         writeProjectJsonAtomic(pathsObj, proj);
+        verifyProjectSources(proj, pathsObj);
         job.source = srcObj;
         job.project = proj;
       }
@@ -7889,6 +8137,104 @@ function runScale2kJobWorker() {
     }
   })();
 }
+
+app.post('/api/projects/:id/sources/:sourceId/select-version', async (req, res) => {
+  const pathsObj = getProjectPaths(req.params.id);
+  if (!pathsObj) return res.status(400).json({ error: 'Invalid project id' });
+  try {
+    const project = readProjectJson(pathsObj);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    normalizeProjectData(project);
+    const source = (project.sources || []).find((s) => s && s.id === req.params.sourceId);
+    if (!source) return res.status(404).json({ error: 'Source not found in project' });
+    if (source.mediaType !== 'video') return res.status(400).json({ error: 'Only video sources have selectable versions' });
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    normalizeSourceVersions(source, pathsObj, req.params.id);
+    const bvs = Array.isArray(source.baseVersions) ? source.baseVersions : [];
+    const reqBaseId = sanitizeVariantId(body.baseVersionId || source.activeVersionId || 'original');
+    const bv = bvs.find((b) => b && b.id === reqBaseId);
+    if (!bv) return res.status(404).json({ error: 'Requested video version not found' });
+    const bvPath = String(bv.path || '');
+    if (!bvPath || !fs.existsSync(bvPath) || fs.statSync(bvPath).size <= 0) {
+      return res.status(404).json({ error: 'Selected video version file is missing on disk' });
+    }
+    const fpsMode = String(body.fpsMode || 'base').trim().toLowerCase() === '48' ? '48' : 'base';
+    let reqEng = null;
+    if (fpsMode === '48') {
+      const rawEng = String(body.engine || '').trim().toLowerCase();
+      if (!ALLOWED_INTERP_ENGINES.has(rawEng)) {
+        return res.status(400).json({ error: 'engine must be rife or ffmpeg for 48p version' });
+      }
+      reqEng = rawEng;
+      const c48Path = getSource48CachePath(pathsObj, source.id, reqEng, bv.id);
+      if (!(fs.existsSync(c48Path) && fs.statSync(c48Path).size > 0)) {
+        return res.status(404).json({ error: 'Selected 48 fps version cache is missing on disk' });
+      }
+    }
+
+    source.activeVersionId = bv.id;
+    source.path = bvPath;
+    source.storageType = bv.storageType || 'linked';
+    source.origin = bv.origin || 'linked';
+    source.width = Math.round(Number(bv.width || source.width || 0) || 0);
+    source.height = Math.round(Number(bv.height || source.height || 0) || 0);
+    try { source.size = fs.statSync(bvPath).size; } catch { source.size = Number(bv.size || 0) || 0; }
+
+    if (bv.kind === 'original') {
+      source.scaled2k = null;
+    } else {
+      const origBv = bvs.find((b) => b && b.id === 'original');
+      source.scaled2k = {
+        mode: bv.kind || 'upscale',
+        engine: bv.engine || 'ffmpeg',
+        origWidth: Math.round(Number(origBv?.width || source.width) || 0),
+        origHeight: Math.round(Number(origBv?.height || source.height) || 0),
+        origPath: origBv?.path || bvPath,
+        createdAt: bv.createdAt || new Date().toISOString(),
+      };
+    }
+
+    const thumbPath = path.join(pathsObj.cacheDir, `${source.id}.jpg`);
+    try { await generateThumbnail(bvPath, thumbPath); } catch {}
+    if (fs.existsSync(thumbPath)) {
+      source.thumbnailUrl = `/api/projects/${encodeURIComponent(req.params.id)}/cache/${encodeURIComponent(`${source.id}.jpg`)}?v=${Math.floor(Date.now() / 1000)}`;
+    }
+
+    source.interpolated48 = null;
+    source.interpolated48Engines = {};
+    source.reversedCache = {};
+    normalizeSourceVersions(source, pathsObj, req.params.id);
+    normalizeSourceInterpolated48(source, pathsObj, req.params.id);
+    normalizeSourceReversedCache(source, pathsObj, req.params.id);
+    if (fpsMode === '48' && reqEng && source.interpolated48Engines && source.interpolated48Engines[reqEng]) {
+      source.interpolated48 = source.interpolated48Engines[reqEng];
+    }
+
+    const rawClipIds = Array.isArray(body.clipIds) && body.clipIds.length > 0 ? new Set(body.clipIds.map(String)) : null;
+    const t1 = Array.isArray(project.tracks?.track1) ? project.tracks.track1 : [];
+    const projFps = normalizeTargetFps(project.targetFps);
+    const projEng = normalizeInterpolationEngine(project.interpolationEngine);
+    for (const clip of t1) {
+      if (!clip || clip.sourceId !== source.id) continue;
+      if (rawClipIds && !rawClipIds.has(clip.id)) continue;
+      if (fpsMode === '48' && reqEng) {
+        if (projFps === 48 && projEng === reqEng) delete clip.forced48Engine;
+        else clip.forced48Engine = reqEng;
+      } else {
+        if (projFps === 48 && !isSourceNatively48fps(source)) clip.forced48Engine = 'keep24';
+        else delete clip.forced48Engine;
+      }
+    }
+
+    project.updatedAt = new Date().toISOString();
+    verifyProjectSources(project, pathsObj);
+    writeProjectJsonAtomic(pathsObj, project);
+    res.json({ ok: true, project, source });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 app.post('/api/projects/:id/sources/:sourceId/scale-2k', (req, res) => {
   if (!ffmpegPath) return res.status(400).json({ error: 'FFmpeg not found. Install via: brew install ffmpeg' });
@@ -8016,7 +8362,7 @@ app.post('/api/projects/:id/sources/:sourceId/interpolate', async (req, res) => 
       return res.status(404).json({ error: 'Source video file is missing on disk' });
     }
 
-    const cachePath = getSource48CachePath(pathsObj, source.id, eng);
+    const cachePath = getSource48CachePath(pathsObj, source.id, eng, source);
     const hasCache = fs.existsSync(cachePath) && fs.statSync(cachePath).size > 0;
     if (eng === 'rife' && !isSourceNatively48fps(source) && !hasCache) {
       if (!rifePath || !rifeModelDir) refreshToolBinaries(false);
@@ -8078,7 +8424,7 @@ app.post('/api/projects/:id/interpolate-in-use', async (req, res) => {
 
     const needsRife = inUsePairs.some(({ src: s, engine: pairEng }) => {
       if (pairEng !== 'rife' || isSourceNatively48fps(s) || !s.path || !fs.existsSync(s.path)) return false;
-      const cp = getSource48CachePath(pathsObj, s.id, 'rife');
+      const cp = getSource48CachePath(pathsObj, s.id, 'rife', s);
       return !(fs.existsSync(cp) && fs.statSync(cp).size > 0);
     });
     if (needsRife && (!rifePath || !rifeModelDir)) refreshToolBinaries(false);
@@ -8229,7 +8575,7 @@ function resolveClipVideoInput(pathsObj, clip, source, targetFps, interpEngine) 
     return { videoPath: source?.path || '', is48: true, engine: null };
   }
   if (targetFps === 48 && !isSourceNatively48fps(source)) {
-    const cache48 = getSource48CachePath(pathsObj, source.id, clipEngine);
+    const cache48 = getSource48CachePath(pathsObj, source.id, clipEngine, source);
     if (fs.existsSync(cache48) && fs.statSync(cache48).size > 0) {
       return { videoPath: cache48, is48: true, engine: clipEngine };
     }
@@ -9216,6 +9562,14 @@ app.delete('/api/projects/:id/media/:filename', (req, res) => {
     if (targetSource.path && targetSource.origin === 'copied') {
       candidateFiles.add(path.join(pathsObj.sourcesDir, path.basename(String(targetSource.path))));
     }
+    for (const bv of (Array.isArray(targetSource.baseVersions) ? targetSource.baseVersions : [])) {
+      if (bv && bv.path) {
+        const resolvedBv = path.resolve(String(bv.path));
+        if (resolvedBv.startsWith(projectRootResolved + path.sep)) {
+          candidateFiles.add(resolvedBv);
+        }
+      }
+    }
 
     // Only unlink files that aren't still pointed to by another source entry
     const otherPaths = new Set(
@@ -9365,19 +9719,17 @@ app.get('/api/projects/:id/stream/:sourceId', (req, res) => {
       const candidates = [];
       if (reqVariant === 'rev48') {
         if (ALLOWED_INTERP_ENGINES.has(reqEng)) {
-          candidates.push(getSourceRevCachePath(pathsObj, source.id, '48', reqEng));
+          candidates.push(getSourceRevCachePath(pathsObj, source.id, '48', reqEng, source));
         }
-        candidates.push(getSourceRevCachePath(pathsObj, source.id, 'orig', null));
+        candidates.push(getSourceRevCachePath(pathsObj, source.id, 'orig', null, source));
       } else if (reqVariant === 'rev') {
-        candidates.push(getSourceRevCachePath(pathsObj, source.id, 'orig', null));
+        candidates.push(getSourceRevCachePath(pathsObj, source.id, 'orig', null, source));
       } else {
         if (ALLOWED_INTERP_ENGINES.has(reqEng)) {
-          candidates.push(getSource48CachePath(pathsObj, source.id, reqEng));
+          candidates.push(getSource48CachePath(pathsObj, source.id, reqEng, source));
+        } else {
+          candidates.push(getSource48CachePath(pathsObj, source.id, project.interpolationEngine, source));
         }
-        if (source.interpolated48 && source.interpolated48.cacheFile) {
-          candidates.push(path.join(pathsObj.cacheDir, path.basename(String(source.interpolated48.cacheFile))));
-        }
-        candidates.push(getSource48CachePath(pathsObj, source.id, project.interpolationEngine));
       }
       for (const cand of candidates) {
         if (!cand || !cacheReal) continue;
@@ -9782,6 +10134,9 @@ function computeExportChunkHash(encodingSig, chunkDurationFrames, chunkClips, ch
       needsInlineMinterpolate: Boolean(c.needsInlineMinterpolate),
       effectiveInterpEngine: c.effectiveInterpEngine || null,
       videoInputPath: c.videoInputPath ? path.resolve(String(c.videoInputPath)) : '',
+      activeVersionId: getSourceActiveVersionId(c.source),
+      sourceWidth: Math.round(Number(c.source?.width || 0) || 0),
+      sourceHeight: Math.round(Number(c.source?.height || 0) || 0),
     };
   });
 
@@ -11229,7 +11584,7 @@ function buildExportPipeline(project, pathsObj, options) {
       needsRife = false;
     } else if (targetFps === 48 && !isSourceNatively48fps(source)) {
       effectiveInterpEngine = clipEngine;
-      const cache48 = getSource48CachePath(pathsObj, source.id, clipEngine);
+      const cache48 = getSource48CachePath(pathsObj, source.id, clipEngine, source);
       const hasCached48 = fs.existsSync(cache48) && fs.statSync(cache48).size > 0;
       if (clipEngine === 'rife' && !hasCached48) {
         if (!rifePath || !rifeModelDir) {

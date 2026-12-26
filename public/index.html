@@ -12,7 +12,7 @@
     rel="stylesheet"
   />
   <link rel="preload" as="font" type="font/woff2" href="/fonts/material-symbols-rounded.woff2?v=20261222f" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=20261226d" />
+  <link rel="stylesheet" href="/styles.css?v=20261226e" />
 </head>
 <body>
   <!-- Startup Loading Splash (#8) -->
@@ -40,7 +40,7 @@
           <img id="brandLogoImg" src="/LOGO_B.png?v=20261224a" alt="gCut" class="brand-logo" />
         </span>
         <span class="brand-title">gCut</span>
-        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.15.2</button>
+        <button id="appVersionBtn" type="button" class="version-pill" title="View gCut Version History &amp; Changelog">v1.16.0</button>
       </div>
       <div class="project-pill">
         <span id="activeProjectName" class="project-name-label">Loading...</span>
@@ -2118,9 +2118,17 @@
     </button>
   </div>
 
-  <!-- Source In-Use Video Right-Click Context Menu -->
-  <div id="sourceContextMenu" class="clip-context-menu hidden" role="menu" aria-label="In-Use Video Source Options">
+  <!-- Source Video Right-Click Context Menu -->
+  <div id="sourceContextMenu" class="clip-context-menu hidden" role="menu" aria-label="Video Source Options">
     <div id="sourceCtxHeader" class="fx-menu-header">Video Source</div>
+    <div id="sourceCtxVersionsSection" class="video-versions-ctx-section hidden">
+      <div class="video-versions-ctx-label">
+        <span class="material-symbols-rounded">layers</span>
+        <span>Versions in Project</span>
+      </div>
+      <div id="sourceCtxVersionsList" class="video-versions-list"></div>
+    </div>
+    <div id="sourceCtxVersionsDivider" class="context-menu-divider hidden"></div>
     <button id="ctxSourceJumpTimelineBtn" type="button" class="context-menu-btn" role="menuitem">
       <span class="material-symbols-rounded">view_timeline</span>
       <span>Timeline</span>
@@ -2172,6 +2180,14 @@
   <!-- Video Clip Right-Click Context Menu -->
   <div id="videoClipContextMenu" class="clip-context-menu hidden" role="menu" aria-label="Video Clip Options">
     <div id="videoCtxHeader" class="fx-menu-header">Video Clip</div>
+    <div id="videoCtxVersionsSection" class="video-versions-ctx-section hidden">
+      <div class="video-versions-ctx-label">
+        <span class="material-symbols-rounded">layers</span>
+        <span id="videoCtxVersionsLabelText">Versions in Project</span>
+      </div>
+      <div id="videoCtxVersionsList" class="video-versions-list"></div>
+    </div>
+    <div id="videoCtxVersionsDivider" class="context-menu-divider hidden"></div>
     <button id="ctxDuplicateVideoBtn" type="button" class="context-menu-btn" role="menuitem">
       <span class="material-symbols-rounded">content_copy</span>
       <span id="ctxDuplicateVideoLabel">Duplicate Video</span>
@@ -3031,6 +3047,6 @@
   </div>
 
   <script src="/text-renderer.js?v=20261224a"></script>
-  <script src="/app.js?v=20261226d"></script>
+  <script src="/app.js?v=20261226e"></script>
 </body>
 </html>

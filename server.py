@@ -2958,7 +2958,7 @@ def check_project_48_export_readiness(project, paths_obj):
         if pair_key in active_keys:
             converting_pairs.add(pair_key)
         else:
-            cache_48 = get_source_48_cache_path(paths_obj, sid, clip_eng)
+            cache_48 = get_source_48_cache_path(paths_obj, sid, clip_eng, src)
             if not (os.path.isfile(cache_48) and os.path.getsize(cache_48) > 0):
                 unconverted_pairs.add(pair_key)
 
@@ -2996,12 +2996,45 @@ def check_project_48_export_readiness(project, paths_obj):
     }
 
 
-def get_source_48_cache_filename(source_id, engine):
-    return '{}_48fps_{}.mp4'.format(source_id, normalize_interpolation_engine(engine))
+SCALE2K_ENGINE_LABELS = {
+    'realesrgan': 'Real-ESRGAN',
+    'realcugan': 'Real-CUGAN',
+    'waifu2x': 'Waifu2x',
+    'mpv_shaders': 'mpv Shaders',
+    'apple_metalfx': 'MetalFX',
+    'ffmpeg': 'FFmpeg',
+}
 
 
-def get_source_48_cache_path(paths_obj, source_id, engine):
-    return os.path.join(paths_obj['cacheDir'], get_source_48_cache_filename(source_id, engine))
+def sanitize_variant_id(raw):
+    s = re.sub(r'[^a-zA-Z0-9_-]', '', str(raw or '').strip())
+    if not s or s.lower() == 'original':
+        return 'original'
+    return s[:32]
+
+
+def get_source_active_version_id(source):
+    if isinstance(source, dict):
+        return sanitize_variant_id(source.get('activeVersionId') or 'original')
+    if isinstance(source, str) and source.strip():
+        return sanitize_variant_id(source)
+    return 'original'
+
+
+def get_source_variant_cache_prefix(source_id, variant_or_source=None):
+    vid = get_source_active_version_id(variant_or_source)
+    if vid == 'original':
+        return source_id
+    return '{}_v_{}'.format(source_id, vid)
+
+
+def get_source_48_cache_filename(source_id, engine, variant_or_source=None):
+    prefix = get_source_variant_cache_prefix(source_id, variant_or_source)
+    return '{}_48fps_{}.mp4'.format(prefix, normalize_interpolation_engine(engine))
+
+
+def get_source_48_cache_path(paths_obj, source_id, engine, variant_or_source=None):
+    return os.path.join(paths_obj['cacheDir'], get_source_48_cache_filename(source_id, engine, variant_or_source))
 
 
 def get_source_rev_cache_key(variant='orig', engine=None):
@@ -3010,14 +3043,201 @@ def get_source_rev_cache_key(variant='orig', engine=None):
     return 'orig'
 
 
-def get_source_rev_cache_filename(source_id, variant='orig', engine=None):
+def get_source_rev_cache_filename(source_id, variant='orig', engine=None, variant_or_source=None):
+    prefix = get_source_variant_cache_prefix(source_id, variant_or_source)
     if str(variant or '').strip().lower() == '48':
-        return '{}_rev_48_{}.mp4'.format(source_id, normalize_interpolation_engine(engine))
-    return '{}_rev_orig.mp4'.format(source_id)
+        return '{}_rev_48_{}.mp4'.format(prefix, normalize_interpolation_engine(engine))
+    return '{}_rev_orig.mp4'.format(prefix)
 
 
-def get_source_rev_cache_path(paths_obj, source_id, variant='orig', engine=None):
-    return os.path.join(paths_obj['cacheDir'], get_source_rev_cache_filename(source_id, variant, engine))
+def get_source_rev_cache_path(paths_obj, source_id, variant='orig', engine=None, variant_or_source=None):
+    return os.path.join(paths_obj['cacheDir'], get_source_rev_cache_filename(source_id, variant, engine, variant_or_source))
+
+
+def _format_scale2k_version_label(mode, engine):
+    if str(mode or '').strip().lower() == 'downscale':
+        return '2K Downscale'
+    eng_key = str(engine or 'ffmpeg').strip().lower()
+    return '2K {}'.format(SCALE2K_ENGINE_LABELS.get(eng_key, eng_key))
+
+
+def normalize_source_versions(source, paths_obj=None, proj_id=None):
+    if not isinstance(source, dict) or source.get('mediaType') != 'video':
+        return source
+    sid = str(source.get('id') or '').strip()
+    raw_bvs = source.get('baseVersions') if isinstance(source.get('baseVersions'), list) else []
+    bvs = []
+    seen_ids = set()
+    for item in raw_bvs:
+        if not isinstance(item, dict) or not item.get('path'):
+            continue
+        vid = sanitize_variant_id(item.get('id') or 'original')
+        if vid in seen_ids:
+            continue
+        seen_ids.add(vid)
+        kind = str(item.get('kind') or ('original' if vid == 'original' else 'upscale')).strip().lower()
+        if kind not in ('original', 'upscale', 'downscale'):
+            kind = 'original' if vid == 'original' else 'upscale'
+        eng = None if kind == 'original' else str(item.get('engine') or 'ffmpeg').strip().lower()
+        label = str(item.get('label') or ('Original' if kind == 'original' else _format_scale2k_version_label(kind, eng))).strip()
+        bvs.append({
+            'id': vid,
+            'kind': kind,
+            'label': label,
+            'engine': eng,
+            'path': str(item['path']),
+            'width': max(0, int(to_number(item.get('width'), source.get('width') or 0))),
+            'height': max(0, int(to_number(item.get('height'), source.get('height') or 0))),
+            'size': max(0, int(to_number(item.get('size'), 0))),
+            'storageType': 'copied' if item.get('storageType') == 'copied' else 'linked',
+            'origin': 'copied' if item.get('origin') == 'copied' else 'linked',
+            'sourceFps': to_number(item.get('sourceFps'), to_number(source.get('sourceFps'), 24.0)),
+            'createdAt': item.get('createdAt') or source.get('addedAt') or iso_now(),
+        })
+
+    if not bvs:
+        s2k = source.get('scaled2k') if isinstance(source.get('scaled2k'), dict) else None
+        cur_path = str(source.get('path') or '').strip()
+        orig_path = str((s2k or {}).get('origPath') or '').strip()
+        if s2k and orig_path and cur_path and os.path.abspath(orig_path) != os.path.abspath(cur_path):
+            orig_sz = 0
+            if os.path.isfile(orig_path):
+                try:
+                    orig_sz = int(os.path.getsize(orig_path))
+                except OSError:
+                    orig_sz = 0
+            bvs.append({
+                'id': 'original',
+                'kind': 'original',
+                'label': 'Original',
+                'engine': None,
+                'path': orig_path,
+                'width': max(0, int(to_number(s2k.get('origWidth'), source.get('width') or 0))),
+                'height': max(0, int(to_number(s2k.get('origHeight'), source.get('height') or 0))),
+                'size': orig_sz,
+                'storageType': 'linked',
+                'origin': 'linked',
+                'sourceFps': to_number(source.get('sourceFps'), 24.0),
+                'createdAt': source.get('addedAt') or iso_now(),
+            })
+            det_id = '2k_' + hashlib.sha1(os.path.basename(cur_path).encode('utf-8')).hexdigest()[:6]
+            mode = str(s2k.get('mode') or 'upscale').strip().lower()
+            if mode not in ('upscale', 'downscale'):
+                mode = 'upscale'
+            eng = str(s2k.get('engine') or 'ffmpeg').strip().lower()
+            bvs.append({
+                'id': det_id,
+                'kind': mode,
+                'label': _format_scale2k_version_label(mode, eng),
+                'engine': eng,
+                'path': cur_path,
+                'width': max(0, int(to_number(source.get('width'), 0))),
+                'height': max(0, int(to_number(source.get('height'), 0))),
+                'size': max(0, int(to_number(source.get('size'), 0))),
+                'storageType': 'copied' if source.get('storageType') == 'copied' else 'linked',
+                'origin': 'copied' if source.get('origin') == 'copied' else 'linked',
+                'sourceFps': to_number(source.get('sourceFps'), 24.0),
+                'createdAt': s2k.get('createdAt') or iso_now(),
+            })
+            active_id = det_id
+        elif cur_path:
+            bvs.append({
+                'id': 'original',
+                'kind': 'original',
+                'label': 'Original',
+                'engine': None,
+                'path': cur_path,
+                'width': max(0, int(to_number(source.get('width'), 0))),
+                'height': max(0, int(to_number(source.get('height'), 0))),
+                'size': max(0, int(to_number(source.get('size'), 0))),
+                'storageType': 'copied' if source.get('storageType') == 'copied' else 'linked',
+                'origin': 'copied' if source.get('origin') == 'copied' else 'linked',
+                'sourceFps': to_number(source.get('sourceFps'), 24.0),
+                'createdAt': source.get('addedAt') or iso_now(),
+            })
+            active_id = 'original'
+        else:
+            active_id = 'original'
+    else:
+        raw_active = sanitize_variant_id(source.get('activeVersionId') or '')
+        if any(bv['id'] == raw_active for bv in bvs):
+            active_id = raw_active
+        else:
+            cur_abs = os.path.abspath(str(source.get('path') or '')) if source.get('path') else ''
+            matched = next((bv for bv in bvs if cur_abs and os.path.abspath(str(bv['path'])) == cur_abs), None)
+            if matched:
+                active_id = matched['id']
+            elif any(bv['id'] == 'original' for bv in bvs):
+                active_id = 'original'
+            else:
+                active_id = bvs[0]['id']
+
+    source['baseVersions'] = bvs
+    source['activeVersionId'] = active_id
+
+    # Compute availableVersions strictly from files existing on disk (newest 2K first, then Original)
+    avail = []
+    if paths_obj and sid:
+        non_orig = sorted(
+            [bv for bv in bvs if bv['id'] != 'original'],
+            key=lambda x: str(x.get('createdAt') or ''),
+            reverse=True,
+        )
+        orig_list = [bv for bv in bvs if bv['id'] == 'original']
+        for bv in non_orig + orig_list:
+            bpath = str(bv.get('path') or '')
+            if not bpath or not os.path.isfile(bpath):
+                continue
+            try:
+                bsz = int(os.path.getsize(bpath))
+            except OSError:
+                continue
+            if bsz <= 0:
+                continue
+            w = max(0, int(to_number(bv.get('width'), source.get('width') or 0)))
+            h = max(0, int(to_number(bv.get('height'), source.get('height') or 0)))
+            res_str = '{}×{}'.format(w, h) if (w > 0 and h > 0) else 'Video'
+            base_fps = max(1, int(round(to_number(bv.get('sourceFps') or source.get('sourceFps'), 24.0))))
+            for eng, eng_label in (('rife', '48p RIFE'), ('ffmpeg', '48p FFmpeg')):
+                c48_fn = get_source_48_cache_filename(sid, eng, bv['id'])
+                c48_path = os.path.join(paths_obj['cacheDir'], c48_fn)
+                if os.path.isfile(c48_path):
+                    try:
+                        c48_sz = int(os.path.getsize(c48_path))
+                    except OSError:
+                        c48_sz = 0
+                    if c48_sz > 0:
+                        avail.append({
+                            'versionKey': '{}:48:{}'.format(bv['id'], eng),
+                            'baseVersionId': bv['id'],
+                            'baseLabel': bv['label'],
+                            'kind': bv['kind'],
+                            'engine': eng,
+                            'scaleEngine': bv.get('engine'),
+                            'fpsMode': '48',
+                            'fpsLabel': eng_label,
+                            'resolution': res_str,
+                            'width': w,
+                            'height': h,
+                            'size': c48_sz,
+                            'cacheFile': c48_fn,
+                        })
+            avail.append({
+                'versionKey': '{}:base'.format(bv['id']),
+                'baseVersionId': bv['id'],
+                'baseLabel': bv['label'],
+                'kind': bv['kind'],
+                'engine': None,
+                'scaleEngine': bv.get('engine'),
+                'fpsMode': 'base',
+                'fpsLabel': '{}p'.format(base_fps),
+                'resolution': res_str,
+                'width': w,
+                'height': h,
+                'size': bsz,
+            })
+    source['availableVersions'] = avail
+    return source
 
 
 def normalize_source_reversed_cache(source, paths_obj=None, proj_id=None):
@@ -3025,6 +3245,7 @@ def normalize_source_reversed_cache(source, paths_obj=None, proj_id=None):
         return source
     sid = str(source.get('id') or '').strip()
     pid = proj_id or (paths_obj['id'] if paths_obj else '')
+    vid = get_source_active_version_id(source)
     raw_map = source.get('reversedCache') if isinstance(source.get('reversedCache'), dict) else {}
     rev_map = {}
     specs = (
@@ -3034,33 +3255,24 @@ def normalize_source_reversed_cache(source, paths_obj=None, proj_id=None):
     )
     for cache_key, variant, eng in specs:
         entry = raw_map.get(cache_key) if isinstance(raw_map.get(cache_key), dict) else None
-        cache_file = ''
-        if entry and entry.get('cacheFile'):
-            cache_file = os.path.basename(str(entry.get('cacheFile')).strip())
-        if not cache_file and sid:
-            cache_file = get_source_rev_cache_filename(sid, variant, eng)
+        expected_cf = get_source_rev_cache_filename(sid, variant, eng, vid) if sid else ''
+        cache_file = expected_cf
         valid = False
         if paths_obj and cache_file:
             full_path = os.path.join(paths_obj['cacheDir'], cache_file)
-            if not (os.path.isfile(full_path) and os.path.getsize(full_path) > 0) and sid:
-                std_cf = get_source_rev_cache_filename(sid, variant, eng)
-                std_path = os.path.join(paths_obj['cacheDir'], std_cf)
-                if os.path.isfile(std_path) and os.path.getsize(std_path) > 0:
-                    cache_file = std_cf
-                    full_path = std_path
             valid = os.path.isfile(full_path) and os.path.getsize(full_path) > 0
-        elif entry and cache_file:
+        elif entry and entry.get('cacheFile') and os.path.basename(str(entry['cacheFile'])) == expected_cf:
             valid = True
         if valid:
             created_at = (entry.get('createdAt') if entry else None) or iso_now()
             if pid and sid:
                 if variant == '48' and eng:
-                    stream_url = '/api/projects/{}/stream/{}?variant=rev48&engine={}&r={}'.format(
-                        urllib.parse.quote(pid), urllib.parse.quote(sid), eng, urllib.parse.quote(str(created_at))
+                    stream_url = '/api/projects/{}/stream/{}?variant=rev48&engine={}&v={}&r={}'.format(
+                        urllib.parse.quote(pid), urllib.parse.quote(sid), eng, urllib.parse.quote(vid), urllib.parse.quote(str(created_at))
                     )
                 else:
-                    stream_url = '/api/projects/{}/stream/{}?variant=rev&r={}'.format(
-                        urllib.parse.quote(pid), urllib.parse.quote(sid), urllib.parse.quote(str(created_at))
+                    stream_url = '/api/projects/{}/stream/{}?variant=rev&v={}&r={}'.format(
+                        urllib.parse.quote(pid), urllib.parse.quote(sid), urllib.parse.quote(vid), urllib.parse.quote(str(created_at))
                     )
             else:
                 stream_url = entry.get('streamUrl') if entry else None
@@ -3090,6 +3302,7 @@ def normalize_source_interpolated48(source, paths_obj=None, proj_id=None):
         return source
     sid = str(source.get('id') or '').strip()
     pid = proj_id or (paths_obj['id'] if paths_obj else '')
+    vid = get_source_active_version_id(source)
     raw_map = source.get('interpolated48Engines') if isinstance(source.get('interpolated48Engines'), dict) else {}
     meta = source.get('interpolated48') if isinstance(source.get('interpolated48'), dict) else None
 
@@ -3098,28 +3311,19 @@ def normalize_source_interpolated48(source, paths_obj=None, proj_id=None):
         entry = raw_map.get(eng) if isinstance(raw_map.get(eng), dict) else None
         if entry is None and meta and normalize_interpolation_engine(meta.get('engine')) == eng:
             entry = meta
-        cache_file = ''
-        if entry and entry.get('cacheFile'):
-            cache_file = os.path.basename(str(entry.get('cacheFile')).strip())
-        if not cache_file and sid:
-            cache_file = get_source_48_cache_filename(sid, eng)
+        expected_cf = get_source_48_cache_filename(sid, eng, vid) if sid else ''
+        cache_file = expected_cf
         valid = False
         if paths_obj and cache_file:
             full_path = os.path.join(paths_obj['cacheDir'], cache_file)
-            if not (os.path.isfile(full_path) and os.path.getsize(full_path) > 0) and sid:
-                std_cf = get_source_48_cache_filename(sid, eng)
-                std_path = os.path.join(paths_obj['cacheDir'], std_cf)
-                if os.path.isfile(std_path) and os.path.getsize(std_path) > 0:
-                    cache_file = std_cf
-                    full_path = std_path
             valid = os.path.isfile(full_path) and os.path.getsize(full_path) > 0
-        elif entry and cache_file:
+        elif entry and entry.get('cacheFile') and os.path.basename(str(entry['cacheFile'])) == expected_cf:
             valid = True
         if valid:
             stream_url = entry.get('streamUrl') if entry else None
             if pid and sid:
-                stream_url = '/api/projects/{}/stream/{}?variant=48&engine={}'.format(
-                    urllib.parse.quote(pid), urllib.parse.quote(sid), eng
+                stream_url = '/api/projects/{}/stream/{}?variant=48&engine={}&v={}'.format(
+                    urllib.parse.quote(pid), urllib.parse.quote(sid), eng, urllib.parse.quote(vid)
                 )
             engines_map[eng] = {
                 'engine': eng,
@@ -3151,6 +3355,7 @@ def verify_project_sources(project, paths_obj=None):
             src_path = src.get('path')
             src['missing'] = not bool(src_path) or not os.path.exists(str(src_path))
             if paths_obj:
+                normalize_source_versions(src, paths_obj, proj_id)
                 normalize_source_interpolated48(src, paths_obj, proj_id)
                 normalize_source_reversed_cache(src, paths_obj, proj_id)
     return project
@@ -6443,6 +6648,9 @@ def _compute_export_chunk_hash(encoding_sig, chunk_duration_frames, chunk_clips,
             'needsInlineMinterpolate': bool(c.get('needsInlineMinterpolate')),
             'effectiveInterpEngine': c.get('effectiveInterpEngine'),
             'videoInputPath': os.path.abspath(str(c.get('videoInputPath') or '')) if c.get('videoInputPath') else '',
+            'activeVersionId': get_source_active_version_id(src),
+            'sourceWidth': int(to_number(src.get('width'), 0)),
+            'sourceHeight': int(to_number(src.get('height'), 0)),
         })
 
     trans_sig = [
@@ -7890,7 +8098,7 @@ def build_export_pipeline(project, paths_obj, options):
             clip['needsInlineMinterpolate'] = False
             rife_needed_by_clip.append(False)
         elif target_fps == 48 and not is_source_natively_48fps(src):
-            cache_48 = get_source_48_cache_path(paths_obj, sid, clip_engine)
+            cache_48 = get_source_48_cache_path(paths_obj, sid, clip_engine, src)
             has_cached_48 = os.path.isfile(cache_48) and os.path.getsize(cache_48) > 0
             clip['effectiveInterpEngine'] = clip_engine
             if clip_engine == 'rife' and not has_cached_48:
@@ -8357,7 +8565,7 @@ def _resolve_clip_video_input(paths_obj, clip, source, target_fps, interp_engine
     if target_fps == 48 and is_source_natively_48fps(source):
         return source.get('path') or '', True, None
     if target_fps == 48 and not is_source_natively_48fps(source):
-        cache_48 = get_source_48_cache_path(paths_obj, source['id'], clip_engine)
+        cache_48 = get_source_48_cache_path(paths_obj, source['id'], clip_engine, source)
         if os.path.isfile(cache_48) and os.path.getsize(cache_48) > 0:
             return cache_48, True, clip_engine
         return source.get('path') or '', False, None
@@ -9703,14 +9911,16 @@ def _run_source_48_generation(paths_obj, proj_id, source_id, engine, progress_cb
         return {'source': src_snapshot, 'reused': True, 'skippedNative': True}
 
     ensure_project_dirs(paths_obj)
-    cache_filename = get_source_48_cache_filename(source_id, eng)
+    variant_id = get_source_active_version_id(src_snapshot)
+    variant_prefix = get_source_variant_cache_prefix(source_id, variant_id)
+    cache_filename = get_source_48_cache_filename(source_id, eng, variant_id)
     cache_path = os.path.join(paths_obj['cacheDir'], cache_filename)
     reused = os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0
 
     if not reused:
         tmp_out = os.path.join(
             paths_obj['cacheDir'],
-            '.tmp_48fps_{}_{}_{}.mp4'.format(source_id, eng, secrets.token_hex(4)),
+            '.tmp_48fps_{}_{}_{}.mp4'.format(variant_prefix, eng, secrets.token_hex(4)),
         )
         try:
             info = _probe_video_interp_info(src_path)
@@ -9730,8 +9940,8 @@ def _run_source_48_generation(paths_obj, proj_id, source_id, engine, progress_cb
                 except Exception:
                     pass
 
-    stream_url = '/api/projects/{}/stream/{}?variant=48&engine={}'.format(
-        urllib.parse.quote(proj_id), urllib.parse.quote(source_id), eng
+    stream_url = '/api/projects/{}/stream/{}?variant=48&engine={}&v={}'.format(
+        urllib.parse.quote(proj_id), urllib.parse.quote(source_id), eng, urllib.parse.quote(variant_id)
     )
     meta = {
         'engine': eng,
@@ -9750,10 +9960,14 @@ def _run_source_48_generation(paths_obj, proj_id, source_id, engine, progress_cb
         target = next((s for s in fresh_sources if isinstance(s, dict) and s.get('id') == source_id), None)
         if target is None:
             raise RuntimeError('Source deleted during interpolation')
-        target['interpolated48'] = meta
-        eng_map = target.get('interpolated48Engines') if isinstance(target.get('interpolated48Engines'), dict) else {}
-        eng_map[eng] = meta
-        target['interpolated48Engines'] = eng_map
+        if get_source_active_version_id(target) == variant_id:
+            target['interpolated48'] = meta
+            eng_map = target.get('interpolated48Engines') if isinstance(target.get('interpolated48Engines'), dict) else {}
+            eng_map[eng] = meta
+            target['interpolated48Engines'] = eng_map
+        normalize_source_versions(target, paths_obj, proj_id)
+        normalize_source_interpolated48(target, paths_obj, proj_id)
+        normalize_source_reversed_cache(target, paths_obj, proj_id)
         fresh_proj['updatedAt'] = iso_now()
         write_project_json_atomic(paths_obj, fresh_proj)
         updated_src = copy.deepcopy(target)
@@ -9818,6 +10032,7 @@ def _enqueue_source_interpolation(paths_obj, source, engine):
     proj_id = paths_obj['id']
     source_id = source.get('id')
     eng = normalize_interpolation_engine(engine)
+    variant_id = get_source_active_version_id(source)
 
     if is_source_natively_48fps(source):
         job_id = generate_id('interp', 6)
@@ -9825,6 +10040,7 @@ def _enqueue_source_interpolation(paths_obj, source, engine):
             'id': job_id,
             'projectId': proj_id,
             'sourceId': source_id,
+            'variantId': variant_id,
             'engine': eng,
             'targetFps': 48,
             'status': 'completed',
@@ -9841,7 +10057,7 @@ def _enqueue_source_interpolation(paths_obj, source, engine):
             interp_jobs[job_id] = job
             return copy.deepcopy(job), False
 
-    cache_path = get_source_48_cache_path(paths_obj, source_id, eng)
+    cache_path = get_source_48_cache_path(paths_obj, source_id, eng, variant_id)
     if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
         res = _run_source_48_generation(paths_obj, proj_id, source_id, eng)
         job_id = generate_id('interp', 6)
@@ -9849,6 +10065,7 @@ def _enqueue_source_interpolation(paths_obj, source, engine):
             'id': job_id,
             'projectId': proj_id,
             'sourceId': source_id,
+            'variantId': variant_id,
             'engine': eng,
             'targetFps': 48,
             'status': 'completed',
@@ -9871,6 +10088,7 @@ def _enqueue_source_interpolation(paths_obj, source, engine):
             if (
                 existing.get('projectId') == proj_id
                 and existing.get('sourceId') == source_id
+                and existing.get('variantId', 'original') == variant_id
                 and existing.get('engine') == eng
                 and existing.get('status') in ('queued', 'running')
             ):
@@ -9881,6 +10099,7 @@ def _enqueue_source_interpolation(paths_obj, source, engine):
             'id': job_id,
             'projectId': proj_id,
             'sourceId': source_id,
+            'variantId': variant_id,
             'engine': eng,
             'targetFps': 48,
             'status': 'queued',
@@ -10095,7 +10314,7 @@ def _generate_reversed_video_file(input_path, out_path, progress_cb):
     return out_meta
 
 
-def _persist_source_reversed_entry(paths_obj, source_id, cache_key, variant, eng, cache_file, input_path, out_meta):
+def _persist_source_reversed_entry(paths_obj, source_id, cache_key, variant, eng, cache_file, input_path, out_meta, variant_id='original'):
     try:
         st_in = os.stat(input_path)
         src_mtime_ms = int(st_in.st_mtime * 1000)
@@ -10105,13 +10324,14 @@ def _persist_source_reversed_entry(paths_obj, source_id, cache_key, variant, eng
         src_size = None
     created_at = iso_now()
     pid = paths_obj['id']
+    vid = sanitize_variant_id(variant_id)
     if variant == '48' and eng:
-        stream_url = '/api/projects/{}/stream/{}?variant=rev48&engine={}&r={}'.format(
-            urllib.parse.quote(pid), urllib.parse.quote(source_id), eng, urllib.parse.quote(created_at)
+        stream_url = '/api/projects/{}/stream/{}?variant=rev48&engine={}&v={}&r={}'.format(
+            urllib.parse.quote(pid), urllib.parse.quote(source_id), eng, urllib.parse.quote(vid), urllib.parse.quote(created_at)
         )
     else:
-        stream_url = '/api/projects/{}/stream/{}?variant=rev&r={}'.format(
-            urllib.parse.quote(pid), urllib.parse.quote(source_id), urllib.parse.quote(created_at)
+        stream_url = '/api/projects/{}/stream/{}?variant=rev&v={}&r={}'.format(
+            urllib.parse.quote(pid), urllib.parse.quote(source_id), urllib.parse.quote(vid), urllib.parse.quote(created_at)
         )
     entry = {
         'variant': variant,
@@ -10133,9 +10353,13 @@ def _persist_source_reversed_entry(paths_obj, source_id, cache_key, variant, eng
         target = next((s for s in (fresh.get('sources') or []) if isinstance(s, dict) and s.get('id') == source_id), None)
         if not target:
             return entry, None
-        rmap = target.get('reversedCache') if isinstance(target.get('reversedCache'), dict) else {}
-        rmap[cache_key] = entry
-        target['reversedCache'] = rmap
+        if get_source_active_version_id(target) == vid:
+            rmap = target.get('reversedCache') if isinstance(target.get('reversedCache'), dict) else {}
+            rmap[cache_key] = entry
+            target['reversedCache'] = rmap
+        normalize_source_versions(target, paths_obj, pid)
+        normalize_source_interpolated48(target, paths_obj, pid)
+        normalize_source_reversed_cache(target, paths_obj, pid)
         fresh['updatedAt'] = iso_now()
         write_project_json_atomic(paths_obj, fresh)
         return entry, copy.deepcopy(target)
@@ -10154,6 +10378,7 @@ def _reverse_worker_loop():
                 job['percent'] = 1
                 proj_id = job['projectId']
                 source_id = job['sourceId']
+                variant_id = job.get('variantId') or 'original'
                 variant = job['variant']
                 eng = job['engine']
                 cache_key = job['cacheKey']
@@ -10174,7 +10399,7 @@ def _reverse_worker_loop():
 
             out_meta = _generate_reversed_video_file(input_path, cache_path, _on_pct)
             entry, updated_src = _persist_source_reversed_entry(
-                paths_obj, source_id, cache_key, variant, eng, cache_file, input_path, out_meta
+                paths_obj, source_id, cache_key, variant, eng, cache_file, input_path, out_meta, variant_id
             )
             with reverse_jobs_lock:
                 jj = reverse_jobs.get(job_id)
@@ -10205,12 +10430,13 @@ def _ensure_reverse_worker_started():
 def _enqueue_source_reverse(paths_obj, source, variant='orig', engine=None):
     proj_id = paths_obj['id']
     source_id = source.get('id')
+    variant_id = get_source_active_version_id(source)
     req_var = '48' if str(variant or '').strip().lower() == '48' else 'orig'
     req_eng = normalize_interpolation_engine(engine) if req_var == '48' else None
 
     input_path = source.get('path') or ''
     if req_var == '48':
-        c48 = get_source_48_cache_path(paths_obj, source_id, req_eng)
+        c48 = get_source_48_cache_path(paths_obj, source_id, req_eng, variant_id)
         if os.path.isfile(c48) and os.path.getsize(c48) > 0:
             input_path = c48
         else:
@@ -10218,8 +10444,8 @@ def _enqueue_source_reverse(paths_obj, source, variant='orig', engine=None):
             req_eng = None
 
     cache_key = get_source_rev_cache_key(req_var, req_eng)
-    cache_file = get_source_rev_cache_filename(source_id, req_var, req_eng)
-    cache_path = get_source_rev_cache_path(paths_obj, source_id, req_var, req_eng)
+    cache_file = get_source_rev_cache_filename(source_id, req_var, req_eng, variant_id)
+    cache_path = get_source_rev_cache_path(paths_obj, source_id, req_var, req_eng, variant_id)
 
     rmap = source.get('reversedCache') if isinstance(source.get('reversedCache'), dict) else {}
     existing_entry = rmap.get(cache_key) if isinstance(rmap.get(cache_key), dict) else None
@@ -10241,7 +10467,7 @@ def _enqueue_source_reverse(paths_obj, source, variant='orig', engine=None):
         if not existing_entry or not existing_entry.get('durationSec'):
             out_meta = _probe_reverse_input_info(cache_path)
             entry, updated_src = _persist_source_reversed_entry(
-                paths_obj, source_id, cache_key, req_var, req_eng, cache_file, input_path, out_meta
+                paths_obj, source_id, cache_key, req_var, req_eng, cache_file, input_path, out_meta, variant_id
             )
         else:
             entry = existing_entry
@@ -10249,7 +10475,7 @@ def _enqueue_source_reverse(paths_obj, source, variant='orig', engine=None):
         job_id = generate_id('rev', 6)
         now = iso_now()
         job = {
-            'id': job_id, 'projectId': proj_id, 'sourceId': source_id,
+            'id': job_id, 'projectId': proj_id, 'sourceId': source_id, 'variantId': variant_id,
             'variant': req_var, 'engine': req_eng, 'cacheKey': cache_key,
             'status': 'completed', 'percent': 100, 'cached': True,
             'reversedCacheEntry': entry, 'source': updated_src, 'error': None,
@@ -10265,6 +10491,7 @@ def _enqueue_source_reverse(paths_obj, source, variant='orig', engine=None):
             if (
                 existing.get('projectId') == proj_id
                 and existing.get('sourceId') == source_id
+                and existing.get('variantId', 'original') == variant_id
                 and existing.get('cacheKey') == cache_key
                 and existing.get('status') in ('queued', 'running')
             ):
@@ -10272,7 +10499,7 @@ def _enqueue_source_reverse(paths_obj, source, variant='orig', engine=None):
                 return copy.deepcopy(pub), True
         job_id = generate_id('rev', 6)
         job = {
-            'id': job_id, 'projectId': proj_id, 'sourceId': source_id,
+            'id': job_id, 'projectId': proj_id, 'sourceId': source_id, 'variantId': variant_id,
             'variant': req_var, 'engine': req_eng, 'cacheKey': cache_key,
             'inputPath': input_path, 'cachePath': cache_path, 'cacheFile': cache_file,
             'status': 'queued', 'percent': 0, 'cached': False,
@@ -10663,8 +10890,9 @@ def _scale2k_worker_loop():
             if cancel_ev.is_set():
                 raise _ExportCancelledError('2K scaling cancelled by user')
 
+            hex_tok = secrets.token_hex(3)
             orig_stem = sanitize_filename_component(os.path.splitext(os.path.basename(src_path))[0]).strip() or source_id
-            final_name = '{}_2k_{}.mp4'.format(orig_stem[:60], secrets.token_hex(3))
+            final_name = '{}_2k_{}.mp4'.format(orig_stem[:60], hex_tok)
             final_path = os.path.join(paths_obj['sourcesDir'], final_name)
             os.replace(tmp_out, final_path)
             tmp_out = None
@@ -10673,15 +10901,6 @@ def _scale2k_worker_loop():
             thumb_path = os.path.join(paths_obj['cacheDir'], source_id + '.jpg')
             try:
                 generate_thumbnail(final_path, thumb_path)
-            except Exception:
-                pass
-
-            try:
-                for fn in os.listdir(paths_obj['cacheDir']):
-                    if (fn.startswith(source_id + '_48fps_') or fn.startswith(source_id + '_rev_')) and fn.lower().endswith('.mp4'):
-                        fp = os.path.join(paths_obj['cacheDir'], fn)
-                        if os.path.isfile(fp) and not os.path.islink(fp):
-                            os.unlink(fp)
             except Exception:
                 pass
 
@@ -10694,12 +10913,56 @@ def _scale2k_worker_loop():
                 src_obj = next((s for s in (proj.get('sources') or []) if isinstance(s, dict) and s.get('id') == source_id), None)
                 if not src_obj:
                     raise RuntimeError('Source deleted during 2K scaling')
+                normalize_source_versions(src_obj, paths_obj, proj_id)
+                bvs = src_obj.get('baseVersions') if isinstance(src_obj.get('baseVersions'), list) else []
+                if not any(isinstance(b, dict) and b.get('id') == 'original' for b in bvs):
+                    orig_sz = 0
+                    if os.path.isfile(src_path):
+                        try:
+                            orig_sz = int(os.path.getsize(src_path))
+                        except OSError:
+                            orig_sz = int(to_number(src_obj.get('size'), 0))
+                    bvs.insert(0, {
+                        'id': 'original',
+                        'kind': 'original',
+                        'label': 'Original',
+                        'engine': None,
+                        'path': src_path,
+                        'width': int(orig_w),
+                        'height': int(orig_h),
+                        'size': orig_sz,
+                        'storageType': 'copied' if src_obj.get('storageType') == 'copied' else 'linked',
+                        'origin': 'copied' if src_obj.get('origin') == 'copied' else 'linked',
+                        'sourceFps': to_number(src_obj.get('sourceFps'), 24.0),
+                        'createdAt': src_obj.get('addedAt') or iso_now(),
+                    })
+                new_ver_id = '2k_' + hex_tok
+                new_size = int(os.path.getsize(final_path))
+                new_w = int(probed.get('width') or tw)
+                new_h = int(probed.get('height') or th)
+                now_ts = iso_now()
+                bvs.append({
+                    'id': new_ver_id,
+                    'kind': mode,
+                    'label': _format_scale2k_version_label(mode, engine),
+                    'engine': engine,
+                    'path': final_path,
+                    'width': new_w,
+                    'height': new_h,
+                    'size': new_size,
+                    'storageType': 'copied',
+                    'origin': 'copied',
+                    'sourceFps': to_number(src_obj.get('sourceFps'), 24.0),
+                    'createdAt': now_ts,
+                })
+                src_obj['baseVersions'] = bvs
+                src_obj['activeVersionId'] = new_ver_id
                 src_obj['path'] = final_path
                 src_obj['storageType'] = 'copied'
                 src_obj['origin'] = 'copied'
-                src_obj['width'] = int(probed.get('width') or tw)
-                src_obj['height'] = int(probed.get('height') or th)
-                src_obj['size'] = int(os.path.getsize(final_path))
+                src_obj['width'] = new_w
+                src_obj['height'] = new_h
+                src_obj['size'] = new_size
                 if os.path.isfile(thumb_path):
                     src_obj['thumbnailUrl'] = '/api/projects/{}/cache/{}?v={}'.format(
                         urllib.parse.quote(proj_id), urllib.parse.quote(source_id + '.jpg'), int(time.time())
@@ -10713,10 +10976,14 @@ def _scale2k_worker_loop():
                     'origWidth': int(orig_w),
                     'origHeight': int(orig_h),
                     'origPath': src_path,
-                    'createdAt': iso_now(),
+                    'createdAt': now_ts,
                 }
-                proj['updatedAt'] = iso_now()
+                normalize_source_versions(src_obj, paths_obj, proj_id)
+                normalize_source_interpolated48(src_obj, paths_obj, proj_id)
+                normalize_source_reversed_cache(src_obj, paths_obj, proj_id)
+                proj['updatedAt'] = now_ts
                 write_project_json_atomic(paths_obj, proj)
+                verify_project_sources(proj, paths_obj)
                 updated_src = copy.deepcopy(src_obj)
                 updated_proj = copy.deepcopy(proj)
 
@@ -11410,6 +11677,7 @@ RE_PROJECT_REVERSE = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/reverse
 RE_PROJECT_REVERSE_LIST = re.compile(r'^/api/projects/([^/]+)/reverse$')
 RE_PROJECT_REVERSE_JOB = re.compile(r'^/api/projects/([^/]+)/reverse/([^/]+)$')
 RE_PROJECT_SCALE2K = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/scale-2k$')
+RE_PROJECT_SELECT_VERSION = re.compile(r'^/api/projects/([^/]+)/sources/([^/]+)/select-version$')
 RE_PROJECT_SCALE2K_LIST = re.compile(r'^/api/projects/([^/]+)/scale-2k$')
 RE_PROJECT_SCALE2K_JOB = re.compile(r'^/api/projects/([^/]+)/scale-2k/([^/]+)$')
 RE_PROJECT_SCALE2K_CANCEL = re.compile(r'^/api/projects/([^/]+)/scale-2k/([^/]+)/cancel$')
@@ -12308,6 +12576,13 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         m = RE_PROJECT_SCALE2K_CANCEL.match(req_path)
         if m:
             return self._handle_cancel_scale2k(
+                urllib.parse.unquote(m.group(1)),
+                urllib.parse.unquote(m.group(2)),
+            )
+
+        m = RE_PROJECT_SELECT_VERSION.match(req_path)
+        if m:
+            return self._handle_select_source_version(
                 urllib.parse.unquote(m.group(1)),
                 urllib.parse.unquote(m.group(2)),
             )
@@ -13238,36 +13513,36 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                             continue
                         base_src = existing_sources_by_id[sid]
                         s_copy = dict(s)
-                        # Always preserve server-authoritative filesystem path & storageType
+                        # Always preserve server-authoritative filesystem path, dimensions & version registry
                         s_copy['path'] = base_src.get('path')
                         s_copy['storageType'] = base_src.get('storageType')
-                        if not s_copy.get('interpolated48') and sid in existing_interp_by_id:
+                        s_copy['origin'] = base_src.get('origin')
+                        if base_src.get('width') is not None:
+                            s_copy['width'] = base_src.get('width')
+                        if base_src.get('height') is not None:
+                            s_copy['height'] = base_src.get('height')
+                        if base_src.get('size') is not None:
+                            s_copy['size'] = base_src.get('size')
+                        if base_src.get('activeVersionId'):
+                            s_copy['activeVersionId'] = base_src.get('activeVersionId')
+                        if isinstance(base_src.get('baseVersions'), list):
+                            s_copy['baseVersions'] = copy.deepcopy(base_src['baseVersions'])
+                        if sid in existing_interp_by_id:
                             s_copy['interpolated48'] = dict(existing_interp_by_id[sid])
-                        if isinstance(s_copy.get('interpolated48'), dict) and s_copy['interpolated48'].get('cacheFile'):
-                            s_copy['interpolated48'] = dict(s_copy['interpolated48'])
-                            s_copy['interpolated48']['cacheFile'] = os.path.basename(str(s_copy['interpolated48']['cacheFile']))
+                        else:
+                            s_copy.pop('interpolated48', None)
                         if sid in existing_interp_engines_by_id:
-                            next_map = dict(existing_interp_engines_by_id[sid])
-                            if isinstance(s_copy.get('interpolated48Engines'), dict):
-                                for eng_k, eng_v in s_copy['interpolated48Engines'].items():
-                                    if eng_k in ALLOWED_INTERP_ENGINES and isinstance(eng_v, dict):
-                                        vc = dict(eng_v)
-                                        if vc.get('cacheFile'):
-                                            vc['cacheFile'] = os.path.basename(str(vc['cacheFile']))
-                                        next_map[eng_k] = vc
-                            s_copy['interpolated48Engines'] = next_map
-                        if sid in existing_rev_by_id or isinstance(s_copy.get('reversedCache'), dict):
-                            next_rev = dict(existing_rev_by_id.get(sid) or {})
-                            if isinstance(s_copy.get('reversedCache'), dict):
-                                for rk, rv in s_copy['reversedCache'].items():
-                                    if rk in ('orig', '48_ffmpeg', '48_rife') and isinstance(rv, dict):
-                                        rvc = dict(rv)
-                                        if rvc.get('cacheFile'):
-                                            rvc['cacheFile'] = os.path.basename(str(rvc['cacheFile']))
-                                        next_rev[rk] = rvc
-                            s_copy['reversedCache'] = next_rev
+                            s_copy['interpolated48Engines'] = copy.deepcopy(existing_interp_engines_by_id[sid])
+                        else:
+                            s_copy['interpolated48Engines'] = {}
+                        if sid in existing_rev_by_id:
+                            s_copy['reversedCache'] = copy.deepcopy(existing_rev_by_id[sid])
+                        else:
+                            s_copy['reversedCache'] = {}
                         if sid in existing_scaled2k_by_id:
                             s_copy['scaled2k'] = dict(existing_scaled2k_by_id[sid])
+                        else:
+                            s_copy.pop('scaled2k', None)
                         merged_sources.append(s_copy)
                     merged['sources'] = merged_sources
                 else:
@@ -13528,11 +13803,24 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
         for s in sources_list:
             if not isinstance(s, dict):
                 continue
-            if s.get('id') in used_ids and s.get('path'):
-                try:
-                    used_disk_paths.add(os.path.realpath(str(s['path'])))
-                except OSError:
-                    pass
+            if s.get('id') in used_ids:
+                if s.get('path'):
+                    try:
+                        used_disk_paths.add(os.path.realpath(str(s['path'])))
+                    except OSError:
+                        pass
+                for bv in (s.get('baseVersions') or []):
+                    if isinstance(bv, dict) and bv.get('path'):
+                        try:
+                            used_disk_paths.add(os.path.realpath(str(bv['path'])))
+                        except OSError:
+                            pass
+                s2k = s.get('scaled2k') if isinstance(s.get('scaled2k'), dict) else None
+                if s2k and s2k.get('origPath'):
+                    try:
+                        used_disk_paths.add(os.path.realpath(str(s2k['origPath'])))
+                    except OSError:
+                        pass
 
         files_to_delete_map = {}
 
@@ -13664,7 +13952,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 active_bridge_hashes.add(bh)
 
         re_bridge = re.compile(r'^bridge_([0-9a-fA-F]{8,64})(?:\.mp4|_preview\.jpg|\.json)$')
-        re_src_cache = re.compile(r'^(src_[a-zA-Z0-9_-]+?)(?:_rev_|_48fps_|_thumb|_peaks|\.)')
+        re_src_cache = re.compile(r'^(src_[a-zA-Z0-9_-]+?)(?:_v_|_rev_|_48fps_|_thumb|_peaks|\.)')
         if os.path.isdir(cache_dir):
             for fname in sorted(os.listdir(cache_dir)):
                 if fname == '.DS_Store' or fname.startswith('._'):
@@ -14599,7 +14887,11 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             if os.path.isdir(paths_obj['cacheDir']) and source_id:
                 try:
                     for entry in os.listdir(paths_obj['cacheDir']):
-                        if entry.startswith(source_id + '_48fps_'):
+                        if (
+                            entry.startswith(source_id + '_48fps_')
+                            or entry.startswith(source_id + '_rev_')
+                            or entry.startswith(source_id + '_v_')
+                        ):
                             cf = os.path.join(paths_obj['cacheDir'], entry)
                             if os.path.isfile(cf):
                                 os.unlink(cf)
@@ -14664,6 +14956,11 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     candidate_files.add(os.path.join(paths_obj['root'], 'media', os.path.basename(target_source['name'])))
                 if target_source.get('path') and target_source.get('origin') == 'copied':
                     candidate_files.add(os.path.join(paths_obj['sourcesDir'], os.path.basename(str(target_source['path']))))
+                for bv in (target_source.get('baseVersions') or []):
+                    if isinstance(bv, dict) and bv.get('path'):
+                        resolved_bv = os.path.abspath(str(bv['path']))
+                        if resolved_bv.startswith(project_root_resolved + os.sep):
+                            candidate_files.add(resolved_bv)
 
                 other_paths = {
                     os.path.abspath(str(s['path']))
@@ -14730,17 +15027,15 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                 candidates = []
                 if req_variant == 'rev48':
                     if req_eng in ALLOWED_INTERP_ENGINES:
-                        candidates.append(get_source_rev_cache_path(paths_obj, source_id, '48', req_eng))
-                    candidates.append(get_source_rev_cache_path(paths_obj, source_id, 'orig', None))
+                        candidates.append(get_source_rev_cache_path(paths_obj, source_id, '48', req_eng, source))
+                    candidates.append(get_source_rev_cache_path(paths_obj, source_id, 'orig', None, source))
                 elif req_variant == 'rev':
-                    candidates.append(get_source_rev_cache_path(paths_obj, source_id, 'orig', None))
+                    candidates.append(get_source_rev_cache_path(paths_obj, source_id, 'orig', None, source))
                 else:
                     if req_eng in ALLOWED_INTERP_ENGINES:
-                        candidates.append(get_source_48_cache_path(paths_obj, source_id, req_eng))
-                    meta48 = source.get('interpolated48')
-                    if isinstance(meta48, dict) and meta48.get('cacheFile'):
-                        candidates.append(os.path.join(paths_obj['cacheDir'], os.path.basename(str(meta48['cacheFile']))))
-                    candidates.append(get_source_48_cache_path(paths_obj, source_id, project.get('interpolationEngine')))
+                        candidates.append(get_source_48_cache_path(paths_obj, source_id, req_eng, source))
+                    else:
+                        candidates.append(get_source_48_cache_path(paths_obj, source_id, project.get('interpolationEngine'), source))
                 for cand in candidates:
                     if not cand:
                         continue
@@ -15958,7 +16253,7 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
             if not source.get('path') or not os.path.isfile(str(source['path'])):
                 return self.send_json(404, {'error': 'Source video file is missing on disk'})
 
-            cache_path = get_source_48_cache_path(paths_obj, source_id, eng)
+            cache_path = get_source_48_cache_path(paths_obj, source_id, eng, source)
             has_cache = os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0
             if eng == 'rife' and not is_source_natively_48fps(source) and not has_cache:
                 if not (rife_path and rife_model_dir):
@@ -15970,6 +16265,120 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
 
             job, queued = _enqueue_source_interpolation(paths_obj, source, eng)
             return self.send_json(202 if queued else 200, {'job': job})
+        except Exception as exc:
+            return self.send_json(500, {'error': str(exc)})
+
+    def _handle_select_source_version(self, proj_id, source_id):
+        paths_obj = get_project_paths(proj_id)
+        if not paths_obj:
+            self._drain_request_body()
+            return self.send_json(400, {'error': 'Invalid project id'})
+        try:
+            body = self.read_json_body()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        try:
+            with project_write_lock:
+                project = read_project_json(paths_obj)
+                if not project:
+                    return self.send_json(404, {'error': 'Project not found'})
+                normalize_project_data(project)
+                source = next((s for s in (project.get('sources') or []) if isinstance(s, dict) and s.get('id') == source_id), None)
+                if not source:
+                    return self.send_json(404, {'error': 'Source not found in project'})
+                if source.get('mediaType') != 'video':
+                    return self.send_json(400, {'error': 'Only video sources have selectable versions'})
+                normalize_source_versions(source, paths_obj, proj_id)
+                bvs = source.get('baseVersions') if isinstance(source.get('baseVersions'), list) else []
+                req_base_id = sanitize_variant_id(body.get('baseVersionId') or source.get('activeVersionId') or 'original')
+                bv = next((b for b in bvs if b.get('id') == req_base_id), None)
+                if not bv:
+                    return self.send_json(404, {'error': 'Requested video version not found'})
+                bv_path = str(bv.get('path') or '')
+                if not bv_path or not os.path.isfile(bv_path) or os.path.getsize(bv_path) <= 0:
+                    return self.send_json(404, {'error': 'Selected video version file is missing on disk'})
+                fps_mode = '48' if str(body.get('fpsMode') or 'base').strip().lower() == '48' else 'base'
+                req_eng = None
+                if fps_mode == '48':
+                    raw_eng = str(body.get('engine') or '').strip().lower()
+                    if raw_eng not in ALLOWED_INTERP_ENGINES:
+                        return self.send_json(400, {'error': 'engine must be rife or ffmpeg for 48p version'})
+                    req_eng = raw_eng
+                    c48_path = get_source_48_cache_path(paths_obj, source_id, req_eng, bv['id'])
+                    if not (os.path.isfile(c48_path) and os.path.getsize(c48_path) > 0):
+                        return self.send_json(404, {'error': 'Selected 48 fps version cache is missing on disk'})
+
+                source['activeVersionId'] = bv['id']
+                source['path'] = bv_path
+                source['storageType'] = bv.get('storageType') or 'linked'
+                source['origin'] = bv.get('origin') or 'linked'
+                source['width'] = int(to_number(bv.get('width'), source.get('width') or 0))
+                source['height'] = int(to_number(bv.get('height'), source.get('height') or 0))
+                try:
+                    source['size'] = int(os.path.getsize(bv_path))
+                except OSError:
+                    source['size'] = int(to_number(bv.get('size'), 0))
+
+                if bv.get('kind') == 'original':
+                    source['scaled2k'] = None
+                else:
+                    orig_bv = next((b for b in bvs if b.get('id') == 'original'), None)
+                    source['scaled2k'] = {
+                        'mode': bv.get('kind') or 'upscale',
+                        'engine': bv.get('engine') or 'ffmpeg',
+                        'origWidth': int(to_number((orig_bv or {}).get('width'), source['width'])),
+                        'origHeight': int(to_number((orig_bv or {}).get('height'), source['height'])),
+                        'origPath': (orig_bv or {}).get('path') or bv_path,
+                        'createdAt': bv.get('createdAt') or iso_now(),
+                    }
+
+                thumb_path = os.path.join(paths_obj['cacheDir'], source_id + '.jpg')
+                try:
+                    generate_thumbnail(bv_path, thumb_path)
+                except Exception:
+                    pass
+                if os.path.isfile(thumb_path):
+                    source['thumbnailUrl'] = '/api/projects/{}/cache/{}?v={}'.format(
+                        urllib.parse.quote(proj_id), urllib.parse.quote(source_id + '.jpg'), int(time.time())
+                    )
+
+                source['interpolated48'] = None
+                source['interpolated48Engines'] = {}
+                source['reversedCache'] = {}
+                normalize_source_versions(source, paths_obj, proj_id)
+                normalize_source_interpolated48(source, paths_obj, proj_id)
+                normalize_source_reversed_cache(source, paths_obj, proj_id)
+                if fps_mode == '48' and req_eng and req_eng in (source.get('interpolated48Engines') or {}):
+                    source['interpolated48'] = source['interpolated48Engines'][req_eng]
+
+                # Update forced48Engine on target Track 1 clip(s)
+                raw_clip_ids = body.get('clipIds')
+                clip_id_set = {str(cid) for cid in raw_clip_ids if cid} if isinstance(raw_clip_ids, list) and raw_clip_ids else None
+                t1 = (project.get('tracks') or {}).get('track1') or []
+                proj_fps = normalize_target_fps(project.get('targetFps'))
+                proj_eng = normalize_interpolation_engine(project.get('interpolationEngine'))
+                for clip in t1:
+                    if not isinstance(clip, dict) or clip.get('sourceId') != source_id:
+                        continue
+                    if clip_id_set is not None and clip.get('id') not in clip_id_set:
+                        continue
+                    if fps_mode == '48' and req_eng:
+                        if proj_fps == 48 and proj_eng == req_eng:
+                            clip.pop('forced48Engine', None)
+                        else:
+                            clip['forced48Engine'] = req_eng
+                    else:
+                        if proj_fps == 48 and not is_source_natively_48fps(source):
+                            clip['forced48Engine'] = 'keep24'
+                        else:
+                            clip.pop('forced48Engine', None)
+
+                project['updatedAt'] = iso_now()
+                verify_project_sources(project, paths_obj)
+                write_project_json_atomic(paths_obj, project)
+                return self.send_json(200, {'ok': True, 'project': project, 'source': source})
         except Exception as exc:
             return self.send_json(500, {'error': str(exc)})
 
@@ -16127,8 +16536,8 @@ class GCutRequestHandler(BaseHTTPRequestHandler):
                     and s.get('path')
                     and os.path.isfile(str(s['path']))
                     and not (
-                        os.path.isfile(get_source_48_cache_path(paths_obj, s['id'], 'rife'))
-                        and os.path.getsize(get_source_48_cache_path(paths_obj, s['id'], 'rife')) > 0
+                        os.path.isfile(get_source_48_cache_path(paths_obj, s['id'], 'rife', s))
+                        and os.path.getsize(get_source_48_cache_path(paths_obj, s['id'], 'rife', s)) > 0
                     )
                     for s, pair_eng in in_use_pairs
                 )

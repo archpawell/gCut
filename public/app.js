@@ -379,6 +379,9 @@
     scale2kStatusText: document.getElementById('scale2kStatusText'),
     sourceContextMenu: document.getElementById('sourceContextMenu'),
     sourceCtxHeader: document.getElementById('sourceCtxHeader'),
+    sourceCtxVersionsSection: document.getElementById('sourceCtxVersionsSection'),
+    sourceCtxVersionsList: document.getElementById('sourceCtxVersionsList'),
+    sourceCtxVersionsDivider: document.getElementById('sourceCtxVersionsDivider'),
     ctxSourceJumpTimelineBtn: document.getElementById('ctxSourceJumpTimelineBtn'),
     ctxSourceScaleDivider: document.getElementById('ctxSourceScaleDivider'),
     ctxSourceUpscale2kBtn: document.getElementById('ctxSourceUpscale2kBtn'),
@@ -907,6 +910,10 @@
     fxCtxDeleteBtn: document.getElementById('fxCtxDeleteBtn'),
     videoClipContextMenu: document.getElementById('videoClipContextMenu'),
     videoCtxHeader: document.getElementById('videoCtxHeader'),
+    videoCtxVersionsSection: document.getElementById('videoCtxVersionsSection'),
+    videoCtxVersionsList: document.getElementById('videoCtxVersionsList'),
+    videoCtxVersionsDivider: document.getElementById('videoCtxVersionsDivider'),
+    videoCtxVersionsLabelText: document.getElementById('videoCtxVersionsLabelText'),
     ctxDuplicateVideoBtn: document.getElementById('ctxDuplicateVideoBtn'),
     ctxDuplicateVideoLabel: document.getElementById('ctxDuplicateVideoLabel'),
     ctxLockGroupBtn: document.getElementById('ctxLockGroupBtn'),
@@ -3645,14 +3652,24 @@
     const idx = list.findIndex((s) => s.id === updatedSrc.id);
     if (idx !== -1) {
       const prev = list[idx];
-      const mergedEngines = {
-        ...(prev.interpolated48Engines && typeof prev.interpolated48Engines === 'object' ? prev.interpolated48Engines : {}),
-        ...(updatedSrc.interpolated48Engines && typeof updatedSrc.interpolated48Engines === 'object' ? updatedSrc.interpolated48Engines : {}),
-      };
+      const sameVariant = (prev.activeVersionId || 'original') === (updatedSrc.activeVersionId || 'original');
+      const mergedEngines = sameVariant
+        ? {
+            ...(prev.interpolated48Engines && typeof prev.interpolated48Engines === 'object' ? prev.interpolated48Engines : {}),
+            ...(updatedSrc.interpolated48Engines && typeof updatedSrc.interpolated48Engines === 'object' ? updatedSrc.interpolated48Engines : {}),
+          }
+        : {
+            ...(updatedSrc.interpolated48Engines && typeof updatedSrc.interpolated48Engines === 'object' ? updatedSrc.interpolated48Engines : {}),
+          };
       if (updatedSrc.interpolated48?.engine && updatedSrc.interpolated48?.cacheFile) {
         mergedEngines[updatedSrc.interpolated48.engine] = updatedSrc.interpolated48;
       }
-      list[idx] = { ...prev, ...updatedSrc, interpolated48Engines: mergedEngines };
+      list[idx] = {
+        ...prev,
+        ...updatedSrc,
+        interpolated48Engines: mergedEngines,
+        interpolated48: updatedSrc.interpolated48 ?? (mergedEngines.rife || mergedEngines.ffmpeg || null),
+      };
     }
     renderSourcesList();
     renderAllTimelineClips();
@@ -5503,12 +5520,13 @@
       });
 
       if (!src.missing && (src.mediaType === 'video' || src.mediaType === 'audio')) {
+        const hasMultipleVersions = Array.isArray(src.availableVersions) && src.availableVersions.length >= 2;
         card.title =
           src.mediaType === 'video'
-            ? (inUse ? 'Click to preview • Right-click for Timeline / 2K options' : 'Click to preview video • Drag to add to timeline')
+            ? (inUse || hasMultipleVersions ? 'Click to preview • Right-click for Versions / Timeline / 2K options' : 'Click to preview • Right-click for Versions / 2K options')
             : 'Click to preview audio • Drag to add to timeline';
         card.addEventListener('click', () => startSourcePreview(src.id));
-        if (src.mediaType === 'video' && inUse) {
+        if (src.mediaType === 'video') {
           card.addEventListener('contextmenu', (e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -9637,6 +9655,9 @@
       params.push('variant=48', `engine=${encodeURIComponent(engine)}`);
     }
     const rev = revToken || (src ? (src.relinkedAt || src.addedAt || '') : '');
+    if (src) {
+      params.push(`v=${encodeURIComponent(src.activeVersionId || 'original')}`);
+    }
     if (rev) {
       params.push(`r=${encodeURIComponent(rev)}`);
     }
@@ -14402,13 +14423,140 @@
     }
   }
 
+  function getActiveVersionKeyForContext(src, clip = null) {
+    if (!src) return '';
+    const baseId = src.activeVersionId || 'original';
+    const refClip = clip || (state.project?.tracks?.track1 || []).find((c) => c && c.sourceId === src.id) || null;
+    if (refClip) {
+      const cfg = getClipEffective48Config(refClip);
+      if (cfg.enabled && !cfg.keep24 && !isSourceNatively48(src) && isSourceReady48(src, cfg.engine)) {
+        return `${baseId}:48:${cfg.engine}`;
+      }
+      return `${baseId}:base`;
+    }
+    if (getProjectTargetFps() === 48 && !isSourceNatively48(src)) {
+      const projEng = getProjectInterpEngine();
+      if (isSourceReady48(src, projEng)) return `${baseId}:48:${projEng}`;
+    }
+    return `${baseId}:base`;
+  }
+
+  function getDisplayAvailableVersions(src) {
+    if (!src || src.mediaType !== 'video') return [];
+    if (Array.isArray(src.availableVersions) && src.availableVersions.length > 0) {
+      return src.availableVersions;
+    }
+    const w = Math.round(Number(src.width) || 0);
+    const h = Math.round(Number(src.height) || 0);
+    const resStr = w > 0 && h > 0 ? `${w}×${h}` : 'Video';
+    const baseFps = Math.max(1, Math.round(Number(src.sourceFps) || 24));
+    const baseId = src.activeVersionId || 'original';
+    const baseLabel = src.scaled2k ? `2K ${src.scaled2k.mode === 'downscale' ? 'Downscale' : (src.scaled2k.engine || '2K')}` : 'Original';
+    const fallback = [];
+    if (isSourceReady48(src, 'rife')) {
+      fallback.push({ versionKey: `${baseId}:48:rife`, baseVersionId: baseId, baseLabel, fpsMode: '48', fpsLabel: '48p RIFE', engine: 'rife', resolution: resStr });
+    }
+    if (isSourceReady48(src, 'ffmpeg')) {
+      fallback.push({ versionKey: `${baseId}:48:ffmpeg`, baseVersionId: baseId, baseLabel, fpsMode: '48', fpsLabel: '48p FFmpeg', engine: 'ffmpeg', resolution: resStr });
+    }
+    fallback.push({ versionKey: `${baseId}:base`, baseVersionId: baseId, baseLabel, fpsMode: 'base', fpsLabel: `${baseFps}p`, engine: null, resolution: resStr });
+    return fallback;
+  }
+
+  async function selectSourceVersion(sourceId, ver, { clipIds = null } = {}) {
+    if (!state.project || !sourceId || !ver) return;
+    const projectId = state.project.id;
+    const prevSrc = getSourceById(sourceId);
+    try {
+      const res = await apiJson(
+        `/api/projects/${encodeURIComponent(projectId)}/sources/${encodeURIComponent(sourceId)}/select-version`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            baseVersionId: ver.baseVersionId,
+            fpsMode: ver.fpsMode || 'base',
+            engine: ver.engine || null,
+            clipIds: Array.isArray(clipIds) && clipIds.length > 0 ? clipIds : null,
+          }),
+        }
+      );
+      if (res?.project && state.project && state.project.id === projectId) {
+        state.project = normalizeProjectModel(res.project);
+      }
+      ['A', 'B'].forEach((slot) => {
+        const st = state.slotState[slot];
+        if (st && st.sourceId === sourceId) {
+          st.streamUrl = null;
+          st.sourceId = null;
+        }
+      });
+      if (state.previewSourceId === sourceId) {
+        startSourcePreview(sourceId);
+      }
+      renderSourcesList();
+      renderTimelineAndInspector();
+      syncProjectFpsUI();
+      if (!state.previewSourceId) {
+        syncPreviewAtCurrentFrame();
+      }
+      const labelName = res?.source?.name || prevSrc?.name || 'Video';
+      showToast(`Switched "${labelName}" to ${ver.baseLabel} • ${ver.fpsLabel} (${ver.resolution})`, 'success');
+    } catch (err) {
+      showToast(`Could not switch version: ${err.message}`, 'error');
+    }
+  }
+
+  function renderVideoVersionsMenu(sectionEl, listEl, dividerEl, src, { clip = null, clipIds = null, closeMenu = null } = {}) {
+    if (!sectionEl || !listEl || !dividerEl) return;
+    const versions = getDisplayAvailableVersions(src);
+    if (!src || src.mediaType !== 'video' || versions.length === 0) {
+      sectionEl.classList.add('hidden');
+      dividerEl.classList.add('hidden');
+      listEl.innerHTML = '';
+      return;
+    }
+    const activeKey = getActiveVersionKeyForContext(src, clip);
+    listEl.innerHTML = '';
+    for (const ver of versions) {
+      const isActive = ver.versionKey === activeKey;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `video-version-btn${isActive ? ' is-active' : ''}`;
+      btn.setAttribute('role', 'menuitem');
+      btn.dataset.versionKey = ver.versionKey;
+      const pillClass = ver.fpsMode === '48'
+        ? (ver.engine === 'rife' ? 'is-rife' : 'is-ffmpeg')
+        : 'is-base';
+      btn.innerHTML = `
+        <span class="video-version-info">
+          <span class="video-version-base">${escapeHtml(ver.baseLabel)}</span>
+          <span class="video-version-res">${escapeHtml(ver.resolution || '')}</span>
+        </span>
+        <span class="video-version-right">
+          <span class="video-version-pill ${pillClass}">${escapeHtml(ver.fpsLabel)}</span>
+          <span class="material-symbols-rounded video-version-check${isActive ? '' : ' is-placeholder'}">verified</span>
+        </span>
+      `;
+      btn.onclick = () => {
+        if (typeof closeMenu === 'function') closeMenu();
+        if (!isActive) {
+          selectSourceVersion(src.id, ver, { clipIds });
+        }
+      };
+      listEl.appendChild(btn);
+    }
+    sectionEl.classList.remove('hidden');
+    dividerEl.classList.remove('hidden');
+  }
+
   function closeSourceContextMenu() {
     if (el.sourceContextMenu) el.sourceContextMenu.classList.add('hidden');
     state.sourceContextSourceId = null;
   }
 
   function openSourceContextMenu(e, src) {
-    if (!el.sourceContextMenu || !src || src.mediaType !== 'video' || !isSourceUsedOnTimeline(src.id)) return;
+    if (!el.sourceContextMenu || !src || src.mediaType !== 'video') return;
     closeA0MenuPopover();
     closeFxMenuPopover();
     closeTextMenuPopover();
@@ -14417,6 +14565,7 @@
     closeFxClipContextMenu();
     closeTextClipContextMenu();
     state.sourceContextSourceId = src.id;
+    const inUse = isSourceUsedOnTimeline(src.id);
     const w = Math.round(Number(src.width) || 0);
     const h = Math.round(Number(src.height) || 0);
     const alreadyScaled2k = Boolean(src.scaled2k && typeof src.scaled2k === 'object');
@@ -14425,6 +14574,16 @@
     const isBusy = Boolean(state.activeScale2kJobs.get(src.id) && ['queued', 'running'].includes(state.activeScale2kJobs.get(src.id).status));
     if (el.sourceCtxHeader) {
       el.sourceCtxHeader.textContent = `${src.name} (${w}×${h})`;
+    }
+    renderVideoVersionsMenu(
+      el.sourceCtxVersionsSection,
+      el.sourceCtxVersionsList,
+      el.sourceCtxVersionsDivider,
+      src,
+      { clip: null, clipIds: null, closeMenu: closeSourceContextMenu }
+    );
+    if (el.ctxSourceJumpTimelineBtn) {
+      el.ctxSourceJumpTimelineBtn.classList.toggle('hidden', !inUse);
     }
     if (el.ctxSourceUpscale2kBtn) {
       el.ctxSourceUpscale2kBtn.classList.toggle('hidden', !canUp);
@@ -14435,11 +14594,11 @@
       el.ctxSourceDownscale2kBtn.disabled = isBusy;
     }
     if (el.ctxSourceScaleDivider) {
-      el.ctxSourceScaleDivider.classList.toggle('hidden', !canUp && !canDown);
+      el.ctxSourceScaleDivider.classList.toggle('hidden', !inUse || (!canUp && !canDown));
     }
     el.sourceContextMenu.classList.remove('hidden');
-    const menuW = el.sourceContextMenu.offsetWidth || 190;
-    const menuH = el.sourceContextMenu.offsetHeight || 110;
+    const menuW = el.sourceContextMenu.offsetWidth || 250;
+    const menuH = el.sourceContextMenu.offsetHeight || 180;
     el.sourceContextMenu.style.left = `${Math.max(8, Math.min(window.innerWidth - menuW - 8, e.clientX))}px`;
     el.sourceContextMenu.style.top = `${Math.max(8, Math.min(window.innerHeight - menuH - 8, e.clientY))}px`;
   }
@@ -14673,6 +14832,7 @@
     if (!el.fxClipContextMenu || !flt) return;
     closeA0MenuPopover();
     closeFxMenuPopover();
+    closeSourceContextMenu();
     closeVideoClipContextMenu();
     closeAudioClipContextMenu();
     closeTransitionPopover();
@@ -14712,6 +14872,7 @@
   function openVideoClipContextMenu(e, clip) {
     if (!el.videoClipContextMenu || !clip) return;
     closeA0MenuPopover();
+    closeSourceContextMenu();
     closeFxClipContextMenu();
     closeAudioClipContextMenu();
     state.videoContextClipId = clip.id;
@@ -14792,8 +14953,32 @@
       const s = getSourceById(c.sourceId);
       return Boolean(s && !s.missing && s.mediaType === 'video');
     });
+    if (el.videoCtxVersionsLabelText) {
+      el.videoCtxVersionsLabelText.textContent = src && validFpsTargets.length > 1
+        ? `Versions for ${src.name}`
+        : 'Versions in Project';
+    }
+    renderVideoVersionsMenu(
+      el.videoCtxVersionsSection,
+      el.videoCtxVersionsList,
+      el.videoCtxVersionsDivider,
+      src,
+      {
+        clip,
+        clipIds: src ? validFpsTargets.filter((c) => c.sourceId === src.id).map((c) => c.id) : [clip.id],
+        closeMenu: closeVideoClipContextMenu,
+      }
+    );
     const allForcedRife = validFpsTargets.length > 0 && validFpsTargets.every((c) => getClipForced48Engine(c) === 'rife');
     const allForcedFfmpeg = validFpsTargets.length > 0 && validFpsTargets.every((c) => getClipForced48Engine(c) === 'ffmpeg');
+    const allReadyRife = validFpsTargets.length > 0 && validFpsTargets.every((c) => {
+      const s = getSourceById(c.sourceId);
+      return Boolean(s && isSourceReady48(s, 'rife'));
+    });
+    const allReadyFfmpeg = validFpsTargets.length > 0 && validFpsTargets.every((c) => {
+      const s = getSourceById(c.sourceId);
+      return Boolean(s && isSourceReady48(s, 'ffmpeg'));
+    });
     const allKeep24 = validFpsTargets.length > 0 && validFpsTargets.every((c) => getClipForced48Engine(c) === 'keep24');
     const anyForced = fpsTargets.some((c) => Boolean(getClipForced48Engine(c)));
     const rifeBusy = validFpsTargets.some((c) => {
@@ -14817,7 +15002,7 @@
       if (el.ctxForce48RifeLabel) {
         el.ctxForce48RifeLabel.textContent = rifeBusy
           ? `Force 48p RIFE${suffixCount}…`
-          : allForcedRife
+          : allForcedRife && allReadyRife
             ? `Force 48p RIFE${suffixCount} ✓`
             : `Force 48p RIFE${suffixCount}`;
       }
@@ -14827,7 +15012,7 @@
       if (el.ctxForce48FfmpegLabel) {
         el.ctxForce48FfmpegLabel.textContent = ffmpegBusy
           ? `Force 48p FFmpeg${suffixCount}…`
-          : allForcedFfmpeg
+          : allForcedFfmpeg && allReadyFfmpeg
             ? `Force 48p FFmpeg${suffixCount} ✓`
             : `Force 48p FFmpeg${suffixCount}`;
       }
@@ -14896,6 +15081,7 @@
     if (!el.audioClipContextMenu || !clip || !AUDIO_TRACK_KEYS.includes(trackKey)) return;
     closeA0MenuPopover();
     closeFxMenuPopover();
+    closeSourceContextMenu();
     closeFxClipContextMenu();
     closeVideoClipContextMenu();
     closeTransitionPopover();
